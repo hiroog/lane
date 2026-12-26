@@ -124,7 +124,7 @@ musttail return table[next_op](ip, table, acc);
 
 ### SIMD・数値
 - `splat(VecType, scalar) -> VecType` — スカラーを全レーンにブロードキャスト
-- `fma(a, b, c)` — ハードウェア積和演算 `a * b + c`（`f32`, `f64`, `f32x4`, `f32x8`, `f64x2`, `f64x4`）
+- `fma(a, b, c)` — ハードウェア積和演算 `a * b + c`（`f32`, `f64`, `f32x4`, `f32x8`, `f32x16`, `f64x2`, `f64x4`, `f64x8`）
 - `sqrt(x)` / `abs(x)` / `min(a, b)` / `max(a, b)` — スカラー・SIMD 両対応
 - `select(cond_or_mask, a, b)` — `bool` なら分岐レス条件選択（`cmov`）、`maskN` ならレーン単位ブレンド（`vblendvps`）
 - `any(maskN) -> bool` / `all(maskN) -> bool` — マスクの横方向リダクション（`vptest` 等）
@@ -135,6 +135,7 @@ musttail return table[next_op](ip, table, acc);
 - `load_aligned(Type, ptr)` / `load_unaligned(Type, ptr)`
 - `store_aligned(ptr, val)` / `store_unaligned(ptr, val)`
 - `store_nt(ptr, val)` — Non-temporal 書き込み（キャッシュ非汚染）
+- `compress_store(ptr, vec, mask)` — マスクが真のレーンだけを先頭から隙間なく詰めて書き出す（AVX-512 では 1 命令 `vpcompressd` / `vcompressps` へ直結、非 AVX-512 でもポータブル動作）
 - `ptr_add(ptr, offset)` — 要素単位のポインタ加算
 - `prefetch_r(ptr, locality)` / `prefetch_w(ptr, locality)`（`locality` は `0..3`）
 
@@ -149,7 +150,7 @@ musttail return table[next_op](ip, table, acc);
 - `fence(ordering) -> void`（`acquire | release | acq_rel | seq_cst`）
 
 ### 型変換・レイアウト・ビット操作・ヒント
-- `cast(expr, TargetType)` — 明示的な値変換
+- `cast(expr, TargetType)` — 明示的な値変換（スカラーおよび同レーン長の SIMD ベクトル間変換 `f32x16 <-> i32x16` 等に対応）
 - `bitcast(expr, TargetType)` — 同一サイズ型のビット再解釈
 - `sizeof(Type)` / `alignof(Type)` / `offsetof(StructType, field)` — コンパイル時定数
 - `ctz(int)` — 末尾ゼロビット数（`tzcnt`）

@@ -29,6 +29,21 @@ extern uint64_t lane_cull_v3_branchless_compact(
     uint64_t count, const Frustum *f, uint32_t *out_ids
 );
 
+extern uint64_t lane_cull_v4_avx512_vpcompress(
+    const float *cx, const float *cy, const float *cz, const float *cr,
+    uint64_t count, const Frustum *f, uint32_t *out_ids
+);
+
+extern uint64_t lane_cull_v5_avx512_early_vpcompress(
+    const float *cx, const float *cy, const float *cz, const float *cr,
+    uint64_t count, const Frustum *f, uint32_t *out_ids
+);
+
+extern uint64_t lane_cull_v6_avx512_unroll2_vpcompress(
+    const float *cx, const float *cy, const float *cz, const float *cr,
+    uint64_t count, const Frustum *f, uint32_t *out_ids
+);
+
 __attribute__((noinline))
 static uint64_t c_cull_naive(
     const float *cx, const float *cy, const float *cz, const float *cr,
@@ -126,7 +141,7 @@ static double bench_cull(
     *cnt_out = cnt;
     *hash_out = hash_ids(out_ids, cnt);
     double me_sec = ((double)n * (double)iters / (best_ms * 1e-3)) * 1e-6;
-    printf("  %-26s : %7.3f ms  (%7.1f M entities/sec)  [vis=%llu (%.1f%%)]\n",
+    printf("  %-30s : %7.3f ms  (%7.1f M entities/sec)  [vis=%llu (%.1f%%)]\n",
            label, best_ms, me_sec, (unsigned long long)cnt, 100.0 * (double)cnt / (double)n);
     return best_ms;
 }
@@ -188,18 +203,25 @@ int main(void) {
         init_world(cx, cy, cz, cr, n, mode == 0);
         printf("\n=== %s ===\n", title);
 
-        uint64_t cn = 0, ct = 0, c1 = 0, c2 = 0, c3 = 0;
-        uint64_t hn = 0, ht = 0, h1 = 0, h2 = 0, h3 = 0;
-        double t_n  = bench_cull("C naive (short-circuit)",   c_cull_naive,                    cx, cy, cz, cr, n, &f, out_ids, iters, &cn, &hn);
-        double t_t  = bench_cull("C tuned (restrict+fmaf)",   c_cull_tuned,                    cx, cy, cz, cr, n, &f, out_ids, iters, &ct, &ht);
-        double t_v1 = bench_cull("Lane v1 (SIMD bitmask+ctz)",lane_cull_v1_simd_bitmask,       cx, cy, cz, cr, n, &f, out_ids, iters, &c1, &h1);
-        double t_v2 = bench_cull("Lane v2 (AI fastpaths)",    lane_cull_v2_ai_fastpaths,       cx, cy, cz, cr, n, &f, out_ids, iters, &c2, &h2);
-        double t_v3 = bench_cull("Lane v3 (100% branchless)", lane_cull_v3_branchless_compact, cx, cy, cz, cr, n, &f, out_ids, iters, &c3, &h3);
+        uint64_t cn = 0, ct = 0, c1 = 0, c2 = 0, c3 = 0, c4 = 0, c5 = 0, c6 = 0;
+        uint64_t hn = 0, ht = 0, h1 = 0, h2 = 0, h3 = 0, h4 = 0, h5 = 0, h6 = 0;
+        double t_n  = bench_cull("C naive (short-circuit)",       c_cull_naive,                           cx, cy, cz, cr, n, &f, out_ids, iters, &cn, &hn);
+        double t_t  = bench_cull("C tuned (restrict+fmaf)",       c_cull_tuned,                           cx, cy, cz, cr, n, &f, out_ids, iters, &ct, &ht);
+        double t_v1 = bench_cull("Lane v1 (AVX2 bitmask+ctz)",    lane_cull_v1_simd_bitmask,              cx, cy, cz, cr, n, &f, out_ids, iters, &c1, &h1);
+        double t_v2 = bench_cull("Lane v2 (AVX2 AI fastpaths)",   lane_cull_v2_ai_fastpaths,              cx, cy, cz, cr, n, &f, out_ids, iters, &c2, &h2);
+        double t_v3 = bench_cull("Lane v3 (AVX2 branchless)",     lane_cull_v3_branchless_compact,        cx, cy, cz, cr, n, &f, out_ids, iters, &c3, &h3);
+        double t_v4 = bench_cull("Lane v4 (AVX512 vpcompressd)",  lane_cull_v4_avx512_vpcompress,         cx, cy, cz, cr, n, &f, out_ids, iters, &c4, &h4);
+        double t_v5 = bench_cull("Lane v5 (AVX512 early+vpcomp)", lane_cull_v5_avx512_early_vpcompress,   cx, cy, cz, cr, n, &f, out_ids, iters, &c5, &h5);
+        double t_v6 = bench_cull("Lane v6 (AVX512 2x vpcomp)",    lane_cull_v6_avx512_unroll2_vpcompress, cx, cy, cz, cr, n, &f, out_ids, iters, &c6, &h6);
 
         double best = t_v1;
         if (t_v2 < best) best = t_v2;
         if (t_v3 < best) best = t_v3;
-        int exact = (ct == c1 && ct == c2 && ct == c3 && ht == h1 && ht == h2 && ht == h3);
+        if (t_v4 < best) best = t_v4;
+        if (t_v5 < best) best = t_v5;
+        if (t_v6 < best) best = t_v6;
+        int exact = (ct == c1 && ct == c2 && ct == c3 && ct == c4 && ct == c5 && ct == c6 &&
+                     ht == h1 && ht == h2 && ht == h3 && ht == h4 && ht == h5 && ht == h6);
         printf("  Best Lane speedup -> vs C naive: %.2fx | vs C tuned: %.2fx | exact_list=%s\n",
                t_n / best, t_t / best, exact ? "EXACT" : "DIFF");
     }

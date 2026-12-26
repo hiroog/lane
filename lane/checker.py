@@ -657,6 +657,30 @@ class Checker:
             self._check_expr(expr.args[1])
             return VOID
 
+        if name == "compress_store":
+            if (
+                len(expr.args) != 3
+                or not isinstance(expr.args[0], Expr)
+                or not isinstance(expr.args[1], Expr)
+                or not isinstance(expr.args[2], Expr)
+            ):
+                raise TypeError_("compress_store expects (ptr, vec, mask)", expr.span)
+            pty = self._check_expr(expr.args[0])
+            if not isinstance(pty, PtrType):
+                raise TypeError_(f"compress_store first arg must be pointer, got {pty.pretty()}", expr.span)
+            if pty.is_const:
+                raise TypeError_(f"compress_store cannot write through const pointer {pty.pretty()}", expr.span)
+            vty = self._check_expr(expr.args[1])
+            if not isinstance(vty, VecType):
+                raise TypeError_(f"compress_store second arg must be vector, got {vty.pretty()}", expr.span)
+            mty = self._check_expr(expr.args[2], expected=MaskType(vty.lanes))
+            if not isinstance(mty, MaskType) or mty.lanes != vty.lanes:
+                raise TypeError_(
+                    f"compress_store mask must be mask{vty.lanes} for {vty.pretty()}, got {mty.pretty()}",
+                    expr.span,
+                )
+            return VOID
+
         if name == "fma":
             if len(expr.args) != 3:
                 raise TypeError_("fma expects 3 arguments (a, b, c)", expr.span)

@@ -682,6 +682,71 @@ fn main() -> i32 {
             proc = subprocess.run([str(LANE_BIN), "run", str(src_path)], capture_output=True, text=True)
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
 
+    def test_v05_compress_store_e2e_and_vpcompressd_asm(self) -> None:
+        src = """
+@inline(never)
+fn compact_even_u32x16(src: *const u32, dst: *u32) -> u64 {
+    let v: u32x16 = load_unaligned(u32x16, src);
+    let m: mask16 = (v & splat(u32x16, 1)) == splat(u32x16, 0);
+    compress_store(dst, v, m);
+    return cast(popcnt(bitmask(m)), u64);
+}
+
+fn main() -> i32 {
+    var inp: [u32; 16];
+    var out: [u32; 16];
+    var i: u64 = 0;
+    loop {
+        if i >= 16 { break; }
+        inp[i] = cast(i * 3, u32);
+        out[i] = 999;
+        i = i + 1;
+    }
+    let cnt: u64 = compact_even_u32x16(&inp[0], &out[0]);
+    if cnt != 8 { return 1; }
+    // Even indices: 0, 2, 4, ..., 14 -> values 0, 6, 12, ..., 42
+    i = 0;
+    loop {
+        if i >= 8 { break; }
+        if out[i] != cast(i * 6, u32) { return 2; }
+        i = i + 1;
+    }
+    // Verify sentinel untouched past compacted output
+    if out[8] != 999 { return 3; }
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            src_path = Path(td) / "cstore.lane"
+            asm_path = Path(td) / "cstore.s"
+            src_path.write_text(src, encoding="utf-8")
+
+            # 1. End-to-end execution
+            proc = subprocess.run([str(LANE_BIN), "run", str(src_path)], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
+            # 2. Verify AVX-512 hardware vpcompressd generation
+            rep_proc = subprocess.run(
+                [
+                    str(LANE_BIN),
+                    "build",
+                    str(src_path),
+                    "--emit-asm",
+                    "--march=znver4",
+                    "-o",
+                    str(asm_path),
+                    "--report=json",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            asm_text = asm_path.read_text(encoding="utf-8")
+            self.assertIn("vpcompressd", asm_text)
+            rep = json.loads(rep_proc.stdout)
+            fn_m = [f for f in rep["functions"] if f["name"] == "compact_even_u32x16"][0]
+            self.assertEqual(fn_m["codegen"]["register_spills_and_reloads"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

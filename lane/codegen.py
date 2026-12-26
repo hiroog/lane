@@ -86,8 +86,12 @@ def format_llvm_float(val: float, bits: int) -> str:
 def llvm_intrinsic_type_suffix(ty: LaneType) -> str:
     if isinstance(ty, FloatType):
         return f"f{ty.bits}"
+    if isinstance(ty, IntType):
+        return f"i{ty.bits}"
     if isinstance(ty, VecType) and isinstance(ty.elem, FloatType):
         return f"v{ty.lanes}f{ty.elem.bits}"
+    if isinstance(ty, VecType) and isinstance(ty.elem, IntType):
+        return f"v{ty.lanes}i{ty.elem.bits}"
     raise ValueError(f"unsupported intrinsic type {ty}")
 
 
@@ -848,6 +852,25 @@ class CodeGen:
             vty = self.checked.expr_types[id(expr.args[1])]
             al = 1 if name == "store_unaligned" else vty.align()
             self._store_to_ptr(ptr, val, vty, align=al, nontemporal=(name == "store_nt"))
+            return ""
+
+        if name == "compress_store":
+            assert (
+                isinstance(expr.args[0], Expr)
+                and isinstance(expr.args[1], Expr)
+                and isinstance(expr.args[2], Expr)
+            )
+            ptr = self._gen_expr(expr.args[0])
+            val = self._gen_expr(expr.args[1])
+            msk = self._gen_expr(expr.args[2])
+            vty = self.checked.expr_types[id(expr.args[1])]
+            assert isinstance(vty, VecType)
+            suffix = llvm_intrinsic_type_suffix(vty)
+            v_ir = vty.llvm_ir()
+            m_ir = f"<{vty.lanes} x i1>"
+            iname = f"@llvm.masked.compressstore.{suffix}"
+            self.intrinsics[iname] = f"declare void {iname}({v_ir}, ptr, {m_ir})"
+            self._emit(f"call void {iname}({v_ir} {val}, ptr {ptr}, {m_ir} {msk})")
             return ""
 
         if name == "fma":

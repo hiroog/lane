@@ -1,4 +1,5 @@
-// 3D View Frustum Culling + Active Entity ID Stream Compaction (AVX2 f32x8 + mask8 + bitmask + ctz)
+// 3D View Frustum Culling + Active Entity ID Stream Compaction
+// AVX2 (f32x8 + bitmask + ctz / branchless) vs AVX-512 (f32x16 + hardware `vpcompressd` via `compress_store`)
 // Tests 6 frustum planes: dot(center, normal) + d >= -radius
 // Writes visible entity indices into tightly packed `out_ids[0..out_count)`.
 
@@ -63,7 +64,6 @@ fn lane_cull_v2_ai_fastpaths(
     f: *const Frustum,
     out_ids: *u32,
 ) -> u64 {
-    // 256-bit lane offset vector [0..7] for full-visible (bits == 255) vector store fast-path
     var base_lanes: [u32; 8];
     base_lanes[0] = 0; base_lanes[1] = 1; base_lanes[2] = 2; base_lanes[3] = 3;
     base_lanes[4] = 4; base_lanes[5] = 5; base_lanes[6] = 6; base_lanes[7] = 7;
@@ -79,13 +79,11 @@ fn lane_cull_v2_ai_fastpaths(
         let z: f32x8 = load_aligned(f32x8, ptr_add(cz, i));
         let neg_r: f32x8 = -load_aligned(f32x8, ptr_add(cr, i));
 
-        // Stage 1: Test first 2 planes (Left & Right) — skip remaining 4 planes if all 8 culled!
         let s0: f32x8 = fma(x, splat(f32x8, f.nx0), fma(y, splat(f32x8, f.ny0), fma(z, splat(f32x8, f.nz0), splat(f32x8, f.d0))));
         let s1: f32x8 = fma(x, splat(f32x8, f.nx1), fma(y, splat(f32x8, f.ny1), fma(z, splat(f32x8, f.nz1), splat(f32x8, f.d1))));
         var vis: mask8 = (s0 >= neg_r) & (s1 >= neg_r);
 
         if any(vis) {
-            // Stage 2: Remaining 4 planes (Bottom, Top, Near, Far)
             let s2: f32x8 = fma(x, splat(f32x8, f.nx2), fma(y, splat(f32x8, f.ny2), fma(z, splat(f32x8, f.nz2), splat(f32x8, f.d2))));
             let s3: f32x8 = fma(x, splat(f32x8, f.nx3), fma(y, splat(f32x8, f.ny3), fma(z, splat(f32x8, f.nz3), splat(f32x8, f.d3))));
             let s4: f32x8 = fma(x, splat(f32x8, f.nx4), fma(y, splat(f32x8, f.ny4), fma(z, splat(f32x8, f.nz4), splat(f32x8, f.d4))));
@@ -95,7 +93,6 @@ fn lane_cull_v2_ai_fastpaths(
             var bits: u32 = bitmask(vis);
 
             if bits == 255 {
-                // Fast-path: all 8 visible -> single 256-bit AVX2 vector store!
                 let ids: u32x8 = splat(u32x8, cast(i, u32)) + lane_off;
                 store_unaligned(ptr_add(out_ids, out_cnt), ids);
                 out_cnt = out_cnt + 8;
@@ -116,9 +113,6 @@ fn lane_cull_v2_ai_fastpaths(
     return out_cnt;
 }
 
-// AI Tuning Iteration 3: 100% Branchless Stream Compaction!
-// Zero data-dependent branches in the entire loop — immune to random visibility patterns!
-// Safe in-bounds proof: at entity index (i + k) < count, out_cnt <= i + k < count always.
 @inline(never)
 @hot
 fn lane_cull_v3_branchless_compact(
@@ -158,6 +152,184 @@ fn lane_cull_v3_branchless_compact(
         out_ids[out_cnt] = base + 7; out_cnt = out_cnt + ((bits >> 7) & 1);
 
         i = i + 8;
+    }
+    return out_cnt;
+}
+
+// ============================================================================
+// AVX-512 (f32x16 + mask16 + hardware `vpcompressd` via `compress_store`!)
+// ============================================================================
+
+// v4: 100% Branchless 16-wide SIMD + single-instruction hardware `vpcompressd`!
+// Zero data-dependent branches (`br=2`) — crushes unclustered random worlds!
+@inline(never)
+@hot
+fn lane_cull_v4_avx512_vpcompress(
+    cx: *const f32, cy: *const f32, cz: *const f32, cr: *const f32,
+    count: u64,
+    f: *const Frustum,
+    out_ids: *u32,
+) -> u64 {
+    var base_lanes: [u32; 16];
+    base_lanes[0] = 0;   base_lanes[1] = 1;   base_lanes[2] = 2;   base_lanes[3] = 3;
+    base_lanes[4] = 4;   base_lanes[5] = 5;   base_lanes[6] = 6;   base_lanes[7] = 7;
+    base_lanes[8] = 8;   base_lanes[9] = 9;   base_lanes[10] = 10; base_lanes[11] = 11;
+    base_lanes[12] = 12; base_lanes[13] = 13; base_lanes[14] = 14; base_lanes[15] = 15;
+    var cur_ids: u32x16 = load_unaligned(u32x16, &base_lanes[0]);
+    let step16: u32x16  = splat(u32x16, 16);
+
+    var out_cnt: u64 = 0;
+    var i: u64 = 0;
+    loop {
+        if @unlikely(i >= count) { break; }
+
+        let x: f32x16     = load_aligned(f32x16, ptr_add(cx, i));
+        let y: f32x16     = load_aligned(f32x16, ptr_add(cy, i));
+        let z: f32x16     = load_aligned(f32x16, ptr_add(cz, i));
+        let neg_r: f32x16 = -load_aligned(f32x16, ptr_add(cr, i));
+
+        let s0: f32x16 = fma(x, splat(f32x16, f.nx0), fma(y, splat(f32x16, f.ny0), fma(z, splat(f32x16, f.nz0), splat(f32x16, f.d0))));
+        let s1: f32x16 = fma(x, splat(f32x16, f.nx1), fma(y, splat(f32x16, f.ny1), fma(z, splat(f32x16, f.nz1), splat(f32x16, f.d1))));
+        let s2: f32x16 = fma(x, splat(f32x16, f.nx2), fma(y, splat(f32x16, f.ny2), fma(z, splat(f32x16, f.nz2), splat(f32x16, f.d2))));
+        let s3: f32x16 = fma(x, splat(f32x16, f.nx3), fma(y, splat(f32x16, f.ny3), fma(z, splat(f32x16, f.nz3), splat(f32x16, f.d3))));
+        let s4: f32x16 = fma(x, splat(f32x16, f.nx4), fma(y, splat(f32x16, f.ny4), fma(z, splat(f32x16, f.nz4), splat(f32x16, f.d4))));
+        let s5: f32x16 = fma(x, splat(f32x16, f.nx5), fma(y, splat(f32x16, f.ny5), fma(z, splat(f32x16, f.nz5), splat(f32x16, f.d5))));
+
+        let vis: mask16 = (s0 >= neg_r) & (s1 >= neg_r) & (s2 >= neg_r) & (s3 >= neg_r) & (s4 >= neg_r) & (s5 >= neg_r);
+
+        // Single hardware `vpcompressd` instruction compacts 0..16 IDs directly into memory!
+        compress_store(ptr_add(out_ids, out_cnt), cur_ids, vis);
+        out_cnt = out_cnt + cast(popcnt(bitmask(vis)), u64);
+
+        cur_ids = cur_ids + step16;
+        i = i + 16;
+    }
+    return out_cnt;
+}
+
+// v5: 2-Plane Early-Skip + 16-wide hardware `vpcompressd` (Clustered Open-World beast!)
+@inline(never)
+@hot
+fn lane_cull_v5_avx512_early_vpcompress(
+    cx: *const f32, cy: *const f32, cz: *const f32, cr: *const f32,
+    count: u64,
+    f: *const Frustum,
+    out_ids: *u32,
+) -> u64 {
+    var base_lanes: [u32; 16];
+    base_lanes[0] = 0;   base_lanes[1] = 1;   base_lanes[2] = 2;   base_lanes[3] = 3;
+    base_lanes[4] = 4;   base_lanes[5] = 5;   base_lanes[6] = 6;   base_lanes[7] = 7;
+    base_lanes[8] = 8;   base_lanes[9] = 9;   base_lanes[10] = 10; base_lanes[11] = 11;
+    base_lanes[12] = 12; base_lanes[13] = 13; base_lanes[14] = 14; base_lanes[15] = 15;
+    let lane_off: u32x16 = load_unaligned(u32x16, &base_lanes[0]);
+
+    var out_cnt: u64 = 0;
+    var i: u64 = 0;
+    loop {
+        if @unlikely(i >= count) { break; }
+
+        let x: f32x16     = load_aligned(f32x16, ptr_add(cx, i));
+        let y: f32x16     = load_aligned(f32x16, ptr_add(cy, i));
+        let z: f32x16     = load_aligned(f32x16, ptr_add(cz, i));
+        let neg_r: f32x16 = -load_aligned(f32x16, ptr_add(cr, i));
+
+        // Stage 1: First 2 planes (Left & Right) — skip remaining 4 planes if all 16 culled!
+        let s0: f32x16 = fma(x, splat(f32x16, f.nx0), fma(y, splat(f32x16, f.ny0), fma(z, splat(f32x16, f.nz0), splat(f32x16, f.d0))));
+        let s1: f32x16 = fma(x, splat(f32x16, f.nx1), fma(y, splat(f32x16, f.ny1), fma(z, splat(f32x16, f.nz1), splat(f32x16, f.d1))));
+        var vis: mask16 = (s0 >= neg_r) & (s1 >= neg_r);
+
+        if any(vis) {
+            let s2: f32x16 = fma(x, splat(f32x16, f.nx2), fma(y, splat(f32x16, f.ny2), fma(z, splat(f32x16, f.nz2), splat(f32x16, f.d2))));
+            let s3: f32x16 = fma(x, splat(f32x16, f.nx3), fma(y, splat(f32x16, f.ny3), fma(z, splat(f32x16, f.nz3), splat(f32x16, f.d3))));
+            let s4: f32x16 = fma(x, splat(f32x16, f.nx4), fma(y, splat(f32x16, f.ny4), fma(z, splat(f32x16, f.nz4), splat(f32x16, f.d4))));
+            let s5: f32x16 = fma(x, splat(f32x16, f.nx5), fma(y, splat(f32x16, f.ny5), fma(z, splat(f32x16, f.nz5), splat(f32x16, f.d5))));
+
+            vis = vis & (s2 >= neg_r) & (s3 >= neg_r) & (s4 >= neg_r) & (s5 >= neg_r);
+            if any(vis) {
+                let ids: u32x16 = splat(u32x16, cast(i, u32)) + lane_off;
+                compress_store(ptr_add(out_ids, out_cnt), ids, vis);
+                out_cnt = out_cnt + cast(popcnt(bitmask(vis)), u64);
+            }
+        }
+
+        i = i + 16;
+    }
+    return out_cnt;
+}
+
+// v6: 2x Unrolled (32 entities/iter) 100% Branchless + Dual `vpcompressd`!
+// Saturates Zen 5's dual 512-bit FMA pipelines & overlaps 2x 16-wide streams!
+@inline(never)
+@hot
+fn lane_cull_v6_avx512_unroll2_vpcompress(
+    cx: *const f32, cy: *const f32, cz: *const f32, cr: *const f32,
+    count: u64,
+    f: *const Frustum,
+    out_ids: *u32,
+) -> u64 {
+    var base_lanes: [u32; 16];
+    base_lanes[0] = 0;   base_lanes[1] = 1;   base_lanes[2] = 2;   base_lanes[3] = 3;
+    base_lanes[4] = 4;   base_lanes[5] = 5;   base_lanes[6] = 6;   base_lanes[7] = 7;
+    base_lanes[8] = 8;   base_lanes[9] = 9;   base_lanes[10] = 10; base_lanes[11] = 11;
+    base_lanes[12] = 12; base_lanes[13] = 13; base_lanes[14] = 14; base_lanes[15] = 15;
+    var cur_ids0: u32x16 = load_unaligned(u32x16, &base_lanes[0]);
+    var cur_ids1: u32x16 = cur_ids0 + splat(u32x16, 16);
+    let step32: u32x16   = splat(u32x16, 32);
+
+    var out_cnt: u64 = 0;
+    var i: u64 = 0;
+    loop {
+        if @unlikely(i >= count) { break; }
+        let i1: u64 = i + 16;
+
+        let x0: f32x16 = load_aligned(f32x16, ptr_add(cx, i));
+        let y0: f32x16 = load_aligned(f32x16, ptr_add(cy, i));
+        let z0: f32x16 = load_aligned(f32x16, ptr_add(cz, i));
+        let nr0: f32x16 = -load_aligned(f32x16, ptr_add(cr, i));
+
+        let x1: f32x16 = load_aligned(f32x16, ptr_add(cx, i1));
+        let y1: f32x16 = load_aligned(f32x16, ptr_add(cy, i1));
+        let z1: f32x16 = load_aligned(f32x16, ptr_add(cz, i1));
+        let nr1: f32x16 = -load_aligned(f32x16, ptr_add(cr, i1));
+
+        let a0: f32x16 = fma(x0, splat(f32x16, f.nx0), fma(y0, splat(f32x16, f.ny0), fma(z0, splat(f32x16, f.nz0), splat(f32x16, f.d0))));
+        let b0: f32x16 = fma(x1, splat(f32x16, f.nx0), fma(y1, splat(f32x16, f.ny0), fma(z1, splat(f32x16, f.nz0), splat(f32x16, f.d0))));
+        var v0: mask16 = a0 >= nr0;
+        var v1: mask16 = b0 >= nr1;
+
+        let a1: f32x16 = fma(x0, splat(f32x16, f.nx1), fma(y0, splat(f32x16, f.ny1), fma(z0, splat(f32x16, f.nz1), splat(f32x16, f.d1))));
+        let b1: f32x16 = fma(x1, splat(f32x16, f.nx1), fma(y1, splat(f32x16, f.ny1), fma(z1, splat(f32x16, f.nz1), splat(f32x16, f.d1))));
+        v0 = v0 & (a1 >= nr0);
+        v1 = v1 & (b1 >= nr1);
+
+        let a2: f32x16 = fma(x0, splat(f32x16, f.nx2), fma(y0, splat(f32x16, f.ny2), fma(z0, splat(f32x16, f.nz2), splat(f32x16, f.d2))));
+        let b2: f32x16 = fma(x1, splat(f32x16, f.nx2), fma(y1, splat(f32x16, f.ny2), fma(z1, splat(f32x16, f.nz2), splat(f32x16, f.d2))));
+        v0 = v0 & (a2 >= nr0);
+        v1 = v1 & (b2 >= nr1);
+
+        let a3: f32x16 = fma(x0, splat(f32x16, f.nx3), fma(y0, splat(f32x16, f.ny3), fma(z0, splat(f32x16, f.nz3), splat(f32x16, f.d3))));
+        let b3: f32x16 = fma(x1, splat(f32x16, f.nx3), fma(y1, splat(f32x16, f.ny3), fma(z1, splat(f32x16, f.nz3), splat(f32x16, f.d3))));
+        v0 = v0 & (a3 >= nr0);
+        v1 = v1 & (b3 >= nr1);
+
+        let a4: f32x16 = fma(x0, splat(f32x16, f.nx4), fma(y0, splat(f32x16, f.ny4), fma(z0, splat(f32x16, f.nz4), splat(f32x16, f.d4))));
+        let b4: f32x16 = fma(x1, splat(f32x16, f.nx4), fma(y1, splat(f32x16, f.ny4), fma(z1, splat(f32x16, f.nz4), splat(f32x16, f.d4))));
+        v0 = v0 & (a4 >= nr0);
+        v1 = v1 & (b4 >= nr1);
+
+        let a5: f32x16 = fma(x0, splat(f32x16, f.nx5), fma(y0, splat(f32x16, f.ny5), fma(z0, splat(f32x16, f.nz5), splat(f32x16, f.d5))));
+        let b5: f32x16 = fma(x1, splat(f32x16, f.nx5), fma(y1, splat(f32x16, f.ny5), fma(z1, splat(f32x16, f.nz5), splat(f32x16, f.d5))));
+        v0 = v0 & (a5 >= nr0);
+        v1 = v1 & (b5 >= nr1);
+
+        compress_store(ptr_add(out_ids, out_cnt), cur_ids0, v0);
+        out_cnt = out_cnt + cast(popcnt(bitmask(v0)), u64);
+        compress_store(ptr_add(out_ids, out_cnt), cur_ids1, v1);
+        out_cnt = out_cnt + cast(popcnt(bitmask(v1)), u64);
+
+        cur_ids0 = cur_ids0 + step32;
+        cur_ids1 = cur_ids1 + step32;
+        i = i + 32;
     }
     return out_cnt;
 }
