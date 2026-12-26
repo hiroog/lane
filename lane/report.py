@@ -14,7 +14,8 @@ SPILL_COMMENT_RE = re.compile(r"#\s*\d+-byte\s+(?:Folded\s+)?(?:Spill|Reload)", 
 SIMD_MNEMONIC_RE = re.compile(
     r"^(?:v?(?:mov[au]p[sd]|movnt[dp]s|movdqa|movdqu|movss|movsd|movmsk|broadcast|fmadd|fmsub|fnmadd|fnmsub|"
     r"addp[sd]|subp[sd]|mulp[sd]|divp[sd]|sqrtp[sd]|maxp[sd]|minp[sd]|shufp[sd]|perm|blend|gather|ptest|"
-    r"padd|psub|pmul|pxor|por|pand|pshuf|cmpp[sd]|cmp[a-z]+p[sd]|xorps|xorpd|andps|orps|andnps|zeroupper))"
+    r"padd|psub|pmul|pxor|por|pand|pshuf|cmpp[sd]|cmp[a-z]+p[sd]|xorps|xorpd|andps|orps|andnps|zeroupper|"
+    r"compress|expand)|k(?:mov|and|or|xor|not|test|ortest)[bwdq]?$)"
 )
 FMA_MNEMONIC_RE = re.compile(r"^v?f(?:n)?m(?:add|sub)\d*p?[sd]$")
 BRANCH_MNEMONIC_RE = re.compile(r"^j[a-z]+$")

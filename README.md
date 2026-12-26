@@ -12,9 +12,9 @@
 1. **隠れたコストゼロ・極限シンプルな構文**
    - 暗黙の型変換・暗黙のメモリ確保・例外・RAII・ヘッダファイル・プリプロセッサを廃止。
    - 整数演算はデフォルトで2の補数ラップに完全定義（予測不能なUBを排除。必要な時のみ `add_nsw` 等で明示）。
-2. **第一級ポータブル SIMD & マスク型**
-   - `f32x4`, `f32x8`, `i32x8`, `u32x8`, `mask8` 等を標準型として提供。
-   - `fma`, `select(mask, a, b)`, `any`, `all`, `bitmask`, `shuffle`, `ctz`, `popcnt`, `load_aligned`, `store_nt` で x86_64 AVX2/FMA や ARM64 NEON 相当へ素直に落ちるコードを移植性高く書ける。
+2. **第一級ポータブル SIMD & マスク型（128 / 256 / 512bit）**
+   - `f32x4`, `f32x8`, `f32x16`, `i32x16`, `u32x16`, `mask8`, `mask16`, `mask64` 等を標準型として提供。
+   - `fma`, `select(mask, a, b)`, `any`, `all`, `bitmask`, `shuffle`, `ctz`, `popcnt`, `load_aligned`, `store_nt` で AVX2/FMA・AVX-512（`%zmm` + `%k`）・ARM64 NEON 相当へ素直に落ちるコードを移植性高く書ける。
 3. **メモリレイアウトとエイリアスの完全制御**
    - `struct align(64)` で宣言順どおりにレイアウト確定（勝手な並び替えなし）。
    - **関数パラメータのポインタはデフォルト `noalias`**（重なり得る場合のみ `*alias T` と明示）。デバッグ時は `--check-alias` で実行時違反を即座に検出可能。
@@ -53,6 +53,7 @@
 ## クイックスタート
 
 必要環境: `python3` (3.12+) と `clang` (18+)。追加パッケージ不要です。
+Linux / WSL2 / macOS に加え、ネイティブ Windows（`bin\lane.cmd` または `python -m lane`）のコンパイルにも対応しています（※`examples/raytracer/` 等の `pthread`/`clock_gettime` サンプルは Linux/WSL2/macOS 向け）。
 
 ```bash
 # 1. マルチファイルデモを実行（import + switch + 関数ポインタ + musttail）

@@ -169,6 +169,8 @@ fn integrate_x(
 - [x] **v0.4 Atomic / Fence & マルチコア並列化**:
   - `atomic_load` / `atomic_store` / `atomic_add` / `atomic_sub` / `atomic_xchg` / `atomic_cas` / `fence`（明示メモリオーダリング `relaxed`, `acquire`, `release`, `acq_rel`, `seq_cst`）および `-pthread` 自動リンクを実装。
   - 100% Lane 3D レイトレーサーを `atomic_add` 動的ワークスティーリングで 6コア並列化し、**92.71 ms（10.79 FPS、ビット完全一致）** を達成（6コア C `-O3` 292.84 ms 比 **3.16倍**、1コア C `-O3` 1,195 ms 比 **12.89倍**）。
+  - 512bit AVX-512 型（`f32x16`, `f64x8`, `i32x16`, `u32x16`, `u8x64`, `mask64`）を追加し、`--march=znver4` で `%zmm` + `%k` ハードウェアマスク命令生成を確認。
+  - `clang -dumpmachine` による自動ターゲットトリプル検出・`--target` 指定・Windows ネイティブ対応（`bin/lane.cmd`, MSVC リンク分岐, `--check-alias` の `puts` 対応）を追加。
 
 ### 今後の検討メモ（v0.5 以降）
 - `union`

@@ -31,11 +31,12 @@ fn step(p: *Particle, dt: f32) -> void { ... }
 - 論理・空: `bool`（メモリ上 1バイト）, `void`
 
 ### 2.2 ポータブル SIMD ベクトル型 & マスク型
-- 浮動小数ベクトル: `f32x4`, `f32x8`, `f64x2`, `f64x4`
-- 整数ベクトル: `i32x4`, `i32x8`, `u32x4`, `u32x8`, `u8x16`, `u8x32`
-- マスク型: `mask2`, `mask4`, `mask8`, `mask16`, `mask32`
+- 浮動小数ベクトル: `f32x4`, `f32x8`, `f32x16`, `f64x2`, `f64x4`, `f64x8`
+- 整数ベクトル: `i32x4`, `i32x8`, `i32x16`, `u32x4`, `u32x8`, `u32x16`, `u8x16`, `u8x32`, `u8x64`
+- マスク型: `mask2`, `mask4`, `mask8`, `mask16`, `mask32`, `mask64`
   - ベクトル同士の比較（`<`, `<=`, `>`, `>=`, `==`, `!=`）は対応レーン長の `maskN` を返します。
   - マスク同士は `&`, `|`, `^`, `!`（または `~`）で論理演算できます。
+  - 512bit 型（`f32x16`, `mask16` 等）は AVX-512 CPU では `%zmm` / `%k` レジスタへ1対1で落ち、AVX2 CPU でも自動的に 256bit×2 に分割されてポータブルに動作します。
 
 ### 2.3 ポインタ型とデフォルト `noalias`
 | 表記 | 書き込み | エイリアス規約（関数引数時） |
@@ -127,7 +128,7 @@ musttail return table[next_op](ip, table, acc);
 - `sqrt(x)` / `abs(x)` / `min(a, b)` / `max(a, b)` — スカラー・SIMD 両対応
 - `select(cond_or_mask, a, b)` — `bool` なら分岐レス条件選択（`cmov`）、`maskN` ならレーン単位ブレンド（`vblendvps`）
 - `any(maskN) -> bool` / `all(maskN) -> bool` — マスクの横方向リダクション（`vptest` 等）
-- `bitmask(maskN) -> u32` — マスクを整数ビット列へ変換（`vmovmskps`）
+- `bitmask(maskN) -> u32 | u64` — マスクを整数ビット列へ変換（`mask2..mask32` は `u32`、`mask64` は `u64`、`vmovmskps` / `kmovw`）
 - `shuffle(vecA, vecB, idx0, idx1, ...)` — 定数レーンシャッフル
 
 ### メモリ・キャッシュ・ポインタ
@@ -160,9 +161,9 @@ musttail return table[next_op](ip, table, acc);
 ## 6. CLI と AIフィードバックレポート（`--report=json`）
 
 ```bash
-lane check <file.lane> [--report=json] [--check-alias]
+lane check <file.lane> [--report=json] [--check-alias] [--target=TRIPLE]
 lane build <file.lane> [-o OUT] [--emit-ir | --emit-asm | --emit-obj]
-                       [--opt=O0|O1|O2|O3] [--march=native]
+                       [--opt=O0|O1|O2|O3] [--march=native] [--target=TRIPLE]
                        [--allow-backend-loop-opt] [--check-alias]
                        [--report=json | --report-file=PATH]
 lane run   <file.lane> [--check-alias] [args...]

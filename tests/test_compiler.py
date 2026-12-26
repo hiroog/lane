@@ -564,6 +564,91 @@ class LaneCompilerTests(unittest.TestCase):
         with self.assertRaises(TypeError_):
             compile_source(bad)
 
+    def test_v04_avx512_f32x16_execution_and_cross_target_asm(self) -> None:
+        src = """
+        extern "C" fn printf(fmt: *const u8, ...) -> i32;
+
+        @inline(never)
+        fn step16(px: *f32, vx: *const f32, dt: f32) -> u32 {
+            let dt16: f32x16 = splat(f32x16, dt);
+            let zero16: f32x16 = splat(f32x16, 0.0);
+            let p: f32x16 = load_unaligned(f32x16, px);
+            let v: f32x16 = load_unaligned(f32x16, vx);
+            let np: f32x16 = fma(v, dt16, p);
+            let neg: mask16 = np < zero16;
+            store_unaligned(px, select(neg, zero16, np));
+            return bitmask(neg);
+        }
+
+        fn main() -> i32 {
+            var pos: [f32; 16];
+            var vel: [f32; 16];
+            var i: u64 = 0;
+            loop {
+                if i >= 16 { break; }
+                pos[i] = cast(i, f32) - 3.0;
+                vel[i] = 1.0;
+                i = i + 1;
+            }
+            // After +1.0*0.5: indices 0,1,2 are still negative (-2.5, -1.5, -0.5) => bitmask = 0b111 = 7
+            let bm: u32 = step16(&pos[0], &vel[0], 0.5);
+            printf("%u %.1f %.1f\\n", bm, pos[0], pos[15]);
+            return 0;
+        }
+        """
+        # 1. Portable native execution (works even on AVX2 CPUs via 2x256-bit legalization)
+        res = self._compile_and_run(src)
+        self.assertEqual(res.stdout.strip(), "7 0.0 12.5")
+
+        # 2. Verify true 512-bit AVX-512 codegen (%zmm + %k opmask) with --march=znver4
+        with tempfile.TemporaryDirectory() as td:
+            src_path = Path(td) / "avx512.lane"
+            asm_path = Path(td) / "avx512.s"
+            src_path.write_text(src, encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    str(LANE_BIN),
+                    "build",
+                    str(src_path),
+                    "--emit-asm",
+                    "--march=znver4",
+                    "-o",
+                    str(asm_path),
+                    "--report=json",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            asm_text = asm_path.read_text(encoding="utf-8")
+            self.assertIn("%zmm", asm_text)
+            self.assertIn("%k", asm_text)
+            rep = json.loads(proc.stdout)
+            step_fn = [f for f in rep["functions"] if f["name"] == "step16"][0]
+            self.assertGreater(step_fn["codegen"]["fma_instruction_count"], 0)
+            self.assertEqual(step_fn["codegen"]["register_spills_and_reloads"], 0)
+
+            # 3. Verify Windows MSVC cross-target IR & check-alias uses puts (not POSIX write)
+            win_ir_path = Path(td) / "win.ll"
+            subprocess.run(
+                [
+                    str(LANE_BIN),
+                    "build",
+                    str(src_path),
+                    "--emit-ir",
+                    "--check-alias",
+                    "--target=x86_64-pc-windows-msvc",
+                    "-o",
+                    str(win_ir_path),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            win_ir = win_ir_path.read_text(encoding="utf-8")
+            self.assertIn('target triple = "x86_64-pc-windows-msvc"', win_ir)
+            self.assertIn("@puts(", win_ir)
+
 
 if __name__ == "__main__":
     unittest.main()

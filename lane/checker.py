@@ -701,7 +701,7 @@ class Checker:
             mt = self._check_expr(expr.args[0])
             if not isinstance(mt, MaskType):
                 raise TypeError_(f"bitmask requires maskN, got {mt.pretty()}", expr.span)
-            return U32
+            return U64 if mt.lanes > 32 else U32
 
         if name in ("ctz", "popcnt"):
             if len(expr.args) != 1 or not isinstance(expr.args[0], Expr):

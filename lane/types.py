@@ -319,20 +319,26 @@ F64 = FloatType(64)
 
 F32X4 = VecType(F32, 4)
 F32X8 = VecType(F32, 8)
+F32X16 = VecType(F32, 16)
 F64X2 = VecType(F64, 2)
 F64X4 = VecType(F64, 4)
+F64X8 = VecType(F64, 8)
 I32X4 = VecType(I32, 4)
 I32X8 = VecType(I32, 8)
+I32X16 = VecType(I32, 16)
 U32X4 = VecType(U32, 4)
 U32X8 = VecType(U32, 8)
+U32X16 = VecType(U32, 16)
 U8X16 = VecType(U8, 16)
 U8X32 = VecType(U8, 32)
+U8X64 = VecType(U8, 64)
 
 MASK2 = MaskType(2)
 MASK4 = MaskType(4)
 MASK8 = MaskType(8)
 MASK16 = MaskType(16)
 MASK32 = MaskType(32)
+MASK64 = MaskType(64)
 
 PRIMITIVE_TYPES: dict[str, LaneType] = {
     "void": VOID,
@@ -350,17 +356,23 @@ PRIMITIVE_TYPES: dict[str, LaneType] = {
     "f64": F64,
     "f32x4": F32X4,
     "f32x8": F32X8,
+    "f32x16": F32X16,
     "f64x2": F64X2,
     "f64x4": F64X4,
+    "f64x8": F64X8,
     "i32x4": I32X4,
     "i32x8": I32X8,
+    "i32x16": I32X16,
     "u32x4": U32X4,
     "u32x8": U32X8,
+    "u32x16": U32X16,
     "u8x16": U8X16,
     "u8x32": U8X32,
+    "u8x64": U8X64,
     "mask2": MASK2,
     "mask4": MASK4,
     "mask8": MASK8,
     "mask16": MASK16,
     "mask32": MASK32,
+    "mask64": MASK64,
 }

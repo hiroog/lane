@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import platform
 import subprocess
 import sys
 import tempfile
@@ -13,7 +14,7 @@ from pathlib import Path
 from typing import Sequence
 
 from .checker import Checker, TypeError_
-from .codegen import CodeGen
+from .codegen import CodeGen, host_target_triple
 from .lexer import LexError
 from .loader import ImportError_, load_program_from_file
 from .parser import ParseError, parse_source
@@ -29,13 +30,19 @@ def compile_source(
     source_path: str = "<memory>",
     faithful_loops: bool = True,
     check_alias: bool = False,
+    target_triple: str | None = None,
 ) -> tuple[object, str, dict[str, float]]:
     t0 = time.perf_counter()
     prog = parse_source(source)
     t1 = time.perf_counter()
     checked = Checker(prog).check()
     t2 = time.perf_counter()
-    ir = CodeGen(checked, faithful_loops=faithful_loops, check_alias=check_alias).generate()
+    ir = CodeGen(
+        checked,
+        faithful_loops=faithful_loops,
+        check_alias=check_alias,
+        target_triple=target_triple,
+    ).generate()
     t3 = time.perf_counter()
     timings = {
         "parse_ms": round((t1 - t0) * 1000, 3),
@@ -49,13 +56,19 @@ def compile_file(
     src_path: Path,
     faithful_loops: bool = True,
     check_alias: bool = False,
+    target_triple: str | None = None,
 ) -> tuple[object, str, dict[str, float]]:
     t0 = time.perf_counter()
     prog = load_program_from_file(src_path)
     t1 = time.perf_counter()
     checked = Checker(prog).check()
     t2 = time.perf_counter()
-    ir = CodeGen(checked, faithful_loops=faithful_loops, check_alias=check_alias).generate()
+    ir = CodeGen(
+        checked,
+        faithful_loops=faithful_loops,
+        check_alias=check_alias,
+        target_triple=target_triple,
+    ).generate()
     t3 = time.perf_counter()
     timings = {
         "parse_ms": round((t1 - t0) * 1000, 3),
@@ -70,17 +83,28 @@ def invoke_clang(
     output_path: Path,
     mode: str,  # "exe" | "obj" | "asm"
     opt: str = "O2",
-    march: str = "native",
+    march: str | None = "native",
+    target_triple: str | None = None,
     link_libs: list[str] | None = None,
 ) -> float:
     t0 = time.perf_counter()
-    cmd = ["clang", "-x", "ir", "-", f"-{opt}", f"-march={march}"]
+    effective_target = target_triple or host_target_triple()
+    cmd = ["clang", "-x", "ir", "-", f"-{opt}"]
+    if target_triple:
+        cmd.append(f"--target={target_triple}")
+    if march:
+        cmd.append(f"-march={march}")
     if mode == "asm":
         cmd += ["-S", "-o", str(output_path)]
     elif mode == "obj":
         cmd += ["-c", "-o", str(output_path)]
     elif mode == "exe":
-        cmd += ["-o", str(output_path), "-lm", "-pthread"]
+        cmd += ["-o", str(output_path)]
+        is_windows_msvc = "windows-msvc" in effective_target.lower() or (
+            platform.system() == "Windows" and "mingw" not in effective_target.lower()
+        )
+        if not is_windows_msvc:
+            cmd += ["-lm", "-pthread"]
         for lib in link_libs or []:
             cmd.append(f"-l{lib}")
     else:
@@ -99,6 +123,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         src_path,
         faithful_loops=not args.allow_backend_loop_opt,
         check_alias=args.check_alias,
+        target_triple=args.target,
     )
     if args.report == "json":
         rep = build_report(checked, str(src_path), timings_ms=timings, backend_info={"mode": "check"})
@@ -115,6 +140,7 @@ def cmd_build(args: argparse.Namespace) -> int:
         src_path,
         faithful_loops=faithful,
         check_alias=args.check_alias,
+        target_triple=args.target,
     )
 
     if args.emit_ir:
@@ -127,23 +153,29 @@ def cmd_build(args: argparse.Namespace) -> int:
 
     asm_text: str | None = None
     want_report = args.report == "json" or args.report_file is not None
+    march = None if (args.target and args.march == "native") else args.march
 
     if args.emit_asm:
         out_path = Path(args.output) if args.output else src_path.with_suffix(".s")
-        timings["backend_ms"] = invoke_clang(ir, out_path, mode="asm", opt=args.opt, march=args.march)
+        timings["backend_ms"] = invoke_clang(
+            ir, out_path, mode="asm", opt=args.opt, march=march, target_triple=args.target
+        )
         if want_report:
             asm_text = out_path.read_text(encoding="utf-8")
     else:
         mode = "obj" if args.emit_obj else "exe"
-        default_out = src_path.with_suffix(".o") if mode == "obj" else src_path.with_suffix("")
+        exe_suffix = ".exe" if platform.system() == "Windows" else ""
+        default_out = src_path.with_suffix(".o") if mode == "obj" else src_path.with_suffix(exe_suffix)
         out_path = Path(args.output) if args.output else default_out
         timings["backend_ms"] = invoke_clang(
-            ir, out_path, mode=mode, opt=args.opt, march=args.march, link_libs=args.link
+            ir, out_path, mode=mode, opt=args.opt, march=march, target_triple=args.target, link_libs=args.link
         )
         if want_report:
             with tempfile.TemporaryDirectory() as td:
                 asm_path = Path(td) / "out.s"
-                timings["report_asm_ms"] = invoke_clang(ir, asm_path, mode="asm", opt=args.opt, march=args.march)
+                timings["report_asm_ms"] = invoke_clang(
+                    ir, asm_path, mode="asm", opt=args.opt, march=march, target_triple=args.target
+                )
                 asm_text = asm_path.read_text(encoding="utf-8")
 
     if want_report:
@@ -154,8 +186,9 @@ def cmd_build(args: argparse.Namespace) -> int:
             timings_ms=timings,
             backend_info={
                 "backend": "llvm-ir+clang",
+                "target": args.target or host_target_triple(),
                 "opt": args.opt,
-                "march": args.march,
+                "march": march or "default",
                 "faithful_loops": faithful,
                 "check_alias": args.check_alias,
             },
@@ -172,10 +205,14 @@ def cmd_run(args: argparse.Namespace) -> int:
         src_path,
         faithful_loops=faithful,
         check_alias=args.check_alias,
+        target_triple=args.target,
     )
     with tempfile.TemporaryDirectory() as td:
-        exe_path = Path(td) / "lane_out"
-        invoke_clang(ir, exe_path, mode="exe", opt=args.opt, march=args.march, link_libs=args.link)
+        exe_name = "lane_out.exe" if platform.system() == "Windows" else "lane_out"
+        exe_path = Path(td) / exe_name
+        invoke_clang(
+            ir, exe_path, mode="exe", opt=args.opt, march=args.march, target_triple=args.target, link_libs=args.link
+        )
         proc = subprocess.run([str(exe_path)] + (args.prog_args or []))
         return proc.returncode
 
@@ -196,6 +233,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         sp.add_argument("input", help="Path to .lane source file")
         sp.add_argument("--opt", default="O2", choices=["O0", "O1", "O2", "O3"], help="Clang backend optimization level (default: O2)")
         sp.add_argument("--march", default="native", help="Target CPU architecture for clang (default: native)")
+        sp.add_argument("--target", default=None, help="Explicit LLVM target triple (e.g. x86_64-pc-windows-msvc, aarch64-unknown-linux-gnu)")
         sp.add_argument(
             "--allow-backend-loop-opt",
             action="store_true",
