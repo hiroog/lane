@@ -70,9 +70,9 @@ fn main() -> i32 {
     }
     let hash_mt: u64 = fnv1a_hash(fb_mt, fb_size);
 
-    printf("Lane (1T AVX2)       : %llux%llu (4xAA, 64 spheres, 4b) -> %6.2f ms (%5.2f FPS)\n",
+    printf("Lane (1T AVX-512)    : %llux%llu (4xAA, 64 spheres, 4b) -> %6.2f ms (%5.2f FPS)\n",
            width, height, best_st, 1000.0 / best_st);
-    printf("Lane (%lluT lock-free)  : %llux%llu (4xAA, 64 spheres, 4b) -> %6.2f ms (%5.2f FPS)  [scaling=%.2fx, bit_exact=%d]\n",
+    printf("Lane (%lluT AVX-512)   : %llux%llu (4xAA, 64 spheres, 4b) -> %6.2f ms (%5.2f FPS)  [scaling=%.2fx, bit_exact=%d]\n",
            ncpus, width, height, best_mt, 1000.0 / best_mt, best_st / best_mt, select(hash_st == hash_mt, 1, 0));
 
     // Write binary PPM (P6)

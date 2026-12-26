@@ -1,191 +1,243 @@
-// AI-Tuned 3D Raytracer Shading & Framebuffer Renderer (100% Lane)
+// AI-Tuned 100% 512-Bit AVX-512 16-Ray Wavefront 3D Raytracer Renderer (100% Lane)
 import "scene.lane";
 import "intersect.lane";
 
-struct Rgb {
-    r: f32,
-    g: f32,
-    b: f32,
+struct Rgb16 {
+    r: f32x16,
+    g: f32x16,
+    b: f32x16,
 }
 
 @inline(always)
-fn floor_i32(x: f32) -> i32 {
-    let ix: i32 = cast(x, i32);
-    return select(x < cast(ix, f32), ix - 1, ix);
+fn floor_i32_16(x: f32x16) -> i32x16 {
+    let ix: i32x16 = cast(x, i32x16);
+    return select(x < cast(ix, f32x16), ix - splat(i32x16, 1), ix);
 }
 
 @inline(always)
-fn clamp01(x: f32) -> f32 {
-    return min(max(x, 0.0), 1.0);
+fn clamp01_16(x: f32x16) -> f32x16 {
+    return min(max(x, splat(f32x16, 0.0)), splat(f32x16, 1.0));
 }
 
 @inline(always)
-fn sky_color(dy: f32, lx: f32, ly: f32, lz: f32, dx: f32, dz: f32) -> Rgb {
-    let t: f32 = clamp01(dy * 0.5 + 0.5);
-    let inv_t: f32 = 1.0 - t;
-    var r: f32 = inv_t * 0.92 + t * 0.14;
-    var g: f32 = inv_t * 0.78 + t * 0.34;
-    var b: f32 = inv_t * 0.68 + t * 0.78;
+fn sky_color_16(dx: f32x16, dy: f32x16, dz: f32x16) -> Rgb16 {
+    let lx16: f32x16 = splat(f32x16, 0.53452248);
+    let ly16: f32x16 = splat(f32x16, 0.74833148);
+    let lz16: f32x16 = splat(f32x16, 0.39554664);
+    let one16: f32x16 = splat(f32x16, 1.0);
+    let half16: f32x16 = splat(f32x16, 0.5);
 
-    let sun_dot: f32 = max(dx * lx + dy * ly + dz * lz, 0.0);
-    let s2: f32 = sun_dot * sun_dot;
-    let s4: f32 = s2 * s2;
-    let s16: f32 = s4 * s4 * s4 * s4;
-    let glow: f32 = s16 * s16 * 1.4;
-    r = r + glow * 1.0;
-    g = g + glow * 0.85;
-    b = b + glow * 0.55;
-    return Rgb { r: r, g: g, b: b };
+    let t: f32x16 = clamp01_16(fma(dy, half16, half16));
+    let inv_t: f32x16 = one16 - t;
+
+    let sun_dot: f32x16 = max(fma(dx, lx16, fma(dy, ly16, dz * lz16)), splat(f32x16, 0.0));
+    let s2: f32x16 = sun_dot * sun_dot;
+    let s4: f32x16 = s2 * s2;
+    let s8: f32x16 = s4 * s4;
+    let s16: f32x16 = s8 * s8;
+    let glow: f32x16 = s16 * s16 * splat(f32x16, 1.4);
+
+    let r: f32x16 = fma(inv_t, splat(f32x16, 0.92), fma(t, splat(f32x16, 0.14), glow));
+    let g: f32x16 = fma(inv_t, splat(f32x16, 0.78), fma(t, splat(f32x16, 0.34), glow * splat(f32x16, 0.85)));
+    let b: f32x16 = fma(inv_t, splat(f32x16, 0.68), fma(t, splat(f32x16, 0.78), glow * splat(f32x16, 0.55)));
+    return Rgb16 { r: r, g: g, b: b };
 }
 
+// 16-Ray Wavefront Shading Loop (4 pixels x 2x2 AA shaded simultaneously in 512-bit ZMM!)
 @inline(never)
 @hot
 @cc(fast)
-fn shade_from_primary_hit(
+fn shade_packet16(
     s: *const Scene,
-    init_ox: f32, init_oy: f32, init_oz: f32,
-    init_dx: f32, init_dy: f32, init_dz: f32,
-    first_t: f32, first_idx: i32,
-) -> Rgb {
-    let lx: f32 = 0.53452248;
-    let ly: f32 = 0.74833148;
-    let lz: f32 = 0.39554664;
+    pc: *const PrimaryCache,
+    cam_x: f32, cam_y: f32, cam_z: f32,
+    rdx: *const f32, rdy: *const f32, rdz: *const f32,
+    init_t: *const f32, init_idx: *const i32,
+    out_r: *f32, out_g: *f32, out_b: *f32,
+) -> void {
+    let zero16: f32x16 = splat(f32x16, 0.0);
+    let one16: f32x16  = splat(f32x16, 1.0);
+    let lx16: f32x16   = splat(f32x16, 0.53452248);
+    let ly16: f32x16   = splat(f32x16, 0.74833148);
+    let lz16: f32x16   = splat(f32x16, 0.39554664);
 
-    if first_idx == -2 {
-        return sky_color(init_dy, lx, ly, lz, init_dx, init_dz);
-    }
+    var ox: f32x16 = splat(f32x16, cam_x);
+    var oy: f32x16 = splat(f32x16, cam_y);
+    var oz: f32x16 = splat(f32x16, cam_z);
+    var dx: f32x16 = load_unaligned(f32x16, rdx);
+    var dy: f32x16 = load_unaligned(f32x16, rdy);
+    var dz: f32x16 = load_unaligned(f32x16, rdz);
+    var cur_t: f32x16    = load_unaligned(f32x16, init_t);
+    var cur_idx: i32x16  = load_unaligned(i32x16, init_idx);
 
-    var ox: f32 = init_ox;
-    var oy: f32 = init_oy;
-    var oz: f32 = init_oz;
-    var dx: f32 = init_dx;
-    var dy: f32 = init_dy;
-    var dz: f32 = init_dz;
+    var acc_r: f32x16 = zero16;
+    var acc_g: f32x16 = zero16;
+    var acc_b: f32x16 = zero16;
+    var att_r: f32x16 = one16;
+    var att_g: f32x16 = one16;
+    var att_b: f32x16 = one16;
 
-    var cur_t: f32 = first_t;
-    var cur_idx: i32 = first_idx;
+    var active: mask16 = cur_idx == cur_idx; // all 16 lanes true
 
-    var acc_r: f32 = 0.0;
-    var acc_g: f32 = 0.0;
-    var acc_b: f32 = 0.0;
-    var att_r: f32 = 1.0;
-    var att_g: f32 = 1.0;
-    var att_b: f32 = 1.0;
+    // Bitmask-to-mask16 lookup helper vector: bit_tbl[k] = 1 << k
+    var bit_arr: [u32; 16];
+    bit_arr[0] = 1;     bit_arr[1] = 2;     bit_arr[2] = 4;     bit_arr[3] = 8;
+    bit_arr[4] = 16;    bit_arr[5] = 32;    bit_arr[6] = 64;    bit_arr[7] = 128;
+    bit_arr[8] = 256;   bit_arr[9] = 512;   bit_arr[10] = 1024; bit_arr[11] = 2048;
+    bit_arr[12] = 4096; bit_arr[13] = 8192; bit_arr[14] = 16384; bit_arr[15] = 32768;
+    let bit_lanes: u32x16 = load_unaligned(u32x16, &bit_arr[0]);
+    let uzero16: u32x16   = splat(u32x16, 0);
 
     var bounce: i32 = 0;
     loop {
         if bounce >= 4 { break; }
 
         if bounce > 0 {
-            var hit: HitInfo = HitInfo { t: 0.0, idx: -2 };
-            trace_closest(s, ox, oy, oz, dx, dy, dz, &hit);
-            cur_t = hit.t;
-            cur_idx = hit.idx;
-            if cur_idx == -2 {
-                let sky: Rgb = sky_color(dy, lx, ly, lz, dx, dz);
-                acc_r = fma(att_r, sky.r, acc_r);
-                acc_g = fma(att_g, sky.g, acc_g);
-                acc_b = fma(att_b, sky.b, acc_b);
-                break;
+            var next_t: [f32; 16];
+            var next_idx: [i32; 16];
+            trace_closest_packet16(s, ox, oy, oz, dx, dy, dz, bitmask(active), &next_t[0], &next_idx[0]);
+            cur_t = load_unaligned(f32x16, &next_t[0]);
+            cur_idx = load_unaligned(i32x16, &next_idx[0]);
+        }
+
+        // Handle sky misses for all active lanes in ONE 512-bit SIMD block!
+        let is_sky: mask16 = active & (cur_idx == splat(i32x16, -2));
+        if any(is_sky) {
+            let sky: Rgb16 = sky_color_16(dx, dy, dz);
+            acc_r = select(is_sky, fma(att_r, sky.r, acc_r), acc_r);
+            acc_g = select(is_sky, fma(att_g, sky.g, acc_g), acc_g);
+            acc_b = select(is_sky, fma(att_b, sky.b, acc_b), acc_b);
+            active = active & !is_sky;
+            if !any(active) { break; }
+        }
+
+        // Hit position for all 16 rays
+        let px: f32x16 = fma(dx, cur_t, ox);
+        let py: f32x16 = fma(dy, cur_t, oy);
+        let pz: f32x16 = fma(dz, cur_t, oz);
+
+        // Ground checkerboard material & normal (100% 512-bit SIMD!)
+        let cx: i32x16 = floor_i32_16(px * splat(f32x16, 0.65));
+        let cz: i32x16 = floor_i32_16(pz * splat(f32x16, 0.65));
+        let is_light: mask16 = ((cx ^ cz) & splat(i32x16, 1)) == splat(i32x16, 0);
+
+        var nx: f32x16     = zero16;
+        var ny: f32x16     = one16;
+        var nz: f32x16     = zero16;
+        var base_r: f32x16 = select(is_light, splat(f32x16, 0.86), splat(f32x16, 0.16));
+        var base_g: f32x16 = select(is_light, splat(f32x16, 0.84), splat(f32x16, 0.19));
+        var base_b: f32x16 = select(is_light, splat(f32x16, 0.80), splat(f32x16, 0.24));
+        var refl: f32x16   = select(is_light, splat(f32x16, 0.22), splat(f32x16, 0.32));
+
+        // Sphere normal & material lookup (only runs for lanes that hit a sphere!)
+        let is_sph: mask16 = active & (cur_idx >= splat(i32x16, 0));
+        if any(is_sph) {
+            var id_arr: [i32; 16];
+            store_unaligned(&id_arr[0], cur_idx);
+            var scx: [f32; 16]; var scy: [f32; 16]; var scz: [f32; 16];
+            var smr: [f32; 16]; var smg: [f32; 16]; var smb: [f32; 16]; var smrf: [f32; 16];
+            var m: u32 = bitmask(is_sph);
+            loop {
+                if m == 0 { break; }
+                let lane: u64 = cast(ctz(m), u64);
+                m = m & (m - 1);
+                let sid: u64 = cast(id_arr[lane], u64);
+                scx[lane]  = s.sx[sid];
+                scy[lane]  = s.sy[sid];
+                scz[lane]  = s.sz[sid];
+                smr[lane]  = s.mr[sid];
+                smg[lane]  = s.mg[sid];
+                smb[lane]  = s.mb[sid];
+                smrf[lane] = s.mrefl[sid];
             }
+            let gx: f32x16 = px - load_unaligned(f32x16, &scx[0]);
+            let gy: f32x16 = py - load_unaligned(f32x16, &scy[0]);
+            let gz: f32x16 = pz - load_unaligned(f32x16, &scz[0]);
+            let g2: f32x16 = fma(gx, gx, fma(gy, gy, gz * gz));
+            let inv_len: f32x16 = one16 / sqrt(select(is_sph, g2, one16));
+            nx     = select(is_sph, gx * inv_len, nx);
+            ny     = select(is_sph, gy * inv_len, ny);
+            nz     = select(is_sph, gz * inv_len, nz);
+            base_r = select(is_sph, load_unaligned(f32x16, &smr[0]),  base_r);
+            base_g = select(is_sph, load_unaligned(f32x16, &smg[0]),  base_g);
+            base_b = select(is_sph, load_unaligned(f32x16, &smb[0]),  base_b);
+            refl   = select(is_sph, load_unaligned(f32x16, &smrf[0]), refl);
         }
 
-        let px: f32 = fma(dx, cur_t, ox);
-        let py: f32 = fma(dy, cur_t, oy);
-        let pz: f32 = fma(dz, cur_t, oz);
+        // Shadow origin + 16-Ray Parallel Shadow Query
+        let eps16: f32x16 = splat(f32x16, 0.002);
+        let sox: f32x16 = fma(nx, eps16, px);
+        let soy: f32x16 = fma(ny, eps16, py);
+        let soz: f32x16 = fma(nz, eps16, pz);
+        let sh_bits: u32 = trace_shadow_packet16(s, pc, sox, soy, soz, bitmask(active));
+        let in_shadow: mask16 = (splat(u32x16, sh_bits) & bit_lanes) != uzero16;
 
-        var nx: f32 = 0.0;
-        var ny: f32 = 1.0;
-        var nz: f32 = 0.0;
-        var base_r: f32 = 0.8;
-        var base_g: f32 = 0.8;
-        var base_b: f32 = 0.8;
-        var refl: f32 = 0.25;
+        // Diffuse + hemisphere ambient (16 rays in parallel!)
+        let ndotl: f32x16 = max(fma(nx, lx16, fma(ny, ly16, nz * lz16)), zero16);
+        let diff: f32x16  = select(in_shadow, zero16, ndotl);
 
-        if cur_idx == -1 {
-            let cx: i32 = floor_i32(px * 0.65);
-            let cz: i32 = floor_i32(pz * 0.65);
-            let is_light: bool = ((cx ^ cz) & 1) == 0;
-            base_r = select(is_light, 0.86, 0.16);
-            base_g = select(is_light, 0.84, 0.19);
-            base_b = select(is_light, 0.80, 0.24);
-            refl = select(is_light, 0.22, 0.32);
-        } else {
-            let id: u64 = cast(cur_idx, u64);
-            let gx: f32 = px - s.sx[id];
-            let gy: f32 = py - s.sy[id];
-            let gz: f32 = pz - s.sz[id];
-            let inv_len: f32 = 1.0 / sqrt(fma(gx, gx, fma(gy, gy, gz * gz)));
-            nx = gx * inv_len;
-            ny = gy * inv_len;
-            nz = gz * inv_len;
-            base_r = s.mr[id];
-            base_g = s.mg[id];
-            base_b = s.mb[id];
-            refl = s.mrefl[id];
-        }
+        let hemi: f32x16  = fma(ny, splat(f32x16, 0.5), splat(f32x16, 0.5));
+        let amb_r: f32x16 = fma(hemi, splat(f32x16, 0.14), splat(f32x16, 0.06));
+        let amb_g: f32x16 = fma(hemi, splat(f32x16, 0.18), splat(f32x16, 0.06));
+        let amb_b: f32x16 = fma(hemi, splat(f32x16, 0.26), splat(f32x16, 0.07));
 
-        let sox: f32 = fma(nx, 0.002, px);
-        let soy: f32 = fma(ny, 0.002, py);
-        let soz: f32 = fma(nz, 0.002, pz);
-        let in_shadow: bool = trace_shadow_any(s, sox, soy, soz, lx, ly, lz);
+        var lit_r: f32x16 = base_r * fma(diff, splat(f32x16, 1.15), amb_r);
+        var lit_g: f32x16 = base_g * fma(diff, splat(f32x16, 1.08), amb_g);
+        var lit_b: f32x16 = base_b * fma(diff, splat(f32x16, 0.96), amb_b);
 
-        let ndotl: f32 = max(fma(nx, lx, fma(ny, ly, nz * lz)), 0.0);
-        let diff: f32 = select(in_shadow, 0.0, ndotl);
-
-        let hemi: f32 = 0.5 * ny + 0.5;
-        let amb_r: f32 = 0.14 * hemi + 0.06;
-        let amb_g: f32 = 0.18 * hemi + 0.06;
-        let amb_b: f32 = 0.26 * hemi + 0.07;
-
-        var lit_r: f32 = base_r * (amb_r + diff * 1.15);
-        var lit_g: f32 = base_g * (amb_g + diff * 1.08);
-        var lit_b: f32 = base_b * (amb_b + diff * 0.96);
-
-        if !in_shadow && ndotl > 0.0 {
-            let hx: f32 = lx - dx;
-            let hy: f32 = ly - dy;
-            let hz: f32 = lz - dz;
-            let hinv: f32 = 1.0 / sqrt(fma(hx, hx, fma(hy, hy, hz * hz)));
-            let ndoth: f32 = max(fma(nx, hx * hinv, fma(ny, hy * hinv, nz * hz * hinv)), 0.0);
-            let p2: f32 = ndoth * ndoth;
-            let p4: f32 = p2 * p2;
-            let p8: f32 = p4 * p4;
-            let p32: f32 = p8 * p8 * p8 * p8;
-            let spec: f32 = p32 * (0.35 + refl * 0.85);
+        // Blinn-Phong specular (16 rays in ONE 512-bit sqrt + div!)
+        let spec_m: mask16 = active & !in_shadow & (ndotl > zero16);
+        if any(spec_m) {
+            let hx: f32x16 = lx16 - dx;
+            let hy: f32x16 = ly16 - dy;
+            let hz: f32x16 = lz16 - dz;
+            let hinv: f32x16 = one16 / sqrt(fma(hx, hx, fma(hy, hy, hz * hz)));
+            let ndoth: f32x16 = max(fma(nx, hx * hinv, fma(ny, hy * hinv, nz * hz * hinv)), zero16);
+            let p2: f32x16 = ndoth * ndoth;
+            let p4: f32x16 = p2 * p2;
+            let p8: f32x16 = p4 * p4;
+            let p16: f32x16 = p8 * p8;
+            let p32: f32x16 = p16 * p16;
+            let spec: f32x16 = select(spec_m, p32 * fma(refl, splat(f32x16, 0.85), splat(f32x16, 0.35)), zero16);
             lit_r = lit_r + spec;
-            lit_g = lit_g + spec * 0.96;
-            lit_b = lit_b + spec * 0.90;
+            lit_g = fma(spec, splat(f32x16, 0.96), lit_g);
+            lit_b = fma(spec, splat(f32x16, 0.90), lit_b);
         }
 
-        let fog: f32 = clamp01(1.0 - cur_t * 0.011);
-        let fog_inv: f32 = 1.0 - fog;
-        let sky_fog: Rgb = sky_color(max(dy, 0.05), lx, ly, lz, dx, dz);
+        // Distance atmospheric fog (16 rays in parallel!)
+        let fog: f32x16 = clamp01_16(fma(cur_t, splat(f32x16, -0.011), one16));
+        let fog_inv: f32x16 = one16 - fog;
+        let sky_fog: Rgb16 = sky_color_16(dx, max(dy, splat(f32x16, 0.05)), dz);
         lit_r = fma(lit_r, fog, sky_fog.r * fog_inv);
         lit_g = fma(lit_g, fog, sky_fog.g * fog_inv);
         lit_b = fma(lit_b, fog, sky_fog.b * fog_inv);
 
-        let ndotv: f32 = clamp01(-(dx * nx + dy * ny + dz * nz));
-        let om: f32 = 1.0 - ndotv;
-        let fresnel: f32 = refl + (1.0 - refl) * (om * om * om * om) * 0.45;
-        let eff_refl: f32 = fresnel * fog;
-        let keep: f32 = 1.0 - eff_refl;
+        // Fresnel + color accumulation
+        let ndotv: f32x16 = clamp01_16(-(fma(dx, nx, fma(dy, ny, dz * nz))));
+        let om: f32x16 = one16 - ndotv;
+        let om2: f32x16 = om * om;
+        let fresnel: f32x16 = fma((one16 - refl) * (om2 * om2), splat(f32x16, 0.45), refl);
+        let eff_refl: f32x16 = fresnel * fog;
+        let keep: f32x16 = one16 - eff_refl;
 
-        acc_r = fma(att_r * keep, lit_r, acc_r);
-        acc_g = fma(att_g * keep, lit_g, acc_g);
-        acc_b = fma(att_b * keep, lit_b, acc_b);
+        acc_r = select(active, fma(att_r * keep, lit_r, acc_r), acc_r);
+        acc_g = select(active, fma(att_g * keep, lit_g, acc_g), acc_g);
+        acc_b = select(active, fma(att_b * keep, lit_b, acc_b), acc_b);
 
-        if eff_refl < 0.03 { break; }
+        active = active & (eff_refl >= splat(f32x16, 0.03));
+        if !any(active) || bounce == 3 { break; }
 
-        att_r = att_r * eff_refl * (0.35 + 0.65 * base_r);
-        att_g = att_g * eff_refl * (0.35 + 0.65 * base_g);
-        att_b = att_b * eff_refl * (0.35 + 0.65 * base_b);
+        // Reflection ray & attenuation update for continuing lanes
+        let c35: f32x16 = splat(f32x16, 0.35);
+        let c65: f32x16 = splat(f32x16, 0.65);
+        att_r = att_r * eff_refl * fma(base_r, c65, c35);
+        att_g = att_g * eff_refl * fma(base_g, c65, c35);
+        att_b = att_b * eff_refl * fma(base_b, c65, c35);
 
-        let ddotn: f32 = fma(dx, nx, fma(dy, ny, dz * nz));
-        let two_dn: f32 = 2.0 * ddotn;
-        dx = dx - two_dn * nx;
-        dy = dy - two_dn * ny;
-        dz = dz - two_dn * nz;
+        let two_dn: f32x16 = splat(f32x16, 2.0) * fma(dx, nx, fma(dy, ny, dz * nz));
+        dx = fma(-two_dn, nx, dx);
+        dy = fma(-two_dn, ny, dy);
+        dz = fma(-two_dn, nz, dz);
         ox = sox;
         oy = soy;
         oz = soz;
@@ -193,7 +245,9 @@ fn shade_from_primary_hit(
         bounce = bounce + 1;
     }
 
-    return Rgb { r: acc_r, g: acc_g, b: acc_b };
+    store_unaligned(out_r, acc_r);
+    store_unaligned(out_g, acc_g);
+    store_unaligned(out_b, acc_b);
 }
 
 extern "C" fn pthread_create(
@@ -230,11 +284,30 @@ fn render_rows(
     let inv_hf: f32 = 1.0 / hf;
     let aspect_fov: f32 = (wf * inv_hf) * 0.62;
     let fov_scale: f32 = 0.62;
+    let u_step: f32 = inv_wf * 2.0 * aspect_fov;
 
-    var rdx: [f32; 4];
-    var rdy: [f32; 4];
-    var rdz: [f32; 4];
-    var hits: [HitInfo; 4];
+    var x_offs_arr: [f32; 16];
+    x_offs_arr[0]  = 0.25; x_offs_arr[1]  = 0.75; x_offs_arr[2]  = 0.25; x_offs_arr[3]  = 0.75;
+    x_offs_arr[4]  = 1.25; x_offs_arr[5]  = 1.75; x_offs_arr[6]  = 1.25; x_offs_arr[7]  = 1.75;
+    x_offs_arr[8]  = 2.25; x_offs_arr[9]  = 2.75; x_offs_arr[10] = 2.25; x_offs_arr[11] = 2.75;
+    x_offs_arr[12] = 3.25; x_offs_arr[13] = 3.75; x_offs_arr[14] = 3.25; x_offs_arr[15] = 3.75;
+    let x_offs16: f32x16 = load_unaligned(f32x16, &x_offs_arr[0]);
+    let u_step16: f32x16 = splat(f32x16, u_step);
+    let afov16: f32x16   = splat(f32x16, aspect_fov);
+    let one16: f32x16    = splat(f32x16, 1.0);
+    let zero4: f32x4     = splat(f32x4, 0.0);
+    let one4: f32x4      = splat(f32x4, 1.0);
+    let tm35_4: f32x4    = splat(f32x4, 0.35);
+    let c255_4: f32x4    = splat(f32x4, 255.0);
+
+    var rdx: [f32; 16];
+    var rdy: [f32; 16];
+    var rdz: [f32; 16];
+    var ht: [f32; 16];
+    var hidx: [i32; 16];
+    var cr: [f32; 16];
+    var cg: [f32; 16];
+    var cb: [f32; 16];
 
     var y: u64 = y_start;
     loop {
@@ -250,43 +323,86 @@ fn render_rows(
         let yz0_sq: f32 = fma(dy0_raw, dy0_raw, dz0_raw * dz0_raw);
         let yz1_sq: f32 = fma(dy1_raw, dy1_raw, dz1_raw * dz1_raw);
 
+        var dy_raw_arr: [f32; 16];
+        var dz_raw_arr: [f32; 16];
+        var yz_sq_arr: [f32; 16];
+        var p: u64 = 0;
+        loop {
+            if p >= 16 { break; }
+            dy_raw_arr[p]     = dy0_raw; dy_raw_arr[p + 1] = dy0_raw;
+            dy_raw_arr[p + 2] = dy1_raw; dy_raw_arr[p + 3] = dy1_raw;
+            dz_raw_arr[p]     = dz0_raw; dz_raw_arr[p + 1] = dz0_raw;
+            dz_raw_arr[p + 2] = dz1_raw; dz_raw_arr[p + 3] = dz1_raw;
+            yz_sq_arr[p]      = yz0_sq;  yz_sq_arr[p + 1]  = yz0_sq;
+            yz_sq_arr[p + 2]  = yz1_sq;  yz_sq_arr[p + 3]  = yz1_sq;
+            p = p + 4;
+        }
+        let dy_raw16: f32x16 = load_unaligned(f32x16, &dy_raw_arr[0]);
+        let dz_raw16: f32x16 = load_unaligned(f32x16, &dz_raw_arr[0]);
+        let yz_sq16: f32x16  = load_unaligned(f32x16, &yz_sq_arr[0]);
+
         var x: u64 = 0;
         loop {
             if @unlikely(x >= width) { break; }
-            let xf: f32 = cast(x, f32);
-            let u0: f32 = ((xf + 0.25) * inv_wf * 2.0 - 1.0) * aspect_fov;
-            let u1: f32 = ((xf + 0.75) * inv_wf * 2.0 - 1.0) * aspect_fov;
 
-            let il0: f32 = 1.0 / sqrt(fma(u0, u0, yz0_sq));
-            let il1: f32 = 1.0 / sqrt(fma(u1, u1, yz0_sq));
-            let il2: f32 = 1.0 / sqrt(fma(u0, u0, yz1_sq));
-            let il3: f32 = 1.0 / sqrt(fma(u1, u1, yz1_sq));
+            // 16 primary rays generated & normalized in ONE 512-bit sqrt + div!
+            let u16: f32x16 = fma(splat(f32x16, cast(x, f32)) + x_offs16, u_step16, -afov16);
+            let il16: f32x16 = one16 / sqrt(fma(u16, u16, yz_sq16));
+            let dx16: f32x16 = u16 * il16;
+            let dy16: f32x16 = dy_raw16 * il16;
+            let dz16: f32x16 = dz_raw16 * il16;
+            store_unaligned(&rdx[0], dx16);
+            store_unaligned(&rdy[0], dy16);
+            store_unaligned(&rdz[0], dz16);
 
-            rdx[0] = u0 * il0; rdy[0] = dy0_raw * il0; rdz[0] = dz0_raw * il0;
-            rdx[1] = u1 * il1; rdy[1] = dy0_raw * il1; rdz[1] = dz0_raw * il1;
-            rdx[2] = u0 * il2; rdy[2] = dy1_raw * il2; rdz[2] = dz1_raw * il2;
-            rdx[3] = u1 * il3; rdy[3] = dy1_raw * il3; rdz[3] = dz1_raw * il3;
+            let any_hit: bool = trace_primary_packet16(pcache, cam_y, &rdx[0], &rdy[0], &rdz[0], &ht[0], &hidx[0]);
 
-            trace_primary_packet4(pcache, cam_y, &rdx[0], &rdy[0], &rdz[0], &hits[0]);
+            if !any_hit {
+                let sky: Rgb16 = sky_color_16(dx16, dy16, dz16);
+                store_unaligned(&cr[0], sky.r);
+                store_unaligned(&cg[0], sky.g);
+                store_unaligned(&cb[0], sky.b);
+            } else {
+                shade_packet16(s, pcache, cam_x, cam_y, cam_z, &rdx[0], &rdy[0], &rdz[0], &ht[0], &hidx[0], &cr[0], &cg[0], &cb[0]);
+            }
 
-            let c0: Rgb = shade_from_primary_hit(s, cam_x, cam_y, cam_z, rdx[0], rdy[0], rdz[0], hits[0].t, hits[0].idx);
-            let c1: Rgb = shade_from_primary_hit(s, cam_x, cam_y, cam_z, rdx[1], rdy[1], rdz[1], hits[1].t, hits[1].idx);
-            let c2: Rgb = shade_from_primary_hit(s, cam_x, cam_y, cam_z, rdx[2], rdy[2], rdz[2], hits[2].t, hits[2].idx);
-            let c3: Rgb = shade_from_primary_hit(s, cam_x, cam_y, cam_z, rdx[3], rdy[3], rdz[3], hits[3].t, hits[3].idx);
+            // 4-pixel AA average + SIMD tonemap + gamma sqrt!
+            var ar4_a: [f32; 4]; var ag4_a: [f32; 4]; var ab4_a: [f32; 4];
+            ar4_a[0] = (cr[0] + cr[1] + cr[2] + cr[3]) * 0.25;
+            ar4_a[1] = (cr[4] + cr[5] + cr[6] + cr[7]) * 0.25;
+            ar4_a[2] = (cr[8] + cr[9] + cr[10] + cr[11]) * 0.25;
+            ar4_a[3] = (cr[12] + cr[13] + cr[14] + cr[15]) * 0.25;
 
-            let ar: f32 = (c0.r + c1.r + c2.r + c3.r) * 0.25;
-            let ag: f32 = (c0.g + c1.g + c2.g + c3.g) * 0.25;
-            let ab: f32 = (c0.b + c1.b + c2.b + c3.b) * 0.25;
-            let tr: f32 = sqrt(clamp01(ar / (1.0 + ar * 0.35)));
-            let tg: f32 = sqrt(clamp01(ag / (1.0 + ag * 0.35)));
-            let tb: f32 = sqrt(clamp01(ab / (1.0 + ab * 0.35)));
+            ag4_a[0] = (cg[0] + cg[1] + cg[2] + cg[3]) * 0.25;
+            ag4_a[1] = (cg[4] + cg[5] + cg[6] + cg[7]) * 0.25;
+            ag4_a[2] = (cg[8] + cg[9] + cg[10] + cg[11]) * 0.25;
+            ag4_a[3] = (cg[12] + cg[13] + cg[14] + cg[15]) * 0.25;
+
+            ab4_a[0] = (cb[0] + cb[1] + cb[2] + cb[3]) * 0.25;
+            ab4_a[1] = (cb[4] + cb[5] + cb[6] + cb[7]) * 0.25;
+            ab4_a[2] = (cb[8] + cb[9] + cb[10] + cb[11]) * 0.25;
+            ab4_a[3] = (cb[12] + cb[13] + cb[14] + cb[15]) * 0.25;
+
+            let ar4: f32x4 = load_unaligned(f32x4, &ar4_a[0]);
+            let ag4: f32x4 = load_unaligned(f32x4, &ag4_a[0]);
+            let ab4: f32x4 = load_unaligned(f32x4, &ab4_a[0]);
+
+            let tr4: i32x4 = cast(sqrt(min(max(ar4 / fma(ar4, tm35_4, one4), zero4), one4)) * c255_4, i32x4);
+            let tg4: i32x4 = cast(sqrt(min(max(ag4 / fma(ag4, tm35_4, one4), zero4), one4)) * c255_4, i32x4);
+            let tb4: i32x4 = cast(sqrt(min(max(ab4 / fma(ab4, tm35_4, one4), zero4), one4)) * c255_4, i32x4);
+
+            var ir: [i32; 4]; var ig: [i32; 4]; var ib: [i32; 4];
+            store_unaligned(&ir[0], tr4);
+            store_unaligned(&ig[0], tg4);
+            store_unaligned(&ib[0], tb4);
 
             let pidx: u64 = row_off + x * 3;
-            fb[pidx]     = cast(tr * 255.0, u8);
-            fb[pidx + 1] = cast(tg * 255.0, u8);
-            fb[pidx + 2] = cast(tb * 255.0, u8);
+            fb[pidx]      = cast(ir[0], u8); fb[pidx + 1]  = cast(ig[0], u8); fb[pidx + 2]  = cast(ib[0], u8);
+            fb[pidx + 3]  = cast(ir[1], u8); fb[pidx + 4]  = cast(ig[1], u8); fb[pidx + 5]  = cast(ib[1], u8);
+            fb[pidx + 6]  = cast(ir[2], u8); fb[pidx + 7]  = cast(ig[2], u8); fb[pidx + 8]  = cast(ib[2], u8);
+            fb[pidx + 9]  = cast(ir[3], u8); fb[pidx + 10] = cast(ig[3], u8); fb[pidx + 11] = cast(ib[3], u8);
 
-            x = x + 1;
+            x = x + 4;
         }
         y = y + 1;
     }

@@ -866,6 +866,12 @@ class Checker:
                     f"bitcast requires equal sizes: {src_ty.pretty()} ({src_ty.size()}B) vs {dst_ty.pretty()} ({dst_ty.size()}B)",
                     expr.span,
                 )
+            if name == "cast" and (isinstance(src_ty, VecType) or isinstance(dst_ty, VecType)):
+                if not (isinstance(src_ty, VecType) and isinstance(dst_ty, VecType) and src_ty.lanes == dst_ty.lanes):
+                    raise TypeError_(
+                        f"vector cast requires matching lane counts: {src_ty.pretty()} -> {dst_ty.pretty()}",
+                        expr.span,
+                    )
             return dst_ty
 
         if name in ("sizeof", "alignof"):

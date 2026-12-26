@@ -649,6 +649,39 @@ class LaneCompilerTests(unittest.TestCase):
             self.assertIn('target triple = "x86_64-pc-windows-msvc"', win_ir)
             self.assertIn("@puts(", win_ir)
 
+    def test_v05_simd_vector_cast_e2e(self) -> None:
+        src = """
+fn main() -> i32 {
+    var fin: [f32; 16];
+    var i: u64 = 0;
+    loop {
+        if i >= 16 { break; }
+        fin[i] = cast(i, f32) - 4.75;
+        i = i + 1;
+    }
+    let vf: f32x16 = load_unaligned(f32x16, &fin[0]);
+    let vi: i32x16 = cast(vf, i32x16);
+    let vf2: f32x16 = cast(vi, f32x16);
+    let fl: i32x16 = select(vf < vf2, vi - splat(i32x16, 1), vi);
+    var out: [i32; 16];
+    store_unaligned(&out[0], fl);
+    // floor(-4.75) = -5, floor(-3.75) = -4, ..., floor(10.25) = 10 -> sum = (-5+10)*16/2 = 40
+    var sum: i32 = 0;
+    i = 0;
+    loop {
+        if i >= 16 { break; }
+        sum = sum + out[i];
+        i = i + 1;
+    }
+    return select(sum == 40, 0, 1);
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            src_path = Path(td) / "vcast.lane"
+            src_path.write_text(src, encoding="utf-8")
+            proc = subprocess.run([str(LANE_BIN), "run", str(src_path)], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

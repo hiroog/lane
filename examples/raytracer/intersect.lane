@@ -1,6 +1,7 @@
-// AI-Tuned AVX2 f32x8 + mask8 Ray-Scene Intersection
-// - Zero-spill @inline(never) @cc(fast) kernels for bounce & shadow rays
-// - Precomputed camera-origin `cam_co` / `cam_c` + 4-ray primary AA packet kernel!
+// AI-Tuned AVX-512 16-Wide Wavefront Ray-Scene Intersection
+// - 16-Ray Primary Packet (4 pixels x 2x2 AA = 16 rays x 16 spheres = 256 tests/load)
+// - 16-Ray Parallel Shadow Packet (sqrt-free, precomputed s_dot_l & s_c2_r2, 2x unrolled)
+// - 16-Ray Parallel Bounce Closest-Hit + Hybrid popcnt fallback to 1-ray x 16-sphere!
 import "scene.lane";
 
 struct align(16) HitInfo {
@@ -13,135 +14,159 @@ struct align(64) PrimaryCache {
     coy: [f32; 64],
     coz: [f32; 64],
     cval: [f32; 64],
+    s_dot_l: [f32; 64],
+    s_c2_r2: [f32; 64],
     count: u64,
 }
 
 fn primary_cache_build(s: *const Scene, cam_x: f32, cam_y: f32, cam_z: f32, out: *PrimaryCache) -> void {
-    let ox8: f32x8 = splat(f32x8, cam_x);
-    let oy8: f32x8 = splat(f32x8, cam_y);
-    let oz8: f32x8 = splat(f32x8, cam_z);
+    let ox16: f32x16 = splat(f32x16, cam_x);
+    let oy16: f32x16 = splat(f32x16, cam_y);
+    let oz16: f32x16 = splat(f32x16, cam_z);
+    let lx16: f32x16 = splat(f32x16, 0.53452248);
+    let ly16: f32x16 = splat(f32x16, 0.74833148);
+    let lz16: f32x16 = splat(f32x16, 0.39554664);
     let count: u64 = s.count;
     out.count = count;
     var i: u64 = 0;
     loop {
         if @unlikely(i >= count) { break; }
-        let cox: f32x8 = load_aligned(f32x8, ptr_add(s.sx, i)) - ox8;
-        let coy: f32x8 = load_aligned(f32x8, ptr_add(s.sy, i)) - oy8;
-        let coz: f32x8 = load_aligned(f32x8, ptr_add(s.sz, i)) - oz8;
-        let r2: f32x8 = load_aligned(f32x8, ptr_add(s.sr2, i));
-        let c: f32x8 = fma(cox, cox, fma(coy, coy, fma(coz, coz, -r2)));
+        let sx: f32x16  = load_aligned(f32x16, ptr_add(s.sx, i));
+        let sy: f32x16  = load_aligned(f32x16, ptr_add(s.sy, i));
+        let sz: f32x16  = load_aligned(f32x16, ptr_add(s.sz, i));
+        let r2: f32x16  = load_aligned(f32x16, ptr_add(s.sr2, i));
+        let cox: f32x16 = sx - ox16;
+        let coy: f32x16 = sy - oy16;
+        let coz: f32x16 = sz - oz16;
+        let c: f32x16   = fma(cox, cox, fma(coy, coy, fma(coz, coz, -r2)));
+        let sdl: f32x16 = fma(sx, lx16, fma(sy, ly16, sz * lz16));
+        let sc2: f32x16 = fma(sx, sx, fma(sy, sy, fma(sz, sz, -r2)));
         store_aligned(ptr_add(&out.cox[0], i), cox);
         store_aligned(ptr_add(&out.coy[0], i), coy);
         store_aligned(ptr_add(&out.coz[0], i), coz);
         store_aligned(ptr_add(&out.cval[0], i), c);
-        i = i + 8;
+        store_aligned(ptr_add(&out.s_dot_l[0], i), sdl);
+        store_aligned(ptr_add(&out.s_c2_r2[0], i), sc2);
+        i = i + 16;
     }
 }
 
-// 4-Ray Primary Packet Intersection for 2x2 AA pixel!
-// Uses precomputed cam_co & cam_c -> only 3 FMAs + 1 FMA per ray, shared sphere loads across 4 rays!
+// 16-Ray Primary Packet Intersection (SoA outputs out_t[16] & out_idx[16])
+// Returns true if ANY of the 16 rays hit ground or a sphere (false => all 16 are pure sky!).
 @inline(never)
 @hot
 @cc(fast)
-fn trace_primary_packet4(
+fn trace_primary_packet16(
     pc: *const PrimaryCache,
     cam_y: f32,
     rdx: *const f32, rdy: *const f32, rdz: *const f32,
-    hits: *HitInfo,
-) -> void {
-    let zero8: f32x8 = splat(f32x8, 0.0);
-    let tmin8: f32x8 = splat(f32x8, 0.001);
+    out_t: *f32, out_idx: *i32,
+) -> bool {
+    let zero16: f32x16 = splat(f32x16, 0.0);
+    let tmin16: f32x16 = splat(f32x16, 0.001);
 
-    // Analytic ground plane for all 4 rays first
-    var bt: [f32x8; 4];
-    var bi: [i32x8; 4];
-    var g_t: [f32; 4];
-    var g_id: [i32; 4];
-    var hit_any: [bool; 4];
+    let rdy_v: f32x16 = load_unaligned(f32x16, rdy);
+    let hit_g: mask16 = rdy_v < splat(f32x16, -1.0e-5);
+    let safe_rdy: f32x16 = select(hit_g, rdy_v, splat(f32x16, -1.0));
+    let tg_v: f32x16 = splat(f32x16, -cam_y) / safe_rdy;
+    let valid_g: mask16 = hit_g & (tg_v > tmin16) & (tg_v < splat(f32x16, 1.0e6));
+    let init_t_v: f32x16 = select(valid_g, tg_v, splat(f32x16, 1.0e6));
+    let init_id_v: i32x16 = select(valid_g, splat(i32x16, -1), splat(i32x16, -2));
+    var any_non_sky: bool = any(valid_g);
 
+    var g_t: [f32; 16];
+    var g_id: [i32; 16];
+    store_unaligned(&g_t[0], init_t_v);
+    store_unaligned(&g_id[0], init_id_v);
+
+    var bt: [f32x16; 16];
+    var bi: [i32x16; 16];
+    var hit_any: [bool; 16];
+    let neg2_16: i32x16 = splat(i32x16, -2);
     var r: u64 = 0;
     loop {
-        if r >= 4 { break; }
-        var t0: f32 = 1.0e6;
-        var id0: i32 = -2;
-        if rdy[r] < -1.0e-5 {
-            let tg: f32 = -cam_y / rdy[r];
-            if tg > 0.001 && tg < t0 {
-                t0 = tg;
-                id0 = -1;
-            }
-        }
-        g_t[r] = t0;
-        g_id[r] = id0;
-        bt[r] = splat(f32x8, t0);
-        bi[r] = splat(i32x8, -2);
+        if r >= 16 { break; }
+        bt[r] = splat(f32x16, g_t[r]);
+        bi[r] = neg2_16;
         hit_any[r] = false;
         r = r + 1;
     }
 
-    var base_lanes: [i32; 8];
+    var base_lanes: [i32; 16];
     base_lanes[0] = 0; base_lanes[1] = 1; base_lanes[2] = 2; base_lanes[3] = 3;
     base_lanes[4] = 4; base_lanes[5] = 5; base_lanes[6] = 6; base_lanes[7] = 7;
+    base_lanes[8] = 8; base_lanes[9] = 9; base_lanes[10] = 10; base_lanes[11] = 11;
+    base_lanes[12] = 12; base_lanes[13] = 13; base_lanes[14] = 14; base_lanes[15] = 15;
 
     let count: u64 = pc.count;
     var i: u64 = 0;
     loop {
         if @unlikely(i >= count) { break; }
 
-        let cox: f32x8 = load_aligned(f32x8, ptr_add(&pc.cox[0], i));
-        let coy: f32x8 = load_aligned(f32x8, ptr_add(&pc.coy[0], i));
-        let coz: f32x8 = load_aligned(f32x8, ptr_add(&pc.coz[0], i));
-        let c: f32x8   = load_aligned(f32x8, ptr_add(&pc.cval[0], i));
+        let cox: f32x16 = load_aligned(f32x16, ptr_add(&pc.cox[0], i));
+        let coy: f32x16 = load_aligned(f32x16, ptr_add(&pc.coy[0], i));
+        let coz: f32x16 = load_aligned(f32x16, ptr_add(&pc.coz[0], i));
+        let c: f32x16   = load_aligned(f32x16, ptr_add(&pc.cval[0], i));
 
-        let b0: f32x8 = fma(cox, splat(f32x8, rdx[0]), fma(coy, splat(f32x8, rdy[0]), coz * splat(f32x8, rdz[0])));
-        let d0: f32x8 = fma(b0, b0, -c);
-        let p0: mask8 = d0 >= zero8;
+        var g: u64 = 0;
+        loop {
+            if @unlikely(g >= 16) { break; }
 
-        let b1: f32x8 = fma(cox, splat(f32x8, rdx[1]), fma(coy, splat(f32x8, rdy[1]), coz * splat(f32x8, rdz[1])));
-        let d1: f32x8 = fma(b1, b1, -c);
-        let p1: mask8 = d1 >= zero8;
+            let b0: f32x16 = fma(cox, splat(f32x16, rdx[g]),     fma(coy, splat(f32x16, rdy[g]),     coz * splat(f32x16, rdz[g])));
+            let d0: f32x16 = fma(b0, b0, -c);
+            let p0: mask16 = (d0 >= zero16) & (b0 > zero16);
 
-        let b2: f32x8 = fma(cox, splat(f32x8, rdx[2]), fma(coy, splat(f32x8, rdy[2]), coz * splat(f32x8, rdz[2])));
-        let d2: f32x8 = fma(b2, b2, -c);
-        let p2: mask8 = d2 >= zero8;
+            let b1: f32x16 = fma(cox, splat(f32x16, rdx[g + 1]), fma(coy, splat(f32x16, rdy[g + 1]), coz * splat(f32x16, rdz[g + 1])));
+            let d1: f32x16 = fma(b1, b1, -c);
+            let p1: mask16 = (d1 >= zero16) & (b1 > zero16);
 
-        let b3: f32x8 = fma(cox, splat(f32x8, rdx[3]), fma(coy, splat(f32x8, rdy[3]), coz * splat(f32x8, rdz[3])));
-        let d3: f32x8 = fma(b3, b3, -c);
-        let p3: mask8 = d3 >= zero8;
+            let b2: f32x16 = fma(cox, splat(f32x16, rdx[g + 2]), fma(coy, splat(f32x16, rdy[g + 2]), coz * splat(f32x16, rdz[g + 2])));
+            let d2: f32x16 = fma(b2, b2, -c);
+            let p2: mask16 = (d2 >= zero16) & (b2 > zero16);
 
-        // Single combined SIMD branch for all 4 rays x 8 spheres = 32 tests!
-        if @unlikely(any((p0 | p1) | (p2 | p3))) {
-            let cid: i32x8 = splat(i32x8, cast(i, i32)) + load_unaligned(i32x8, &base_lanes[0]);
-            if any(p0) {
-                let t0: f32x8 = b0 - sqrt(select(p0, d0, zero8));
-                let m0: mask8 = p0 & (t0 > tmin8) & (t0 < bt[0]);
-                if any(m0) { bt[0] = select(m0, t0, bt[0]); bi[0] = select(m0, cid, bi[0]); hit_any[0] = true; }
+            let b3: f32x16 = fma(cox, splat(f32x16, rdx[g + 3]), fma(coy, splat(f32x16, rdy[g + 3]), coz * splat(f32x16, rdz[g + 3])));
+            let d3: f32x16 = fma(b3, b3, -c);
+            let p3: mask16 = (d3 >= zero16) & (b3 > zero16);
+
+            if @unlikely(any((p0 | p1) | (p2 | p3))) {
+                let cid: i32x16 = splat(i32x16, cast(i, i32)) + load_unaligned(i32x16, &base_lanes[0]);
+                if any(p0) {
+                    let t0: f32x16 = b0 - sqrt(select(p0, d0, zero16));
+                    let m0: mask16 = p0 & (t0 > tmin16) & (t0 < bt[g]);
+                    if any(m0) { bt[g] = select(m0, t0, bt[g]); bi[g] = select(m0, cid, bi[g]); hit_any[g] = true; any_non_sky = true; }
+                }
+                if any(p1) {
+                    let t1: f32x16 = b1 - sqrt(select(p1, d1, zero16));
+                    let m1: mask16 = p1 & (t1 > tmin16) & (t1 < bt[g + 1]);
+                    if any(m1) { bt[g + 1] = select(m1, t1, bt[g + 1]); bi[g + 1] = select(m1, cid, bi[g + 1]); hit_any[g + 1] = true; any_non_sky = true; }
+                }
+                if any(p2) {
+                    let t2: f32x16 = b2 - sqrt(select(p2, d2, zero16));
+                    let m2: mask16 = p2 & (t2 > tmin16) & (t2 < bt[g + 2]);
+                    if any(m2) { bt[g + 2] = select(m2, t2, bt[g + 2]); bi[g + 2] = select(m2, cid, bi[g + 2]); hit_any[g + 2] = true; any_non_sky = true; }
+                }
+                if any(p3) {
+                    let t3: f32x16 = b3 - sqrt(select(p3, d3, zero16));
+                    let m3: mask16 = p3 & (t3 > tmin16) & (t3 < bt[g + 3]);
+                    if any(m3) { bt[g + 3] = select(m3, t3, bt[g + 3]); bi[g + 3] = select(m3, cid, bi[g + 3]); hit_any[g + 3] = true; any_non_sky = true; }
+                }
             }
-            if any(p1) {
-                let t1: f32x8 = b1 - sqrt(select(p1, d1, zero8));
-                let m1: mask8 = p1 & (t1 > tmin8) & (t1 < bt[1]);
-                if any(m1) { bt[1] = select(m1, t1, bt[1]); bi[1] = select(m1, cid, bi[1]); hit_any[1] = true; }
-            }
-            if any(p2) {
-                let t2: f32x8 = b2 - sqrt(select(p2, d2, zero8));
-                let m2: mask8 = p2 & (t2 > tmin8) & (t2 < bt[2]);
-                if any(m2) { bt[2] = select(m2, t2, bt[2]); bi[2] = select(m2, cid, bi[2]); hit_any[2] = true; }
-            }
-            if any(p3) {
-                let t3: f32x8 = b3 - sqrt(select(p3, d3, zero8));
-                let m3: mask8 = p3 & (t3 > tmin8) & (t3 < bt[3]);
-                if any(m3) { bt[3] = select(m3, t3, bt[3]); bi[3] = select(m3, cid, bi[3]); hit_any[3] = true; }
-            }
+
+            g = g + 4;
         }
 
-        i = i + 8;
+        i = i + 16;
     }
 
-    var ts: [f32; 8];
-    var ids: [i32; 8];
+    if !any_non_sky {
+        return false;
+    }
+
+    var ts: [f32; 16];
+    var ids: [i32; 16];
     r = 0;
     loop {
-        if r >= 4 { break; }
+        if r >= 16 { break; }
         var best_t: f32 = g_t[r];
         var best_idx: i32 = g_id[r];
         if hit_any[r] {
@@ -149,7 +174,7 @@ fn trace_primary_packet4(
             store_unaligned(&ids[0], bi[r]);
             var k: u64 = 0;
             loop {
-                if k >= 8 { break; }
+                if k >= 16 { break; }
                 if ts[k] < best_t {
                     best_t = ts[k];
                     best_idx = ids[k];
@@ -157,17 +182,18 @@ fn trace_primary_packet4(
                 k = k + 1;
             }
         }
-        hits[r].t = best_t;
-        hits[r].idx = best_idx;
+        out_t[r] = best_t;
+        out_idx[r] = best_idx;
         r = r + 1;
     }
+    return true;
 }
 
-// Secondary bounce closest-hit: @inline(never) @cc(fast) keeps all 16 YMM regs free (zero spills!)
+// Single-ray x 16-sphere closest-hit (used when <= 3 active bounce rays remain in packet!)
 @inline(never)
 @hot
 @cc(fast)
-fn trace_closest(
+fn trace_closest_1ray(
     s: *const Scene,
     ox: f32, oy: f32, oz: f32,
     dx: f32, dy: f32, dz: f32,
@@ -184,17 +210,17 @@ fn trace_closest(
         }
     }
 
-    let ox8: f32x8 = splat(f32x8, ox);
-    let oy8: f32x8 = splat(f32x8, oy);
-    let oz8: f32x8 = splat(f32x8, oz);
-    let dx8: f32x8 = splat(f32x8, dx);
-    let dy8: f32x8 = splat(f32x8, dy);
-    let dz8: f32x8 = splat(f32x8, dz);
-    let zero8: f32x8 = splat(f32x8, 0.0);
-    let tmin8: f32x8 = splat(f32x8, 0.001);
+    let ox16: f32x16 = splat(f32x16, ox);
+    let oy16: f32x16 = splat(f32x16, oy);
+    let oz16: f32x16 = splat(f32x16, oz);
+    let dx16: f32x16 = splat(f32x16, dx);
+    let dy16: f32x16 = splat(f32x16, dy);
+    let dz16: f32x16 = splat(f32x16, dz);
+    let zero16: f32x16 = splat(f32x16, 0.0);
+    let tmin16: f32x16 = splat(f32x16, 0.001);
 
-    var best_t8: f32x8 = splat(f32x8, best_t);
-    var best_id8: i32x8 = splat(i32x8, -2);
+    var best_t16: f32x16 = splat(f32x16, best_t);
+    var best_id16: i32x16 = splat(i32x16, -2);
     var any_sphere_hit: bool = false;
 
     let sx: *const f32 = s.sx;
@@ -207,41 +233,43 @@ fn trace_closest(
     loop {
         if @unlikely(i >= count) { break; }
 
-        let cox: f32x8 = load_aligned(f32x8, ptr_add(sx, i)) - ox8;
-        let coy: f32x8 = load_aligned(f32x8, ptr_add(sy, i)) - oy8;
-        let coz: f32x8 = load_aligned(f32x8, ptr_add(sz, i)) - oz8;
-        let r2: f32x8 = load_aligned(f32x8, ptr_add(sr2, i));
+        let cox: f32x16 = load_aligned(f32x16, ptr_add(sx, i)) - ox16;
+        let coy: f32x16 = load_aligned(f32x16, ptr_add(sy, i)) - oy16;
+        let coz: f32x16 = load_aligned(f32x16, ptr_add(sz, i)) - oz16;
+        let r2: f32x16  = load_aligned(f32x16, ptr_add(sr2, i));
 
-        let b: f32x8 = fma(cox, dx8, fma(coy, dy8, coz * dz8));
-        let c: f32x8 = fma(cox, cox, fma(coy, coy, fma(coz, coz, -r2)));
-        let disc: f32x8 = fma(b, b, -c);
+        let b: f32x16 = fma(cox, dx16, fma(coy, dy16, coz * dz16));
+        let c: f32x16 = fma(cox, cox, fma(coy, coy, fma(coz, coz, -r2)));
+        let disc: f32x16 = fma(b, b, -c);
 
-        let pos: mask8 = disc >= zero8;
+        let pos: mask16 = (disc >= zero16) & (b > zero16);
         if @unlikely(any(pos)) {
-            let t: f32x8 = b - sqrt(select(pos, disc, zero8));
-            let better: mask8 = pos & (t > tmin8) & (t < best_t8);
+            let t: f32x16 = b - sqrt(select(pos, disc, zero16));
+            let better: mask16 = pos & (t > tmin16) & (t < best_t16);
             if any(better) {
-                var base_lanes: [i32; 8];
+                var base_lanes: [i32; 16];
                 base_lanes[0] = 0; base_lanes[1] = 1; base_lanes[2] = 2; base_lanes[3] = 3;
                 base_lanes[4] = 4; base_lanes[5] = 5; base_lanes[6] = 6; base_lanes[7] = 7;
-                let cid: i32x8 = splat(i32x8, cast(i, i32)) + load_unaligned(i32x8, &base_lanes[0]);
-                best_t8 = select(better, t, best_t8);
-                best_id8 = select(better, cid, best_id8);
+                base_lanes[8] = 8; base_lanes[9] = 9; base_lanes[10] = 10; base_lanes[11] = 11;
+                base_lanes[12] = 12; base_lanes[13] = 13; base_lanes[14] = 14; base_lanes[15] = 15;
+                let cid: i32x16 = splat(i32x16, cast(i, i32)) + load_unaligned(i32x16, &base_lanes[0]);
+                best_t16 = select(better, t, best_t16);
+                best_id16 = select(better, cid, best_id16);
                 any_sphere_hit = true;
             }
         }
 
-        i = i + 8;
+        i = i + 16;
     }
 
     if any_sphere_hit {
-        var ts: [f32; 8];
-        var ids: [i32; 8];
-        store_unaligned(&ts[0], best_t8);
-        store_unaligned(&ids[0], best_id8);
+        var ts: [f32; 16];
+        var ids: [i32; 16];
+        store_unaligned(&ts[0], best_t16);
+        store_unaligned(&ids[0], best_id16);
         var k: u64 = 0;
         loop {
-            if k >= 8 { break; }
+            if k >= 16 { break; }
             if ts[k] < best_t {
                 best_t = ts[k];
                 best_idx = ids[k];
@@ -254,23 +282,22 @@ fn trace_closest(
     out.idx = best_idx;
 }
 
-// Fast shadow occlusion query: @inline(never) @cc(fast) for zero spills!
+// Single-ray x 16-sphere shadow query (used when <= 3 active rays remain)
 @inline(never)
 @hot
 @cc(fast)
-fn trace_shadow_any(
+fn trace_shadow_1ray(
     s: *const Scene,
     ox: f32, oy: f32, oz: f32,
-    dx: f32, dy: f32, dz: f32,
 ) -> bool {
-    let ox8: f32x8 = splat(f32x8, ox);
-    let oy8: f32x8 = splat(f32x8, oy);
-    let oz8: f32x8 = splat(f32x8, oz);
-    let dx8: f32x8 = splat(f32x8, dx);
-    let dy8: f32x8 = splat(f32x8, dy);
-    let dz8: f32x8 = splat(f32x8, dz);
-    let zero8: f32x8 = splat(f32x8, 0.0);
-    let tmin8: f32x8 = splat(f32x8, 0.002);
+    let ox16: f32x16 = splat(f32x16, ox);
+    let oy16: f32x16 = splat(f32x16, oy);
+    let oz16: f32x16 = splat(f32x16, oz);
+    let dx16: f32x16 = splat(f32x16, 0.53452248);
+    let dy16: f32x16 = splat(f32x16, 0.74833148);
+    let dz16: f32x16 = splat(f32x16, 0.39554664);
+    let zero16: f32x16 = splat(f32x16, 0.0);
+    let tmin16: f32x16 = splat(f32x16, 0.002);
 
     let sx: *const f32 = s.sx;
     let sy: *const f32 = s.sy;
@@ -282,24 +309,208 @@ fn trace_shadow_any(
     loop {
         if @unlikely(i >= count) { break; }
 
-        let cox: f32x8 = load_aligned(f32x8, ptr_add(sx, i)) - ox8;
-        let coy: f32x8 = load_aligned(f32x8, ptr_add(sy, i)) - oy8;
-        let coz: f32x8 = load_aligned(f32x8, ptr_add(sz, i)) - oz8;
-        let r2: f32x8 = load_aligned(f32x8, ptr_add(sr2, i));
+        let cox: f32x16 = load_aligned(f32x16, ptr_add(sx, i)) - ox16;
+        let coy: f32x16 = load_aligned(f32x16, ptr_add(sy, i)) - oy16;
+        let coz: f32x16 = load_aligned(f32x16, ptr_add(sz, i)) - oz16;
+        let r2: f32x16  = load_aligned(f32x16, ptr_add(sr2, i));
 
-        let b: f32x8 = fma(cox, dx8, fma(coy, dy8, coz * dz8));
-        let c: f32x8 = fma(cox, cox, fma(coy, coy, fma(coz, coz, -r2)));
-        let disc: f32x8 = fma(b, b, -c);
+        let b: f32x16 = fma(cox, dx16, fma(coy, dy16, coz * dz16));
+        let c: f32x16 = fma(cox, cox, fma(coy, coy, fma(coz, coz, -r2)));
+        let disc: f32x16 = fma(b, b, -c);
 
-        let pos: mask8 = (disc >= zero8) & (b > zero8);
+        let pos: mask16 = (disc >= zero16) & (b > tmin16);
         if @unlikely(any(pos)) {
-            let t: f32x8 = b - sqrt(select(pos, disc, zero8));
-            if any(pos & (t > tmin8)) {
+            let t: f32x16 = b - sqrt(select(pos, disc, zero16));
+            if any(pos & (t > tmin16)) {
                 return true;
             }
         }
 
-        i = i + 8;
+        i = i + 16;
     }
     return false;
+}
+
+// 16-Ray Parallel Shadow Packet (16 shadow rays in 16 ZMM lanes x 64 spheres, 2x unrolled, SQRT-FREE!)
+// Precomputed s_dot_l & s_c2_r2 -> only 1 sub for b, 3 FMAs for c, 0 sqrt!
+@inline(never)
+@hot
+@cc(fast)
+fn trace_shadow_packet16(
+    s: *const Scene,
+    pc: *const PrimaryCache,
+    sox: f32x16, soy: f32x16, soz: f32x16,
+    active_bits: u32,
+) -> u32 {
+    if popcnt(active_bits) <= 3 {
+        var oxa: [f32; 16]; var oya: [f32; 16]; var oza: [f32; 16];
+        store_unaligned(&oxa[0], sox);
+        store_unaligned(&oya[0], soy);
+        store_unaligned(&oza[0], soz);
+        var m: u32 = active_bits;
+        var out_bits: u32 = 0;
+        loop {
+            if m == 0 { break; }
+            let lane: u32 = ctz(m);
+            m = m & (m - 1);
+            let idx: u64 = cast(lane, u64);
+            if trace_shadow_1ray(s, oxa[idx], oya[idx], oza[idx]) {
+                out_bits = out_bits | (1 << lane);
+            }
+        }
+        return out_bits;
+    }
+
+    let lx16: f32x16 = splat(f32x16, 0.53452248);
+    let ly16: f32x16 = splat(f32x16, 0.74833148);
+    let lz16: f32x16 = splat(f32x16, 0.39554664);
+
+    let ol16: f32x16  = fma(sox, lx16, fma(soy, ly16, soz * lz16));
+    let o2_16: f32x16 = fma(sox, sox, fma(soy, soy, soz * soz));
+    let neg2: f32x16  = splat(f32x16, -2.0);
+    let n2ox: f32x16  = sox * neg2;
+    let n2oy: f32x16  = soy * neg2;
+    let n2oz: f32x16  = soz * neg2;
+    let zero16: f32x16 = splat(f32x16, 0.0);
+    let tmin16: f32x16 = splat(f32x16, 0.002);
+    let two_tmin16: f32x16   = splat(f32x16, 0.004);
+    let neg_tmin2_16: f32x16 = splat(f32x16, -0.000004);
+
+    let sx: *const f32 = s.sx;
+    let sy: *const f32 = s.sy;
+    let sz: *const f32 = s.sz;
+    let sdl: *const f32 = &pc.s_dot_l[0];
+    let sc2: *const f32 = &pc.s_c2_r2[0];
+    let count: u64 = pc.count;
+
+    var in_shadow: mask16 = zero16 > zero16; // all false
+    var j: u64 = 0;
+    loop {
+        if @unlikely(j >= count) { break; }
+
+        // Sphere j
+        let b0: f32x16 = splat(f32x16, sdl[j]) - ol16;
+        let c0: f32x16 = fma(splat(f32x16, sx[j]), n2ox,
+                         fma(splat(f32x16, sy[j]), n2oy,
+                         fma(splat(f32x16, sz[j]), n2oz, splat(f32x16, sc2[j]) + o2_16)));
+        let d0: f32x16 = fma(b0, b0, -c0);
+        let h0: mask16 = (d0 >= zero16) & (b0 > tmin16) & (c0 > fma(b0, two_tmin16, neg_tmin2_16));
+
+        // Sphere j + 1 (2x unrolled to saturate Zen 5 dual 512-bit FMAs!)
+        let j1: u64 = j + 1;
+        let b1: f32x16 = splat(f32x16, sdl[j1]) - ol16;
+        let c1: f32x16 = fma(splat(f32x16, sx[j1]), n2ox,
+                         fma(splat(f32x16, sy[j1]), n2oy,
+                         fma(splat(f32x16, sz[j1]), n2oz, splat(f32x16, sc2[j1]) + o2_16)));
+        let d1: f32x16 = fma(b1, b1, -c1);
+        let h1: mask16 = (d1 >= zero16) & (b1 > tmin16) & (c1 > fma(b1, two_tmin16, neg_tmin2_16));
+
+        in_shadow = in_shadow | (h0 | h1);
+
+        // Check early-exit once per 16 spheres
+        if (j & 14) == 14 {
+            if (active_bits & ~bitmask(in_shadow)) == 0 {
+                break;
+            }
+        }
+        j = j + 2;
+    }
+
+    return bitmask(in_shadow) & active_bits;
+}
+
+// 16-Ray Parallel Bounce Closest-Hit (16 bounce rays in 16 ZMM lanes x 64 spheres, 2x unrolled)
+// Automatically falls back to 1-ray x 16-sphere when <= 3 active bounce rays remain!
+@inline(never)
+@hot
+@cc(fast)
+fn trace_closest_packet16(
+    s: *const Scene,
+    ox: f32x16, oy: f32x16, oz: f32x16,
+    dx: f32x16, dy: f32x16, dz: f32x16,
+    active_bits: u32,
+    out_t: *f32, out_idx: *i32,
+) -> void {
+    let zero16: f32x16 = splat(f32x16, 0.0);
+    let tmin16: f32x16 = splat(f32x16, 0.001);
+    let tmax16: f32x16 = splat(f32x16, 1.0e6);
+
+    if popcnt(active_bits) <= 3 {
+        store_unaligned(out_t, tmax16);
+        store_unaligned(out_idx, splat(i32x16, -2));
+        var oxa: [f32; 16]; var oya: [f32; 16]; var oza: [f32; 16];
+        var dxa: [f32; 16]; var dya: [f32; 16]; var dza: [f32; 16];
+        store_unaligned(&oxa[0], ox); store_unaligned(&oya[0], oy); store_unaligned(&oza[0], oz);
+        store_unaligned(&dxa[0], dx); store_unaligned(&dya[0], dy); store_unaligned(&dza[0], dz);
+        var m: u32 = active_bits;
+        var hit: HitInfo = HitInfo { t: 0.0, idx: -2 };
+        loop {
+            if m == 0 { break; }
+            let lane: u32 = ctz(m);
+            m = m & (m - 1);
+            let idx: u64 = cast(lane, u64);
+            trace_closest_1ray(s, oxa[idx], oya[idx], oza[idx], dxa[idx], dya[idx], dza[idx], &hit);
+            out_t[idx] = hit.t;
+            out_idx[idx] = hit.idx;
+        }
+        return;
+    }
+
+    // Analytic ground plane for all 16 rays in ONE 512-bit division!
+    let hit_g: mask16 = dy < splat(f32x16, -1.0e-5);
+    let safe_dy: f32x16 = select(hit_g, dy, splat(f32x16, -1.0));
+    let tg: f32x16 = (-oy) / safe_dy;
+    let valid_g: mask16 = hit_g & (tg > tmin16) & (tg < tmax16);
+    var best_t: f32x16 = select(valid_g, tg, tmax16);
+    var best_id: i32x16 = select(valid_g, splat(i32x16, -1), splat(i32x16, -2));
+
+    let sx: *const f32 = s.sx;
+    let sy: *const f32 = s.sy;
+    let sz: *const f32 = s.sz;
+    let sr2: *const f32 = s.sr2;
+    let count: u64 = s.count;
+
+    var j: u64 = 0;
+    loop {
+        if @unlikely(j >= count) { break; }
+
+        // Sphere j
+        let cox0: f32x16 = splat(f32x16, sx[j]) - ox;
+        let coy0: f32x16 = splat(f32x16, sy[j]) - oy;
+        let coz0: f32x16 = splat(f32x16, sz[j]) - oz;
+        let b0: f32x16 = fma(cox0, dx, fma(coy0, dy, coz0 * dz));
+        let c0: f32x16 = fma(cox0, cox0, fma(coy0, coy0, fma(coz0, coz0, -splat(f32x16, sr2[j]))));
+        let d0: f32x16 = fma(b0, b0, -c0);
+        let p0: mask16 = (d0 >= zero16) & (b0 > zero16);
+
+        // Sphere j + 1
+        let j1: u64 = j + 1;
+        let cox1: f32x16 = splat(f32x16, sx[j1]) - ox;
+        let coy1: f32x16 = splat(f32x16, sy[j1]) - oy;
+        let coz1: f32x16 = splat(f32x16, sz[j1]) - oz;
+        let b1: f32x16 = fma(cox1, dx, fma(coy1, dy, coz1 * dz));
+        let c1: f32x16 = fma(cox1, cox1, fma(coy1, coy1, fma(coz1, coz1, -splat(f32x16, sr2[j1]))));
+        let d1: f32x16 = fma(b1, b1, -c1);
+        let p1: mask16 = (d1 >= zero16) & (b1 > zero16);
+
+        if @unlikely(any(p0 | p1)) {
+            if any(p0) {
+                let t0: f32x16 = b0 - sqrt(select(p0, d0, zero16));
+                let m0: mask16 = p0 & (t0 > tmin16) & (t0 < best_t);
+                best_t = select(m0, t0, best_t);
+                best_id = select(m0, splat(i32x16, cast(j, i32)), best_id);
+            }
+            if any(p1) {
+                let t1: f32x16 = b1 - sqrt(select(p1, d1, zero16));
+                let m1: mask16 = p1 & (t1 > tmin16) & (t1 < best_t);
+                best_t = select(m1, t1, best_t);
+                best_id = select(m1, splat(i32x16, cast(j1, i32)), best_id);
+            }
+        }
+
+        j = j + 2;
+    }
+
+    store_unaligned(out_t, best_t);
+    store_unaligned(out_idx, best_id);
 }

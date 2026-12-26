@@ -45,6 +45,42 @@ extern void lane_ray_v4_packet4_nospill(
     HitResult *out
 );
 
+extern void lane_ray_v5_avx512_any_skip(
+    const float *sx, const float *sy, const float *sz, const float *sr2,
+    uint64_t count,
+    float ox, float oy, float oz,
+    float dx, float dy, float dz,
+    float t_min, float t_max,
+    HitResult *out
+);
+
+extern void lane_ray_v6_avx512_packet4(
+    const float *sx, const float *sy, const float *sz, const float *sr2,
+    uint64_t count,
+    float ox, float oy, float oz,
+    const float *rdx, const float *rdy, const float *rdz,
+    float t_min, float t_max,
+    HitResult *out
+);
+
+extern void lane_ray_v7_avx512_packet8(
+    const float *sx, const float *sy, const float *sz, const float *sr2,
+    uint64_t count,
+    float ox, float oy, float oz,
+    const float *rdx, const float *rdy, const float *rdz,
+    float t_min, float t_max,
+    HitResult *out
+);
+
+extern void lane_ray_v8_avx512_pkt32(
+    const float *sx, const float *sy, const float *sz, const float *sr2,
+    uint64_t count,
+    float ox, float oy, float oz,
+    const float *rdx, const float *rdy, const float *rdz,
+    float t_min, float t_max,
+    HitResult *out
+);
+
 __attribute__((noinline))
 static void c_ray_naive(
     const float *sx, const float *sy, const float *sz, const float *sr2,
@@ -165,7 +201,7 @@ static double bench_rays(
     *t_sum_out = t_sum;
     double tests = (double)n_spheres * (double)n_rays;
     double gtests_sec = (tests / (best_ms * 1e-3)) * 1e-9;
-    printf("  %-26s : %7.3f ms  (%5.2f G ray-sphere/sec)  [ids=%lld, t=%.2f]\n",
+    printf("  %-28s : %7.3f ms  (%5.2f G ray-sphere/sec)  [ids=%lld, t=%.2f]\n",
            label, best_ms, gtests_sec, (long long)id_sum, t_sum);
     return best_ms;
 }
@@ -176,15 +212,16 @@ typedef void (*packet4_fn)(
     float, float, HitResult *
 );
 
-static double bench_packet4(
+static double bench_packet(
     const char *label,
     packet4_fn fn,
+    int pkt_size,
     const float *sx, const float *sy, const float *sz, const float *sr2, uint64_t n_spheres,
     const float *rdx, const float *rdy, const float *rdz, int n_rays,
     int64_t *id_sum_out, double *t_sum_out
 ) {
-    HitResult hr[4];
-    for (int r = 0; r < 64; r += 4) {
+    HitResult hr[32];
+    for (int r = 0; r < 64; r += pkt_size) {
         fn(sx, sy, sz, sr2, n_spheres, 0.0f, 0.0f, -20.0f, rdx + r, rdy + r, rdz + r, 0.001f, 1e6f, hr);
     }
 
@@ -195,9 +232,9 @@ static double bench_packet4(
         id_sum = 0;
         t_sum = 0.0;
         double t0 = now_ms();
-        for (int r = 0; r < n_rays; r += 4) {
+        for (int r = 0; r < n_rays; r += pkt_size) {
             fn(sx, sy, sz, sr2, n_spheres, 0.0f, 0.0f, -20.0f, rdx + r, rdy + r, rdz + r, 0.001f, 1e6f, hr);
-            for (int k = 0; k < 4; k++) {
+            for (int k = 0; k < pkt_size; k++) {
                 id_sum += hr[k].idx;
                 if (hr[k].idx >= 0) t_sum += (double)hr[k].t;
             }
@@ -210,7 +247,7 @@ static double bench_packet4(
     *t_sum_out = t_sum;
     double tests = (double)n_spheres * (double)n_rays;
     double gtests_sec = (tests / (best_ms * 1e-3)) * 1e-9;
-    printf("  %-26s : %7.3f ms  (%5.2f G ray-sphere/sec)  [ids=%lld, t=%.2f]\n",
+    printf("  %-28s : %7.3f ms  (%5.2f G ray-sphere/sec)  [ids=%lld, t=%.2f]\n",
            label, best_ms, gtests_sec, (long long)id_sum, t_sum);
     return best_ms;
 }
@@ -245,20 +282,30 @@ int main(void) {
     }
 
     printf("\n=== Ray-Spheres Raycasting (4,096 spheres x 2,048 rays = 8.4M tests) ===\n");
-    int64_t id_n = 0, id_t = 0, id_v1 = 0, id_v2 = 0, id_v3 = 0, id_v4 = 0;
-    double ts_n = 0, ts_t = 0, ts_v1 = 0, ts_v2 = 0, ts_v3 = 0, ts_v4 = 0;
-    double t_n  = bench_rays("C naive (clang -O3)",       c_ray_naive,            sx, sy, sz, sr2, n_spheres, rdx, rdy, rdz, n_rays, &id_n,  &ts_n);
-    double t_t  = bench_rays("C restrict+align (-O3)",    c_ray_tuned,            sx, sy, sz, sr2, n_spheres, rdx, rdy, rdz, n_rays, &id_t,  &ts_t);
-    double t_v1 = bench_rays("Lane v1 (branchless SIMD)", lane_ray_v1_branchless, sx, sy, sz, sr2, n_spheres, rdx, rdy, rdz, n_rays, &id_v1, &ts_v1);
-    double t_v2 = bench_rays("Lane v2 (any-skip SIMD)",   lane_ray_v2_any_skip,   sx, sy, sz, sr2, n_spheres, rdx, rdy, rdz, n_rays, &id_v2, &ts_v2);
-    double t_v3 = bench_packet4("Lane v3 (4-ray packet)",    lane_ray_v3_packet4,        sx, sy, sz, sr2, n_spheres, rdx, rdy, rdz, n_rays, &id_v3, &ts_v3);
-    double t_v4 = bench_packet4("Lane v4 (4-ray AI-tuned)",  lane_ray_v4_packet4_nospill, sx, sy, sz, sr2, n_spheres, rdx, rdy, rdz, n_rays, &id_v4, &ts_v4);
+    int64_t id_n = 0, id_t = 0, id_v1 = 0, id_v2 = 0, id_v3 = 0, id_v4 = 0, id_v5 = 0, id_v6 = 0, id_v7 = 0, id_v8 = 0;
+    double ts_n = 0, ts_t = 0, ts_v1 = 0, ts_v2 = 0, ts_v3 = 0, ts_v4 = 0, ts_v5 = 0, ts_v6 = 0, ts_v7 = 0, ts_v8 = 0;
+    double t_n  = bench_rays("C naive (clang -O3)",           c_ray_naive,                 sx, sy, sz, sr2, n_spheres, rdx, rdy, rdz, n_rays, &id_n,  &ts_n);
+    double t_t  = bench_rays("C restrict+align (-O3)",        c_ray_tuned,                 sx, sy, sz, sr2, n_spheres, rdx, rdy, rdz, n_rays, &id_t,  &ts_t);
+    double t_v1 = bench_rays("Lane v1 (AVX2 branchless)",     lane_ray_v1_branchless,      sx, sy, sz, sr2, n_spheres, rdx, rdy, rdz, n_rays, &id_v1, &ts_v1);
+    double t_v2 = bench_rays("Lane v2 (AVX2 any-skip)",       lane_ray_v2_any_skip,        sx, sy, sz, sr2, n_spheres, rdx, rdy, rdz, n_rays, &id_v2, &ts_v2);
+    double t_v3 = bench_packet("Lane v3 (AVX2 4-ray pkt)",    lane_ray_v3_packet4,      4, sx, sy, sz, sr2, n_spheres, rdx, rdy, rdz, n_rays, &id_v3, &ts_v3);
+    double t_v4 = bench_packet("Lane v4 (AVX2 4-ray tuned)",  lane_ray_v4_packet4_nospill, 4, sx, sy, sz, sr2, n_spheres, rdx, rdy, rdz, n_rays, &id_v4, &ts_v4);
+    double t_v5 = bench_rays("Lane v5 (AVX512 f32x16 1-ray)", lane_ray_v5_avx512_any_skip, sx, sy, sz, sr2, n_spheres, rdx, rdy, rdz, n_rays, &id_v5, &ts_v5);
+    double t_v6 = bench_packet("Lane v6 (AVX512 4-ray pkt)",  lane_ray_v6_avx512_packet4, 4, sx, sy, sz, sr2, n_spheres, rdx, rdy, rdz, n_rays, &id_v6, &ts_v6);
+    double t_v7 = bench_packet("Lane v7 (AVX512 8-ray pkt)",  lane_ray_v7_avx512_packet8, 8, sx, sy, sz, sr2, n_spheres, rdx, rdy, rdz, n_rays, &id_v7, &ts_v7);
+    double t_v8 = bench_packet("Lane v8 (AVX512 32-ray pkt)", lane_ray_v8_avx512_pkt32,   32, sx, sy, sz, sr2, n_spheres, rdx, rdy, rdz, n_rays, &id_v8, &ts_v8);
     double best = t_v1;
     if (t_v2 < best) best = t_v2;
     if (t_v3 < best) best = t_v3;
     if (t_v4 < best) best = t_v4;
+    if (t_v5 < best) best = t_v5;
+    if (t_v6 < best) best = t_v6;
+    if (t_v7 < best) best = t_v7;
+    if (t_v8 < best) best = t_v8;
+    int exact = (id_t == id_v1 && id_t == id_v2 && id_t == id_v3 && id_t == id_v4 &&
+                 id_t == id_v5 && id_t == id_v6 && id_t == id_v7 && id_t == id_v8);
     printf("  Best Lane speedup -> vs C naive: %.2fx | vs C tuned: %.2fx | id_match=%s\n",
-           t_n / best, t_t / best, (id_t == id_v1 && id_t == id_v2 && id_t == id_v3 && id_t == id_v4) ? "EXACT" : "DIFF");
+           t_n / best, t_t / best, exact ? "EXACT" : "DIFF");
 
     free(sx); free(sy); free(sz); free(sr2);
     free(rdx); free(rdy); free(rdz);

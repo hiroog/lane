@@ -1213,4 +1213,24 @@ class CodeGen:
         if isinstance(src, IntType) and isinstance(dst, PtrType):
             self._emit(f"{res} = inttoptr {s_ir} {val} to ptr")
             return res
+        if isinstance(src, VecType) and isinstance(dst, VecType) and src.lanes == dst.lanes:
+            se, de = src.elem, dst.elem
+            if isinstance(se, IntType) and isinstance(de, IntType):
+                if se.bits == de.bits:
+                    return val
+                op = "trunc" if de.bits < se.bits else ("sext" if se.signed else "zext")
+                self._emit(f"{res} = {op} {s_ir} {val} to {d_ir}")
+                return res
+            if isinstance(se, IntType) and isinstance(de, FloatType):
+                op = "sitofp" if se.signed else "uitofp"
+                self._emit(f"{res} = {op} {s_ir} {val} to {d_ir}")
+                return res
+            if isinstance(se, FloatType) and isinstance(de, IntType):
+                op = "fptosi" if de.signed else "fptoui"
+                self._emit(f"{res} = {op} {s_ir} {val} to {d_ir}")
+                return res
+            if isinstance(se, FloatType) and isinstance(de, FloatType):
+                op = "fpext" if de.bits > se.bits else "fptrunc"
+                self._emit(f"{res} = {op} {s_ir} {val} to {d_ir}")
+                return res
         raise ValueError(f"unsupported cast from {src.pretty()} to {dst.pretty()}")

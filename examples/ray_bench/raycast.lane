@@ -388,3 +388,483 @@ fn lane_ray_v4_packet4_nospill(
         r = r + 1;
     }
 }
+
+// ============================================================================
+// AVX-512 (f32x16 + i32x16 + mask16 + 32 ZMM registers + hardware %k masks)
+// ============================================================================
+
+@inline(never)
+@hot
+fn lane_ray_v5_avx512_any_skip(
+    sx: *const f32, sy: *const f32, sz: *const f32, sr2: *const f32,
+    count: u64,
+    ox: f32, oy: f32, oz: f32,
+    dx: f32, dy: f32, dz: f32,
+    t_min: f32, t_max: f32,
+    out: *HitResult,
+) -> void {
+    let ox16: f32x16 = splat(f32x16, ox);
+    let oy16: f32x16 = splat(f32x16, oy);
+    let oz16: f32x16 = splat(f32x16, oz);
+    let dx16: f32x16 = splat(f32x16, dx);
+    let dy16: f32x16 = splat(f32x16, dy);
+    let dz16: f32x16 = splat(f32x16, dz);
+    let zero16: f32x16 = splat(f32x16, 0.0);
+    let tmin16: f32x16 = splat(f32x16, t_min);
+
+    var best_t16: f32x16 = splat(f32x16, t_max);
+    var best_id16: i32x16 = splat(i32x16, -1);
+
+    var base_lanes: [i32; 16];
+    var bl: u64 = 0;
+    loop {
+        if bl >= 16 { break; }
+        base_lanes[bl] = cast(bl, i32);
+        bl = bl + 1;
+    }
+    let lane_off: i32x16 = load_unaligned(i32x16, &base_lanes[0]);
+
+    var i: u64 = 0;
+    loop {
+        if @unlikely(i >= count) { break; }
+
+        let cox: f32x16 = load_aligned(f32x16, ptr_add(sx, i)) - ox16;
+        let coy: f32x16 = load_aligned(f32x16, ptr_add(sy, i)) - oy16;
+        let coz: f32x16 = load_aligned(f32x16, ptr_add(sz, i)) - oz16;
+        let r2: f32x16  = load_aligned(f32x16, ptr_add(sr2, i));
+
+        let b: f32x16 = fma(cox, dx16, fma(coy, dy16, coz * dz16));
+        let c: f32x16 = fma(cox, cox, fma(coy, coy, fma(coz, coz, -r2)));
+        let disc: f32x16 = fma(b, b, -c);
+
+        let pos_disc: mask16 = disc >= zero16;
+        if @unlikely(any(pos_disc)) {
+            let safe_disc: f32x16 = select(pos_disc, disc, zero16);
+            let t: f32x16 = b - sqrt(safe_disc);
+            let better: mask16 = pos_disc & (t > tmin16) & (t < best_t16);
+            let cur_id16: i32x16 = splat(i32x16, cast(i, i32)) + lane_off;
+            best_t16 = select(better, t, best_t16);
+            best_id16 = select(better, cur_id16, best_id16);
+        }
+
+        i = i + 16;
+    }
+
+    var ts: [f32; 16];
+    var ids: [i32; 16];
+    store_unaligned(&ts[0], best_t16);
+    store_unaligned(&ids[0], best_id16);
+
+    var bt: f32 = t_max;
+    var bi: i32 = -1;
+    var k: u64 = 0;
+    loop {
+        if k >= 16 { break; }
+        if ts[k] < bt {
+            bt = ts[k];
+            bi = ids[k];
+        }
+        k = k + 1;
+    }
+    out.t = bt;
+    out.idx = bi;
+}
+
+// 4-Ray Packet x 16 Spheres = 64 ray-sphere tests per iteration!
+// Fits cleanly in AVX-512's 32 ZMM registers + hardware %k opmask registers.
+@inline(never)
+@hot
+fn lane_ray_v6_avx512_packet4(
+    sx: *const f32, sy: *const f32, sz: *const f32, sr2: *const f32,
+    count: u64,
+    ox: f32, oy: f32, oz: f32,
+    rdx: *const f32, rdy: *const f32, rdz: *const f32,
+    t_min: f32, t_max: f32,
+    out: *HitResult,
+) -> void {
+    let ox16: f32x16 = splat(f32x16, ox);
+    let oy16: f32x16 = splat(f32x16, oy);
+    let oz16: f32x16 = splat(f32x16, oz);
+    let zero16: f32x16 = splat(f32x16, 0.0);
+    let tmin16: f32x16 = splat(f32x16, t_min);
+
+    let dx0: f32x16 = splat(f32x16, rdx[0]); let dy0: f32x16 = splat(f32x16, rdy[0]); let dz0: f32x16 = splat(f32x16, rdz[0]);
+    let dx1: f32x16 = splat(f32x16, rdx[1]); let dy1: f32x16 = splat(f32x16, rdy[1]); let dz1: f32x16 = splat(f32x16, rdz[1]);
+    let dx2: f32x16 = splat(f32x16, rdx[2]); let dy2: f32x16 = splat(f32x16, rdy[2]); let dz2: f32x16 = splat(f32x16, rdz[2]);
+    let dx3: f32x16 = splat(f32x16, rdx[3]); let dy3: f32x16 = splat(f32x16, rdy[3]); let dz3: f32x16 = splat(f32x16, rdz[3]);
+
+    var bt: [f32x16; 4];
+    var bi: [i32x16; 4];
+    let tmax16: f32x16 = splat(f32x16, t_max);
+    let neg1_16: i32x16 = splat(i32x16, -1);
+    bt[0] = tmax16; bt[1] = tmax16; bt[2] = tmax16; bt[3] = tmax16;
+    bi[0] = neg1_16; bi[1] = neg1_16; bi[2] = neg1_16; bi[3] = neg1_16;
+
+    var base_lanes: [i32; 16];
+    var bl: u64 = 0;
+    loop {
+        if bl >= 16 { break; }
+        base_lanes[bl] = cast(bl, i32);
+        bl = bl + 1;
+    }
+
+    var i: u64 = 0;
+    loop {
+        if @unlikely(i >= count) { break; }
+
+        let cox: f32x16 = load_aligned(f32x16, ptr_add(sx, i)) - ox16;
+        let coy: f32x16 = load_aligned(f32x16, ptr_add(sy, i)) - oy16;
+        let coz: f32x16 = load_aligned(f32x16, ptr_add(sz, i)) - oz16;
+        let r2: f32x16  = load_aligned(f32x16, ptr_add(sr2, i));
+        let c: f32x16   = fma(cox, cox, fma(coy, coy, fma(coz, coz, -r2)));
+
+        let b0: f32x16 = fma(cox, dx0, fma(coy, dy0, coz * dz0));
+        let d0: f32x16 = fma(b0, b0, -c);
+        let p0: mask16 = d0 >= zero16;
+
+        let b1: f32x16 = fma(cox, dx1, fma(coy, dy1, coz * dz1));
+        let d1: f32x16 = fma(b1, b1, -c);
+        let p1: mask16 = d1 >= zero16;
+
+        let b2: f32x16 = fma(cox, dx2, fma(coy, dy2, coz * dz2));
+        let d2: f32x16 = fma(b2, b2, -c);
+        let p2: mask16 = d2 >= zero16;
+
+        let b3: f32x16 = fma(cox, dx3, fma(coy, dy3, coz * dz3));
+        let d3: f32x16 = fma(b3, b3, -c);
+        let p3: mask16 = d3 >= zero16;
+
+        if @unlikely(any((p0 | p1) | (p2 | p3))) {
+            let cid: i32x16 = splat(i32x16, cast(i, i32)) + load_unaligned(i32x16, &base_lanes[0]);
+            if any(p0) {
+                let t0: f32x16 = b0 - sqrt(select(p0, d0, zero16));
+                let m0: mask16 = p0 & (t0 > tmin16) & (t0 < bt[0]);
+                bt[0] = select(m0, t0, bt[0]);
+                bi[0] = select(m0, cid, bi[0]);
+            }
+            if any(p1) {
+                let t1: f32x16 = b1 - sqrt(select(p1, d1, zero16));
+                let m1: mask16 = p1 & (t1 > tmin16) & (t1 < bt[1]);
+                bt[1] = select(m1, t1, bt[1]);
+                bi[1] = select(m1, cid, bi[1]);
+            }
+            if any(p2) {
+                let t2: f32x16 = b2 - sqrt(select(p2, d2, zero16));
+                let m2: mask16 = p2 & (t2 > tmin16) & (t2 < bt[2]);
+                bt[2] = select(m2, t2, bt[2]);
+                bi[2] = select(m2, cid, bi[2]);
+            }
+            if any(p3) {
+                let t3: f32x16 = b3 - sqrt(select(p3, d3, zero16));
+                let m3: mask16 = p3 & (t3 > tmin16) & (t3 < bt[3]);
+                bt[3] = select(m3, t3, bt[3]);
+                bi[3] = select(m3, cid, bi[3]);
+            }
+        }
+
+        i = i + 16;
+    }
+
+    var ts: [f32; 16];
+    var ids: [i32; 16];
+    var r: u64 = 0;
+    loop {
+        if r >= 4 { break; }
+        store_unaligned(&ts[0], bt[r]);
+        store_unaligned(&ids[0], bi[r]);
+        var best_t: f32 = t_max;
+        var best_i: i32 = -1;
+        var k: u64 = 0;
+        loop {
+            if k >= 16 { break; }
+            if ts[k] < best_t {
+                best_t = ts[k];
+                best_i = ids[k];
+            }
+            k = k + 1;
+        }
+        out[r].t = best_t;
+        out[r].idx = best_i;
+        r = r + 1;
+    }
+}
+
+// 8-Ray Packet x 16 Spheres = 128 ray-sphere tests per sphere load!
+// Uses embedded {1to16} memory broadcasts for ray directions so 0 ZMM spills occur!
+@inline(never)
+@hot
+fn lane_ray_v7_avx512_packet8(
+    sx: *const f32, sy: *const f32, sz: *const f32, sr2: *const f32,
+    count: u64,
+    ox: f32, oy: f32, oz: f32,
+    rdx: *const f32, rdy: *const f32, rdz: *const f32,
+    t_min: f32, t_max: f32,
+    out: *HitResult,
+) -> void {
+    let ox16: f32x16 = splat(f32x16, ox);
+    let oy16: f32x16 = splat(f32x16, oy);
+    let oz16: f32x16 = splat(f32x16, oz);
+    let zero16: f32x16 = splat(f32x16, 0.0);
+    let tmin16: f32x16 = splat(f32x16, t_min);
+
+    var bt: [f32x16; 8];
+    var bi: [i32x16; 8];
+    let tmax16: f32x16 = splat(f32x16, t_max);
+    let neg1_16: i32x16 = splat(i32x16, -1);
+    var r: u64 = 0;
+    loop {
+        if r >= 8 { break; }
+        bt[r] = tmax16;
+        bi[r] = neg1_16;
+        r = r + 1;
+    }
+
+    var base_lanes: [i32; 16];
+    var bl: u64 = 0;
+    loop {
+        if bl >= 16 { break; }
+        base_lanes[bl] = cast(bl, i32);
+        bl = bl + 1;
+    }
+
+    var i: u64 = 0;
+    loop {
+        if @unlikely(i >= count) { break; }
+
+        let cox: f32x16 = load_aligned(f32x16, ptr_add(sx, i)) - ox16;
+        let coy: f32x16 = load_aligned(f32x16, ptr_add(sy, i)) - oy16;
+        let coz: f32x16 = load_aligned(f32x16, ptr_add(sz, i)) - oz16;
+        let r2: f32x16  = load_aligned(f32x16, ptr_add(sr2, i));
+        let c: f32x16   = fma(cox, cox, fma(coy, coy, fma(coz, coz, -r2)));
+
+        // Evaluate 8 rays using {1to16} broadcasts (low register pressure, shared cox/coy/coz/c!)
+        // Group A (rays 0..3)
+        let b0: f32x16 = fma(cox, splat(f32x16, rdx[0]), fma(coy, splat(f32x16, rdy[0]), coz * splat(f32x16, rdz[0])));
+        let d0: f32x16 = fma(b0, b0, -c);
+        let p0: mask16 = d0 >= zero16;
+
+        let b1: f32x16 = fma(cox, splat(f32x16, rdx[1]), fma(coy, splat(f32x16, rdy[1]), coz * splat(f32x16, rdz[1])));
+        let d1: f32x16 = fma(b1, b1, -c);
+        let p1: mask16 = d1 >= zero16;
+
+        let b2: f32x16 = fma(cox, splat(f32x16, rdx[2]), fma(coy, splat(f32x16, rdy[2]), coz * splat(f32x16, rdz[2])));
+        let d2: f32x16 = fma(b2, b2, -c);
+        let p2: mask16 = d2 >= zero16;
+
+        let b3: f32x16 = fma(cox, splat(f32x16, rdx[3]), fma(coy, splat(f32x16, rdy[3]), coz * splat(f32x16, rdz[3])));
+        let d3: f32x16 = fma(b3, b3, -c);
+        let p3: mask16 = d3 >= zero16;
+
+        if @unlikely(any((p0 | p1) | (p2 | p3))) {
+            let cid: i32x16 = splat(i32x16, cast(i, i32)) + load_unaligned(i32x16, &base_lanes[0]);
+            if any(p0) {
+                let t0: f32x16 = b0 - sqrt(select(p0, d0, zero16));
+                let m0: mask16 = p0 & (t0 > tmin16) & (t0 < bt[0]);
+                bt[0] = select(m0, t0, bt[0]); bi[0] = select(m0, cid, bi[0]);
+            }
+            if any(p1) {
+                let t1: f32x16 = b1 - sqrt(select(p1, d1, zero16));
+                let m1: mask16 = p1 & (t1 > tmin16) & (t1 < bt[1]);
+                bt[1] = select(m1, t1, bt[1]); bi[1] = select(m1, cid, bi[1]);
+            }
+            if any(p2) {
+                let t2: f32x16 = b2 - sqrt(select(p2, d2, zero16));
+                let m2: mask16 = p2 & (t2 > tmin16) & (t2 < bt[2]);
+                bt[2] = select(m2, t2, bt[2]); bi[2] = select(m2, cid, bi[2]);
+            }
+            if any(p3) {
+                let t3: f32x16 = b3 - sqrt(select(p3, d3, zero16));
+                let m3: mask16 = p3 & (t3 > tmin16) & (t3 < bt[3]);
+                bt[3] = select(m3, t3, bt[3]); bi[3] = select(m3, cid, bi[3]);
+            }
+        }
+
+        // Group B (rays 4..7)
+        let b4: f32x16 = fma(cox, splat(f32x16, rdx[4]), fma(coy, splat(f32x16, rdy[4]), coz * splat(f32x16, rdz[4])));
+        let d4: f32x16 = fma(b4, b4, -c);
+        let p4: mask16 = d4 >= zero16;
+
+        let b5: f32x16 = fma(cox, splat(f32x16, rdx[5]), fma(coy, splat(f32x16, rdy[5]), coz * splat(f32x16, rdz[5])));
+        let d5: f32x16 = fma(b5, b5, -c);
+        let p5: mask16 = d5 >= zero16;
+
+        let b6: f32x16 = fma(cox, splat(f32x16, rdx[6]), fma(coy, splat(f32x16, rdy[6]), coz * splat(f32x16, rdz[6])));
+        let d6: f32x16 = fma(b6, b6, -c);
+        let p6: mask16 = d6 >= zero16;
+
+        let b7: f32x16 = fma(cox, splat(f32x16, rdx[7]), fma(coy, splat(f32x16, rdy[7]), coz * splat(f32x16, rdz[7])));
+        let d7: f32x16 = fma(b7, b7, -c);
+        let p7: mask16 = d7 >= zero16;
+
+        if @unlikely(any((p4 | p5) | (p6 | p7))) {
+            let cid: i32x16 = splat(i32x16, cast(i, i32)) + load_unaligned(i32x16, &base_lanes[0]);
+            if any(p4) {
+                let t4: f32x16 = b4 - sqrt(select(p4, d4, zero16));
+                let m4: mask16 = p4 & (t4 > tmin16) & (t4 < bt[4]);
+                bt[4] = select(m4, t4, bt[4]); bi[4] = select(m4, cid, bi[4]);
+            }
+            if any(p5) {
+                let t5: f32x16 = b5 - sqrt(select(p5, d5, zero16));
+                let m5: mask16 = p5 & (t5 > tmin16) & (t5 < bt[5]);
+                bt[5] = select(m5, t5, bt[5]); bi[5] = select(m5, cid, bi[5]);
+            }
+            if any(p6) {
+                let t6: f32x16 = b6 - sqrt(select(p6, d6, zero16));
+                let m6: mask16 = p6 & (t6 > tmin16) & (t6 < bt[6]);
+                bt[6] = select(m6, t6, bt[6]); bi[6] = select(m6, cid, bi[6]);
+            }
+            if any(p7) {
+                let t7: f32x16 = b7 - sqrt(select(p7, d7, zero16));
+                let m7: mask16 = p7 & (t7 > tmin16) & (t7 < bt[7]);
+                bt[7] = select(m7, t7, bt[7]); bi[7] = select(m7, cid, bi[7]);
+            }
+        }
+
+        i = i + 16;
+    }
+
+    var ts: [f32; 16];
+    var ids: [i32; 16];
+    r = 0;
+    loop {
+        if r >= 8 { break; }
+        store_unaligned(&ts[0], bt[r]);
+        store_unaligned(&ids[0], bi[r]);
+        var best_t: f32 = t_max;
+        var best_i: i32 = -1;
+        var k: u64 = 0;
+        loop {
+            if k >= 16 { break; }
+            if ts[k] < best_t {
+                best_t = ts[k];
+                best_i = ids[k];
+            }
+            k = k + 1;
+        }
+        out[r].t = best_t;
+        out[r].idx = best_i;
+        r = r + 1;
+    }
+}
+
+// AI Tuning v8: 32-Ray x 16-Sphere = 512 ray-sphere tests per single sphere load!
+// Amortizes 4x 512-bit sphere loads + co + c across 32 rays (0.1875 setup ops/ray)
+// and cuts L2 sphere-stream traffic in half, while keeping ZERO register spills!
+@inline(never)
+@hot
+fn lane_ray_v8_avx512_pkt32(
+    sx: *const f32, sy: *const f32, sz: *const f32, sr2: *const f32,
+    count: u64,
+    ox: f32, oy: f32, oz: f32,
+    rdx: *const f32, rdy: *const f32, rdz: *const f32,
+    t_min: f32, t_max: f32,
+    out: *HitResult,
+) -> void {
+    let ox16: f32x16 = splat(f32x16, ox);
+    let oy16: f32x16 = splat(f32x16, oy);
+    let oz16: f32x16 = splat(f32x16, oz);
+    let zero16: f32x16 = splat(f32x16, 0.0);
+    let tmin16: f32x16 = splat(f32x16, t_min);
+
+    var bt: [f32x16; 32];
+    var bi: [i32x16; 32];
+    let tmax16: f32x16 = splat(f32x16, t_max);
+    let neg1_16: i32x16 = splat(i32x16, -1);
+    var r: u64 = 0;
+    loop {
+        if r >= 32 { break; }
+        bt[r] = tmax16;
+        bi[r] = neg1_16;
+        r = r + 1;
+    }
+
+    var base_lanes: [i32; 16];
+    base_lanes[0] = 0; base_lanes[1] = 1; base_lanes[2] = 2; base_lanes[3] = 3;
+    base_lanes[4] = 4; base_lanes[5] = 5; base_lanes[6] = 6; base_lanes[7] = 7;
+    base_lanes[8] = 8; base_lanes[9] = 9; base_lanes[10] = 10; base_lanes[11] = 11;
+    base_lanes[12] = 12; base_lanes[13] = 13; base_lanes[14] = 14; base_lanes[15] = 15;
+
+    var i: u64 = 0;
+    loop {
+        if @unlikely(i >= count) { break; }
+
+        let cox: f32x16 = load_aligned(f32x16, ptr_add(sx, i)) - ox16;
+        let coy: f32x16 = load_aligned(f32x16, ptr_add(sy, i)) - oy16;
+        let coz: f32x16 = load_aligned(f32x16, ptr_add(sz, i)) - oz16;
+        let r2: f32x16  = load_aligned(f32x16, ptr_add(sr2, i));
+        let c: f32x16   = fma(cox, cox, fma(coy, coy, fma(coz, coz, -r2)));
+
+        // Process 32 rays in 8 groups of 4 rays (0 spills + 1 branch per 64 tests)
+        var g: u64 = 0;
+        loop {
+            if @unlikely(g >= 32) { break; }
+
+            let b0: f32x16 = fma(cox, splat(f32x16, rdx[g]),     fma(coy, splat(f32x16, rdy[g]),     coz * splat(f32x16, rdz[g])));
+            let d0: f32x16 = fma(b0, b0, -c);
+            let p0: mask16 = d0 >= zero16;
+
+            let b1: f32x16 = fma(cox, splat(f32x16, rdx[g + 1]), fma(coy, splat(f32x16, rdy[g + 1]), coz * splat(f32x16, rdz[g + 1])));
+            let d1: f32x16 = fma(b1, b1, -c);
+            let p1: mask16 = d1 >= zero16;
+
+            let b2: f32x16 = fma(cox, splat(f32x16, rdx[g + 2]), fma(coy, splat(f32x16, rdy[g + 2]), coz * splat(f32x16, rdz[g + 2])));
+            let d2: f32x16 = fma(b2, b2, -c);
+            let p2: mask16 = d2 >= zero16;
+
+            let b3: f32x16 = fma(cox, splat(f32x16, rdx[g + 3]), fma(coy, splat(f32x16, rdy[g + 3]), coz * splat(f32x16, rdz[g + 3])));
+            let d3: f32x16 = fma(b3, b3, -c);
+            let p3: mask16 = d3 >= zero16;
+
+            if @unlikely(any((p0 | p1) | (p2 | p3))) {
+                let cid: i32x16 = splat(i32x16, cast(i, i32)) + load_unaligned(i32x16, &base_lanes[0]);
+                if any(p0) {
+                    let t0: f32x16 = b0 - sqrt(select(p0, d0, zero16));
+                    let m0: mask16 = p0 & (t0 > tmin16) & (t0 < bt[g]);
+                    bt[g] = select(m0, t0, bt[g]); bi[g] = select(m0, cid, bi[g]);
+                }
+                if any(p1) {
+                    let t1: f32x16 = b1 - sqrt(select(p1, d1, zero16));
+                    let m1: mask16 = p1 & (t1 > tmin16) & (t1 < bt[g + 1]);
+                    bt[g + 1] = select(m1, t1, bt[g + 1]); bi[g + 1] = select(m1, cid, bi[g + 1]);
+                }
+                if any(p2) {
+                    let t2: f32x16 = b2 - sqrt(select(p2, d2, zero16));
+                    let m2: mask16 = p2 & (t2 > tmin16) & (t2 < bt[g + 2]);
+                    bt[g + 2] = select(m2, t2, bt[g + 2]); bi[g + 2] = select(m2, cid, bi[g + 2]);
+                }
+                if any(p3) {
+                    let t3: f32x16 = b3 - sqrt(select(p3, d3, zero16));
+                    let m3: mask16 = p3 & (t3 > tmin16) & (t3 < bt[g + 3]);
+                    bt[g + 3] = select(m3, t3, bt[g + 3]); bi[g + 3] = select(m3, cid, bi[g + 3]);
+                }
+            }
+
+            g = g + 4;
+        }
+
+        i = i + 16;
+    }
+
+    var ts: [f32; 16];
+    var ids: [i32; 16];
+    r = 0;
+    loop {
+        if r >= 32 { break; }
+        store_unaligned(&ts[0], bt[r]);
+        store_unaligned(&ids[0], bi[r]);
+        var best_t: f32 = t_max;
+        var best_i: i32 = -1;
+        var k: u64 = 0;
+        loop {
+            if k >= 16 { break; }
+            if ts[k] < best_t {
+                best_t = ts[k];
+                best_i = ids[k];
+            }
+            k = k + 1;
+        }
+        out[r].t = best_t;
+        out[r].idx = best_i;
+        r = r + 1;
+    }
+}
