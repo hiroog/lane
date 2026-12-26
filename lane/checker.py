@@ -391,7 +391,7 @@ class Checker:
             self.expr_types[id(expr)] = pty.elem
             return pty.elem
         if isinstance(expr, FieldExpr):
-            bty = self._check_lvalue(expr.base)
+            bty = self._check_lvalue_or_ptr(expr.base)
             if isinstance(bty, PtrType):
                 if bty.is_const:
                     raise TypeError_(f"cannot mutate field through const pointer {bty.pretty()}", expr.span)

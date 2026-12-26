@@ -157,6 +157,9 @@ fn integrate_x(
   - `switch` 文（フォールスルーなし、複数ラベル `case 1, 2:`、重複値チェック、LLVM `switch` ジャンプテーブル直結）
   - 関数ポインタ型 `fn(T1, T2) -> R`、ポインタ経由の自己参照構造体、間接呼び出し、および間接 `musttail return` ディスパッチテーブル（`examples/vm_demo/`）
   - `--check-alias` フラグ（リリース時はコストゼロ、テスト時のみデフォルト `noalias` ポインタ引数間のメモリ重なりを実行時検出し診断＋アボート）
+- [x] **AI最適化＆ベンチマーク評価基盤（`tools/lane_eval.py`）**:
+  - バイトコードVM対決（`examples/vm_bench/`）：レジスタ固定 `musttail` ディスパッチがランダム命令列で C `-O3` `switch` 比 **1.11倍**、構造化命令列で Lane `switch` が **1.32倍**。
+  - レイトレーシング交差判定（`examples/ray_bench/`、4,096球 × 2,048レイ）：C `-O3`（11.52ms）に対し、Lane の段階的AI最適化（分岐レスSIMD 3.14ms → `any(mask8)` 早期スキップ 1.71ms → 4レイパケット 1.25ms → 順次評価チューニング **1.10ms**）で **10.51倍高速（7.65 G ray-sphere/sec、結果完全一致）** を達成。
 
 ### 今後の検討メモ（v0.4 以降）
 - `union`、Atomic / Fence

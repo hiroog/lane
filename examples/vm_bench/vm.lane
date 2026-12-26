@@ -1,0 +1,238 @@
+// Bytecode VM Dispatch Benchmark: switch loop vs musttail indirect dispatch table
+// Opcodes (2 bytes each: [op, imm]):
+//   0 = HALT
+//   1 = ADD imm
+//   2 = SUB imm
+//   3 = MUL imm
+//   4 = XOR imm
+//   5 = SHL (imm & 7)
+//   6 = SHR (imm & 7)
+//   7 = ROTMIX (acc = (acc * 33) ^ imm)
+
+struct align(64) Vm {
+    code: *const u8,
+    table: *const fn(*Vm, u64, i64) -> i64,
+}
+
+@inline(never)
+@hot
+fn lane_vm_switch(code: *const u8, init_acc: i64) -> i64 {
+    var pc: u64 = 0;
+    var acc: i64 = init_acc;
+    loop {
+        let op: u8 = code[pc];
+        switch op {
+            case 0: { return acc; }
+            case 1: {
+                acc = acc + cast(code[pc + 1], i64);
+                pc = pc + 2;
+            }
+            case 2: {
+                acc = acc - cast(code[pc + 1], i64);
+                pc = pc + 2;
+            }
+            case 3: {
+                acc = acc * cast(code[pc + 1], i64);
+                pc = pc + 2;
+            }
+            case 4: {
+                acc = acc ^ cast(code[pc + 1], i64);
+                pc = pc + 2;
+            }
+            case 5: {
+                acc = acc << (cast(code[pc + 1], i64) & 7);
+                pc = pc + 2;
+            }
+            case 6: {
+                acc = acc >> (cast(code[pc + 1], i64) & 7);
+                pc = pc + 2;
+            }
+            case 7: {
+                acc = (acc * 33) ^ cast(code[pc + 1], i64);
+                pc = pc + 2;
+            }
+            default: { unreachable(); }
+        }
+    }
+    return acc;
+}
+
+@inline(never)
+@hot
+fn tc_halt(vm: *Vm, pc: u64, acc: i64) -> i64 {
+    return acc;
+}
+
+@inline(never)
+@hot
+fn tc_add(vm: *Vm, pc: u64, acc: i64) -> i64 {
+    let imm: i64 = cast(vm.code[pc + 1], i64);
+    let npc: u64 = pc + 2;
+    let nop: u64 = cast(vm.code[npc], u64);
+    musttail return vm.table[nop](vm, npc, acc + imm);
+}
+
+@inline(never)
+@hot
+fn tc_sub(vm: *Vm, pc: u64, acc: i64) -> i64 {
+    let imm: i64 = cast(vm.code[pc + 1], i64);
+    let npc: u64 = pc + 2;
+    let nop: u64 = cast(vm.code[npc], u64);
+    musttail return vm.table[nop](vm, npc, acc - imm);
+}
+
+@inline(never)
+@hot
+fn tc_mul(vm: *Vm, pc: u64, acc: i64) -> i64 {
+    let imm: i64 = cast(vm.code[pc + 1], i64);
+    let npc: u64 = pc + 2;
+    let nop: u64 = cast(vm.code[npc], u64);
+    musttail return vm.table[nop](vm, npc, acc * imm);
+}
+
+@inline(never)
+@hot
+fn tc_xor(vm: *Vm, pc: u64, acc: i64) -> i64 {
+    let imm: i64 = cast(vm.code[pc + 1], i64);
+    let npc: u64 = pc + 2;
+    let nop: u64 = cast(vm.code[npc], u64);
+    musttail return vm.table[nop](vm, npc, acc ^ imm);
+}
+
+@inline(never)
+@hot
+fn tc_shl(vm: *Vm, pc: u64, acc: i64) -> i64 {
+    let imm: i64 = cast(vm.code[pc + 1], i64) & 7;
+    let npc: u64 = pc + 2;
+    let nop: u64 = cast(vm.code[npc], u64);
+    musttail return vm.table[nop](vm, npc, acc << imm);
+}
+
+@inline(never)
+@hot
+fn tc_shr(vm: *Vm, pc: u64, acc: i64) -> i64 {
+    let imm: i64 = cast(vm.code[pc + 1], i64) & 7;
+    let npc: u64 = pc + 2;
+    let nop: u64 = cast(vm.code[npc], u64);
+    musttail return vm.table[nop](vm, npc, acc >> imm);
+}
+
+@inline(never)
+@hot
+fn tc_rotmix(vm: *Vm, pc: u64, acc: i64) -> i64 {
+    let imm: i64 = cast(vm.code[pc + 1], i64);
+    let npc: u64 = pc + 2;
+    let nop: u64 = cast(vm.code[npc], u64);
+    musttail return vm.table[nop](vm, npc, (acc * 33) ^ imm);
+}
+
+@inline(never)
+@hot
+fn lane_vm_musttail(code: *const u8, init_acc: i64) -> i64 {
+    var tbl: [fn(*Vm, u64, i64) -> i64; 8];
+    tbl[0] = tc_halt;
+    tbl[1] = tc_add;
+    tbl[2] = tc_sub;
+    tbl[3] = tc_mul;
+    tbl[4] = tc_xor;
+    tbl[5] = tc_shl;
+    tbl[6] = tc_shr;
+    tbl[7] = tc_rotmix;
+
+    var vm: Vm = Vm { code: code, table: &tbl[0] };
+    let first: u64 = cast(code[0], u64);
+    return tbl[first](&vm, 0, init_acc);
+}
+
+// AI-optimized threaded VM: pin `ip` (instruction pointer) & `table` directly in CPU registers!
+// Zero struct indirection, zero `pc` index variable!
+struct TableRef {
+    entries: *const fn(*const u8, *const TableRef, i64) -> i64,
+}
+
+@inline(never)
+@hot
+fn rt_halt(ip: *const u8, tbl: *const TableRef, acc: i64) -> i64 {
+    return acc;
+}
+
+@inline(never)
+@hot
+fn rt_add(ip: *const u8, tbl: *const TableRef, acc: i64) -> i64 {
+    let imm: i64 = cast(ip[1], i64);
+    let nip: *const u8 = ptr_add(ip, 2);
+    let nop: u64 = cast(*nip, u64);
+    musttail return tbl.entries[nop](nip, tbl, acc + imm);
+}
+
+@inline(never)
+@hot
+fn rt_sub(ip: *const u8, tbl: *const TableRef, acc: i64) -> i64 {
+    let imm: i64 = cast(ip[1], i64);
+    let nip: *const u8 = ptr_add(ip, 2);
+    let nop: u64 = cast(*nip, u64);
+    musttail return tbl.entries[nop](nip, tbl, acc - imm);
+}
+
+@inline(never)
+@hot
+fn rt_mul(ip: *const u8, tbl: *const TableRef, acc: i64) -> i64 {
+    let imm: i64 = cast(ip[1], i64);
+    let nip: *const u8 = ptr_add(ip, 2);
+    let nop: u64 = cast(*nip, u64);
+    musttail return tbl.entries[nop](nip, tbl, acc * imm);
+}
+
+@inline(never)
+@hot
+fn rt_xor(ip: *const u8, tbl: *const TableRef, acc: i64) -> i64 {
+    let imm: i64 = cast(ip[1], i64);
+    let nip: *const u8 = ptr_add(ip, 2);
+    let nop: u64 = cast(*nip, u64);
+    musttail return tbl.entries[nop](nip, tbl, acc ^ imm);
+}
+
+@inline(never)
+@hot
+fn rt_shl(ip: *const u8, tbl: *const TableRef, acc: i64) -> i64 {
+    let imm: i64 = cast(ip[1], i64) & 7;
+    let nip: *const u8 = ptr_add(ip, 2);
+    let nop: u64 = cast(*nip, u64);
+    musttail return tbl.entries[nop](nip, tbl, acc << imm);
+}
+
+@inline(never)
+@hot
+fn rt_shr(ip: *const u8, tbl: *const TableRef, acc: i64) -> i64 {
+    let imm: i64 = cast(ip[1], i64) & 7;
+    let nip: *const u8 = ptr_add(ip, 2);
+    let nop: u64 = cast(*nip, u64);
+    musttail return tbl.entries[nop](nip, tbl, acc >> imm);
+}
+
+@inline(never)
+@hot
+fn rt_rotmix(ip: *const u8, tbl: *const TableRef, acc: i64) -> i64 {
+    let imm: i64 = cast(ip[1], i64);
+    let nip: *const u8 = ptr_add(ip, 2);
+    let nop: u64 = cast(*nip, u64);
+    musttail return tbl.entries[nop](nip, tbl, (acc * 33) ^ imm);
+}
+
+@inline(never)
+@hot
+fn lane_vm_musttail_reg(code: *const u8, init_acc: i64) -> i64 {
+    var arr: [fn(*const u8, *const TableRef, i64) -> i64; 8];
+    arr[0] = rt_halt;
+    arr[1] = rt_add;
+    arr[2] = rt_sub;
+    arr[3] = rt_mul;
+    arr[4] = rt_xor;
+    arr[5] = rt_shl;
+    arr[6] = rt_shr;
+    arr[7] = rt_rotmix;
+
+    let tref: TableRef = TableRef { entries: &arr[0] };
+    let first: u64 = cast(*code, u64);
+    return arr[first](code, &tref, init_acc);
+}
