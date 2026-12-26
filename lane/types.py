@@ -237,6 +237,77 @@ class StructType(LaneType):
         return None
 
 
+@dataclass
+class UnionType(LaneType):
+    name: str
+    fields: tuple[FieldLayout, ...] = ()
+    total_size: int = 0
+    alignment: int = 1
+    resolved: bool = False
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, UnionType) and self.name == other.name
+
+    def __hash__(self) -> int:
+        return hash(("UnionType", self.name))
+
+    def llvm_ir(self) -> str:
+        return f"%union.{self.name}"
+
+    def size(self) -> int:
+        return self.total_size
+
+    def align(self) -> int:
+        return self.alignment
+
+    def pretty(self) -> str:
+        return self.name
+
+    def get_field(self, name: str) -> FieldLayout | None:
+        for f in self.fields:
+            if f.name == name:
+                return f
+        return None
+
+
+def compute_union_layout(
+    name: str,
+    raw_fields: list[tuple[str, LaneType]],
+    explicit_align: int | None,
+    target: UnionType | None = None,
+) -> UnionType:
+    """Compute C-compatible untagged union layout (all fields at offset 0)."""
+    max_size = 0
+    max_align = 1
+    field_layouts: list[FieldLayout] = []
+    for fname, fty in raw_fields:
+        fa = fty.align()
+        fs = fty.size()
+        if fa > max_align:
+            max_align = fa
+        if fs > max_size:
+            max_size = fs
+        field_layouts.append(
+            FieldLayout(
+                name=fname,
+                ty=fty,
+                offset=0,
+                size=fs,
+                padding_before=0,
+                llvm_index=0,
+            )
+        )
+    if explicit_align is not None and explicit_align > max_align:
+        max_align = explicit_align
+    total_size = align_up(max(max_size, 1), max_align)
+    ut = target if target is not None else UnionType(name=name)
+    ut.fields = tuple(field_layouts)
+    ut.total_size = total_size
+    ut.alignment = max_align
+    ut.resolved = True
+    return ut
+
+
 def align_up(offset: int, alignment: int) -> int:
     if alignment <= 1:
         return offset

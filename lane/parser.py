@@ -43,6 +43,7 @@ from .ast_nodes import (
     SwitchStmt,
     TypeNode,
     UnaryExpr,
+    UnionDecl,
     VarDeclStmt,
 )
 from .lexer import Token, tokenize
@@ -133,6 +134,10 @@ class Parser:
                 if attrs:
                     raise ParseError("attributes are not allowed before struct", attrs[0].span)
                 prog.structs.append(self.parse_struct())
+            elif tok.kind == "UNION":
+                if attrs:
+                    raise ParseError("attributes are not allowed before union", attrs[0].span)
+                prog.unions.append(self.parse_union())
             elif tok.kind == "EXTERN":
                 if attrs:
                     raise ParseError("attributes are not allowed before extern fn", attrs[0].span)
@@ -182,6 +187,27 @@ class Parser:
                 break
         self.expect("RBRACE")
         return StructDecl(name=name_tok.value, align=explicit_align, fields=fields, span=st_tok.span)
+
+    def parse_union(self) -> UnionDecl:
+        un_tok = self.expect("UNION")
+        explicit_align: Optional[int] = None
+        if self.match("ALIGN"):
+            self.expect("LPAREN")
+            val_tok = self.expect("INT", "alignment integer")
+            explicit_align = int(val_tok.value, 0)
+            self.expect("RPAREN")
+        name_tok = self.expect("IDENT", "union name")
+        self.expect("LBRACE")
+        fields: list[FieldDecl] = []
+        while self.cur().kind != "RBRACE":
+            f_tok = self.expect("IDENT", "field name")
+            self.expect("COLON")
+            fty = self.parse_type()
+            fields.append(FieldDecl(name=f_tok.value, type_node=fty, span=f_tok.span))
+            if not self.match("COMMA"):
+                break
+        self.expect("RBRACE")
+        return UnionDecl(name=name_tok.value, align=explicit_align, fields=fields, span=un_tok.span)
 
     def parse_extern_fn(self) -> ExternFnDecl:
         ex_tok = self.expect("EXTERN")

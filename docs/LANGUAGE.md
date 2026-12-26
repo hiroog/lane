@@ -1,4 +1,4 @@
-# Lane v0.4 言語リファレンス
+# Lane v0.5 言語リファレンス
 
 人間とAIエージェントの双方が短時間で正確に Lane コードを書けるようにまとめた仕様リファレンスです。
 
@@ -6,15 +6,17 @@
 
 ## 1. モジュールとトップレベル宣言
 
-トップレベルには以下の4種類のみを記述します（ヘッダファイル・プリプロセッサなし）。
+トップレベルには以下の5種類のみを記述します（ヘッダファイル・プリプロセッサなし）。
 
 ```text
 import "math.lane";                                 // 相対パスで読み込み（重複排除・循環検出あり）
 struct align(64) Particle { x: f32, y: f32, z: f32 }
+union FloatBits { f: f32, u: u32 }
 extern "C" fn printf(fmt: *const u8, ...) -> i32;   // C 可変長引数 (`...`) 対応
 
 @inline(never)
 @hot
+@fastmath
 fn step(p: *Particle, dt: f32) -> void { ... }
 ```
 
@@ -53,6 +55,9 @@ fn step(p: *Particle, dt: f32) -> void { ... }
 - **構造体**: `struct [align(N)] Name { field: Type, ... }`
   - フィールドは**宣言順どおり**に配置され、コンパイラによる勝手な並び替えはありません。
   - ポインタ経由の自己参照（`next: *Node` 等）が可能です。
+- **共有体（v0.5）**: `union [align(N)] Name { field: Type, ... }`
+  - C 互換のタグなしメモリ共有（全フィールドのオフセットは `0`、サイズ・アライメントは最大フィールドおよび `align(N)` から確定）。
+  - リテラルは 1 フィールドのみ初期化します（例: `FloatBits { f: 1.0 }`）。
 - **固定長配列**: `[T; N]`
 - **関数ポインタ**: `fn(T1, T2) -> R`（C ABI）
   - 関数名をそのまま値として代入・引数渡し可能。配列に入れてディスパッチテーブルを作れます。
@@ -117,6 +122,7 @@ musttail return table[next_op](ip, table, acc);
 | `@inline(always)` / `@inline(never)` | インライン展開を明示強制・禁止 |
 | `@hot` / `@cold` | 命令キャッシュ配置の最適化（`.text.hot` / `.text.unlikely`） |
 | `@cc(c)` / `@cc(fast)` | 呼び出し規約の指定（デフォルトは `c`） |
+| `@fastmath` | 関数単位で高速浮動小数点最適化（LLVM `fast`・`vrsqrt14ps`/`vrcp14ps`・再結合・単一 `vminps`/`vmaxps`）を明示許可（デフォルトは厳密 IEEE-754） |
 
 ---
 
@@ -173,7 +179,8 @@ lane run   <file.lane> [--check-alias] [args...]
 `--report=json` は以下の構造化メトリクスを出力します：
 - `timings_ms`: `parse_ms`, `check_ms`, `codegen_ms`, `backend_ms`
 - `structs[]`: `size_bytes`, `align_bytes`, `total_padding_bytes`, `tail_padding_bytes`, 各フィールドの `offset` / `padding_before`
-- `functions[].codegen`:
+- `unions[]`: `size_bytes`, `align_bytes`, 各フィールドの `offset`（`0`） / `size_bytes`
+- `functions[]`: `fastmath`, および `codegen`:
   - `instruction_count`, `simd_instruction_count`, `simd_ratio`, `fma_instruction_count`
   - `branch_count`, `call_count`, `stack_frame_bytes`, `register_spills_and_reloads`
   - `assembly`: 関数単位の生成アセンブリ全文

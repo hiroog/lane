@@ -50,6 +50,7 @@ from .types import (
     MaskType,
     PtrType,
     StructType,
+    UnionType,
     VecType,
     VoidType,
 )
@@ -145,11 +146,13 @@ class CodeGen:
             "",
         ]
 
-        # Struct definitions (packed so our explicit padding arrays define exact layout)
+        # Struct & Union definitions (packed so our explicit layouts define exact bytes)
         type_defs: list[str] = []
         for st in self.checked.structs.values():
             members = ", ".join(st.llvm_member_types)
             type_defs.append(f"{st.llvm_ir()} = type <{{ {members} }}>")
+        for ut in self.checked.unions.values():
+            type_defs.append(f"{ut.llvm_ir()} = type {{ [{ut.total_size} x i8] }}")
         if type_defs:
             type_defs.append("")
 
@@ -182,7 +185,11 @@ class CodeGen:
         if intr_defs:
             intr_defs.append("")
 
-        # Metadata for non-temporal stores and faithful loop lowering
+        # Metadata for non-temporal stores, fastmath attribute group, and faithful loop lowering
+        attr_groups = [
+            'attributes #0 = { "approx-func-fp-math"="true" "no-infs-fp-math"="true" "no-nans-fp-math"="true" "no-signed-zeros-fp-math"="true" "reciprocal-estimates"="all:1" }',
+            "",
+        ]
         meta = [
             "!0 = !{i32 1}",
             '!1 = distinct !{!1, !2, !3}',
@@ -190,7 +197,7 @@ class CodeGen:
             '!3 = !{!"llvm.loop.unroll.disable"}',
         ]
 
-        return "\n".join(header + type_defs + str_defs + extern_defs + fn_blocks + intr_defs + meta) + "\n"
+        return "\n".join(header + type_defs + str_defs + extern_defs + fn_blocks + intr_defs + attr_groups + meta) + "\n"
 
     def _fresh_reg(self, prefix: str = "t") -> str:
         self.reg_counter += 1
@@ -341,6 +348,8 @@ class CodeGen:
             fn_attrs.append("hot")
         elif sig.hotness == "cold":
             fn_attrs.append("cold")
+        if sig.fastmath:
+            fn_attrs.append("#0")
 
         param_strs: list[str] = []
         for pname, pty in sig.params:
@@ -608,6 +617,10 @@ class CodeGen:
                 st = base_ty.elem
             else:
                 base_ptr, st = self._gen_lvalue_ptr(expr.base)
+            if isinstance(st, UnionType):
+                fl = st.get_field(expr.field)
+                assert fl is not None
+                return base_ptr, fl.ty
             assert isinstance(st, StructType)
             fl = st.get_field(expr.field)
             assert fl is not None
@@ -674,7 +687,8 @@ class CodeGen:
             res = self._fresh_reg("un")
             if expr.op == "-":
                 if isinstance(ty, FloatType) or (isinstance(ty, VecType) and isinstance(ty.elem, FloatType)):
-                    self._emit(f"{res} = fneg {self._llvm_val_type(ty)} {val}")
+                    fmf = "fast " if (self.current_fn_sig and self.current_fn_sig.fastmath) else ""
+                    self._emit(f"{res} = fneg {fmf}{self._llvm_val_type(ty)} {val}")
                 else:
                     zero = "zeroinitializer" if isinstance(ty, VecType) else "0"
                     self._emit(f"{res} = sub {self._llvm_val_type(ty)} {zero}, {val}")
@@ -703,8 +717,15 @@ class CodeGen:
             if isinstance(base_ty, PtrType) or isinstance(expr.base, (IdentExpr, FieldExpr, IndexExpr, UnaryExpr)):
                 ptr, fty = self._gen_lvalue_ptr(expr)
                 return self._load_from_ptr(ptr, fty)
-            # Value extract from rvalue struct
+            # Value extract from rvalue struct or union
             bval = self._gen_expr(expr.base)
+            if isinstance(base_ty, UnionType):
+                fl = base_ty.get_field(expr.field)
+                assert fl is not None
+                tmp = self._fresh_reg("utmp")
+                self.entry_allocas.append(f"  {tmp} = alloca {base_ty.llvm_ir()}, align {base_ty.align()}")
+                self._emit(f"store {base_ty.llvm_ir()} {bval}, ptr {tmp}, align {base_ty.align()}")
+                return self._load_from_ptr(tmp, fl.ty)
             assert isinstance(base_ty, StructType)
             fl = base_ty.get_field(expr.field)
             assert fl is not None
@@ -721,6 +742,16 @@ class CodeGen:
             return self._load_from_ptr(ptr, ety)
 
         if isinstance(expr, StructLitExpr):
+            if isinstance(ty, UnionType):
+                fname, fexpr = expr.fields[0]
+                fl = ty.get_field(fname)
+                assert fl is not None
+                fval = self._gen_expr(fexpr)
+                tmp = self._fresh_reg("ulit")
+                self.entry_allocas.append(f"  {tmp} = alloca {ty.llvm_ir()}, align {ty.align()}")
+                self._emit(f"store {ty.llvm_ir()} zeroinitializer, ptr {tmp}, align {ty.align()}")
+                self._store_to_ptr(tmp, fval, fl.ty)
+                return self._load_from_ptr(tmp, ty)
             assert isinstance(ty, StructType)
             cur = "undef"
             for fname, fexpr in expr.fields:
@@ -801,10 +832,12 @@ class CodeGen:
             isinstance(lty, VecType) and isinstance(lty.elem, IntType) and lty.elem.signed
         )
 
+        fmf = "fast " if (self.current_fn_sig and self.current_fn_sig.fastmath) else ""
+
         if op in ("==", "!=", "<", "<=", ">", ">="):
             if is_float:
                 fpred = {"==": "oeq", "!=": "one", "<": "olt", "<=": "ole", ">": "ogt", ">=": "oge"}[op]
-                self._emit(f"{res} = fcmp {fpred} {lty_ir} {lhs}, {rhs}")
+                self._emit(f"{res} = fcmp {fmf}{fpred} {lty_ir} {lhs}, {rhs}")
             else:
                 if op in ("==", "!="):
                     ipred = "eq" if op == "==" else "ne"
@@ -817,7 +850,7 @@ class CodeGen:
 
         if is_float:
             fop = {"+": "fadd", "-": "fsub", "*": "fmul", "/": "fdiv", "%": "frem"}[op]
-            self._emit(f"{res} = {fop} {lty_ir} {lhs}, {rhs}")
+            self._emit(f"{res} = {fop} {fmf}{lty_ir} {lhs}, {rhs}")
             return res
 
         # Integers: two's complement wrapping by default (no nsw/nuw!)
@@ -894,8 +927,9 @@ class CodeGen:
             t_ir = res_ty.llvm_ir()
             iname = f"@llvm.fma.{suffix}"
             self._declare_intrinsic(iname, f"declare {t_ir} {iname}({t_ir}, {t_ir}, {t_ir})")
+            fmf = "fast " if (self.current_fn_sig and self.current_fn_sig.fastmath) else ""
             res = self._fresh_reg("fma")
-            self._emit(f"{res} = call {t_ir} {iname}({t_ir} {va}, {t_ir} {vb}, {t_ir} {vc})")
+            self._emit(f"{res} = call {fmf}{t_ir} {iname}({t_ir} {va}, {t_ir} {vb}, {t_ir} {vc})")
             return res
 
         if name == "sqrt":
@@ -905,8 +939,9 @@ class CodeGen:
             t_ir = res_ty.llvm_ir()
             iname = f"@llvm.sqrt.{suffix}"
             self._declare_intrinsic(iname, f"declare {t_ir} {iname}({t_ir})")
+            fmf = "fast " if (self.current_fn_sig and self.current_fn_sig.fastmath) else ""
             res = self._fresh_reg("sqrt")
-            self._emit(f"{res} = call {t_ir} {iname}({t_ir} {va})")
+            self._emit(f"{res} = call {fmf}{t_ir} {iname}({t_ir} {va})")
             return res
 
         if name == "abs":
@@ -918,7 +953,8 @@ class CodeGen:
                 suffix = llvm_intrinsic_type_suffix(res_ty)
                 iname = f"@llvm.fabs.{suffix}"
                 self._declare_intrinsic(iname, f"declare {t_ir} {iname}({t_ir})")
-                self._emit(f"{res} = call {t_ir} {iname}({t_ir} {va})")
+                fmf = "fast " if (self.current_fn_sig and self.current_fn_sig.fastmath) else ""
+                self._emit(f"{res} = call {fmf}{t_ir} {iname}({t_ir} {va})")
                 return res
             # Integer abs (scalar or vector)
             if isinstance(res_ty, IntType) and not res_ty.signed:
@@ -1062,7 +1098,8 @@ class CodeGen:
                 base = "minnum" if name == "min" else "maxnum"
                 iname = f"@llvm.{base}.{suffix}"
                 self._declare_intrinsic(iname, f"declare {t_ir} {iname}({t_ir}, {t_ir})")
-                self._emit(f"{res} = call {t_ir} {iname}({t_ir} {va}, {t_ir} {vb})")
+                fmf = "fast " if (self.current_fn_sig and self.current_fn_sig.fastmath) else ""
+                self._emit(f"{res} = call {fmf}{t_ir} {iname}({t_ir} {va}, {t_ir} {vb})")
                 return res
             is_signed = (isinstance(res_ty, IntType) and res_ty.signed) or (
                 isinstance(res_ty, VecType) and isinstance(res_ty.elem, IntType) and res_ty.elem.signed
@@ -1135,7 +1172,7 @@ class CodeGen:
         if name == "offsetof":
             assert isinstance(expr.args[0], TypeNode) and isinstance(expr.args[1], IdentExpr)
             sty = self.checked.type_node_types[id(expr.args[0])]
-            assert isinstance(sty, StructType)
+            assert isinstance(sty, (StructType, UnionType))
             fl = sty.get_field(expr.args[1].name)
             assert fl is not None
             return str(fl.offset)

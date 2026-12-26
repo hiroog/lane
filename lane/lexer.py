@@ -19,6 +19,7 @@ KEYWORDS = {
     "extern",
     "import",
     "struct",
+    "union",
     "align",
     "let",
     "var",

@@ -39,11 +39,13 @@ fn floor_i32_16(x: f32x16) -> i32x16 {
 }
 
 @inline(always)
+@fastmath
 fn clamp01_16(x: f32x16) -> f32x16 {
     return min(max(x, splat(f32x16, 0.0)), splat(f32x16, 1.0));
 }
 
 @inline(always)
+@fastmath
 fn sky_color_16(dx: f32x16, dy: f32x16, dz: f32x16) -> Rgb16 {
     let lx16: f32x16 = splat(f32x16, 0.53452248);
     let ly16: f32x16 = splat(f32x16, 0.74833148);
@@ -104,6 +106,7 @@ fn scene_animate(s: *Scene, t_sec: f32) -> void {
 @inline(never)
 @hot
 @cc(fast)
+@fastmath
 fn shade_packet16_rt(
     s: *const Scene,
     pc: *const PrimaryCache,
@@ -299,6 +302,7 @@ fn shade_packet16_rt(
 // 4xAA mode: 4 pixels (16 rays) per packet -> writes 4 u32 BGRA pixels directly!
 @inline(never)
 @hot
+@fastmath
 fn render_rows_cam_4xaa_bgra(
     s: *const Scene,
     pcache: *const PrimaryCache,
@@ -431,6 +435,7 @@ fn render_rows_cam_4xaa_bgra(
 // 1xAA ultra-high-FPS mode: 16 horizontal pixels per packet -> writes 16 BGRA pixels in ONE 512-bit store!
 @inline(never)
 @hot
+@fastmath
 fn render_rows_cam_1xaa_bgra(
     s: *const Scene,
     pcache: *const PrimaryCache,

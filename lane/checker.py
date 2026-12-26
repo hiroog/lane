@@ -59,10 +59,12 @@ from .types import (
     U32,
     U64,
     U8,
+    UnionType,
     VOID,
     VecType,
     VoidType,
     compute_struct_layout,
+    compute_union_layout,
 )
 
 
@@ -83,6 +85,7 @@ class FnSig:
     inline_mode: Optional[str] = None  # "always" | "never" | None
     hotness: Optional[str] = None  # "hot" | "cold" | None
     is_variadic: bool = False
+    fastmath: bool = False
 
 
 @dataclass
@@ -97,6 +100,7 @@ class CheckedProgram:
     program: Program
     structs: dict[str, StructType]
     fn_sigs: dict[str, FnSig]
+    unions: dict[str, UnionType] = field(default_factory=dict)
     expr_types: dict[int, LaneType] = field(default_factory=dict)
     type_node_types: dict[int, LaneType] = field(default_factory=dict)
 
@@ -105,6 +109,7 @@ class Checker:
     def __init__(self, program: Program) -> None:
         self.program = program
         self.structs: dict[str, StructType] = {}
+        self.unions: dict[str, UnionType] = {}
         self.fn_sigs: dict[str, FnSig] = {}
         self.expr_types: dict[int, LaneType] = {}
         self.type_node_types: dict[int, LaneType] = {}
@@ -120,36 +125,47 @@ class Checker:
         return CheckedProgram(
             program=self.program,
             structs=self.structs,
+            unions=self.unions,
             fn_sigs=self.fn_sigs,
             expr_types=self.expr_types,
             type_node_types=self.type_node_types,
         )
 
     def _resolve_structs(self) -> None:
-        decl_map = {}
+        decl_map: dict[str, tuple[str, object]] = {}
         for sd in self.program.structs:
             if sd.name in decl_map or sd.name in PRIMITIVE_TYPES:
-                raise TypeError_(f"duplicate or reserved struct name '{sd.name}'", sd.span)
+                raise TypeError_(f"duplicate or reserved type name '{sd.name}'", sd.span)
             if sd.align is not None and (sd.align <= 0 or (sd.align & (sd.align - 1)) != 0):
                 raise TypeError_(f"struct alignment must be a power of 2, got {sd.align}", sd.span)
-            decl_map[sd.name] = sd
+            decl_map[sd.name] = ("struct", sd)
             self.structs[sd.name] = StructType(name=sd.name)
+
+        for ud in self.program.unions:
+            if ud.name in decl_map or ud.name in PRIMITIVE_TYPES:
+                raise TypeError_(f"duplicate or reserved type name '{ud.name}'", ud.span)
+            if ud.align is not None and (ud.align <= 0 or (ud.align & (ud.align - 1)) != 0):
+                raise TypeError_(f"union alignment must be a power of 2, got {ud.align}", ud.span)
+            if len(ud.fields) == 0:
+                raise TypeError_(f"union '{ud.name}' must have at least one field", ud.span)
+            decl_map[ud.name] = ("union", ud)
+            self.unions[ud.name] = UnionType(name=ud.name)
 
         visiting: set[str] = set()
 
-        def resolve_one(name: str) -> StructType:
-            st = self.structs[name]
-            if st.resolved:
-                return st
-            sd = decl_map[name]
+        def resolve_one(name: str) -> LaneType:
+            kind, decl = decl_map[name]
+            target = self.structs[name] if kind == "struct" else self.unions[name]
+            if target.resolved:
+                return target
             if name in visiting:
-                raise TypeError_(f"cyclic struct value definition involving '{name}'", sd.span)
+                raise TypeError_(f"cyclic {kind} value definition involving '{name}'", decl.span)  # type: ignore[attr-defined]
             visiting.add(name)
             raw_fields: list[tuple[str, LaneType]] = []
             seen: set[str] = set()
-            for f in sd.fields:
+            for f in decl.fields:  # type: ignore[attr-defined]
                 if f.name in seen:
-                    raise TypeError_(f"duplicate field '{f.name}' in struct '{name}'", f.span)
+                    raise TypeError_(f"duplicate field '{f.name}' in {kind} '{name}'", f.span)
                 seen.add(f.name)
                 fty = self._resolve_type(
                     f.type_node,
@@ -161,10 +177,16 @@ class Checker:
                     raise TypeError_(f"field '{f.name}' cannot have type void", f.span)
                 raw_fields.append((f.name, fty))
             visiting.remove(name)
-            return compute_struct_layout(name, raw_fields, sd.align, target=st)
+            if kind == "struct":
+                assert isinstance(target, StructType)
+                return compute_struct_layout(name, raw_fields, decl.align, target=target)  # type: ignore[attr-defined]
+            assert isinstance(target, UnionType)
+            return compute_union_layout(name, raw_fields, decl.align, target=target)  # type: ignore[attr-defined]
 
         for sd in self.program.structs:
             resolve_one(sd.name)
+        for ud in self.program.unions:
+            resolve_one(ud.name)
 
     def _resolve_type(
         self,
@@ -183,6 +205,12 @@ class Checker:
                     ty = struct_resolver(node.name)
                 else:
                     ty = st
+            elif node.name in self.unions:
+                ut = self.unions[node.name]
+                if by_value and struct_resolver is not None and not ut.resolved:
+                    ty = struct_resolver(node.name)
+                else:
+                    ty = ut
             else:
                 raise TypeError_(f"unknown type '{node.name}'", node.span)
         elif isinstance(node, PtrTypeNode):
@@ -231,6 +259,7 @@ class Checker:
             inline_mode = None
             hotness = None
             cc = "c"
+            fastmath = False
             for attr in fn.attrs:
                 if attr.name == "inline":
                     if attr.arg not in ("always", "never"):
@@ -244,6 +273,10 @@ class Checker:
                     if attr.arg not in ("c", "fast"):
                         raise TypeError_("@cc requires 'c' or 'fast'", attr.span)
                     cc = attr.arg
+                elif attr.name == "fastmath":
+                    if attr.arg is not None:
+                        raise TypeError_("@fastmath takes no arguments", attr.span)
+                    fastmath = True
                 else:
                     raise TypeError_(f"unknown function attribute @{attr.name}", attr.span)
             params = tuple((p.name, self._resolve_type(p.type_node)) for p in fn.params)
@@ -256,6 +289,7 @@ class Checker:
                 cc=cc,
                 inline_mode=inline_mode,
                 hotness=hotness,
+                fastmath=fastmath,
             )
 
     def _push_scope(self) -> None:
@@ -404,11 +438,12 @@ class Checker:
                 if bty.is_const:
                     raise TypeError_(f"cannot mutate field through const pointer {bty.pretty()}", expr.span)
                 bty = bty.elem
-            if not isinstance(bty, StructType):
-                raise TypeError_(f"field access on non-struct {bty.pretty()}", expr.span)
+            if not isinstance(bty, (StructType, UnionType)):
+                raise TypeError_(f"field access on non-struct/union {bty.pretty()}", expr.span)
             fl = bty.get_field(expr.field)
             if fl is None:
-                raise TypeError_(f"struct '{bty.name}' has no field '{expr.field}'", expr.span)
+                kind = "union" if isinstance(bty, UnionType) else "struct"
+                raise TypeError_(f"{kind} '{bty.name}' has no field '{expr.field}'", expr.span)
             self.expr_types[id(expr)] = fl.ty
             return fl.ty
         if isinstance(expr, IndexExpr):
@@ -553,11 +588,12 @@ class Checker:
             bty = self._check_expr(expr.base)
             if isinstance(bty, PtrType):
                 bty = bty.elem
-            if not isinstance(bty, StructType):
-                raise TypeError_(f"field access on non-struct {bty.pretty()}", expr.span)
+            if not isinstance(bty, (StructType, UnionType)):
+                raise TypeError_(f"field access on non-struct/union {bty.pretty()}", expr.span)
             fl = bty.get_field(expr.field)
             if fl is None:
-                raise TypeError_(f"struct '{bty.name}' has no field '{expr.field}'", expr.span)
+                kind = "union" if isinstance(bty, UnionType) else "struct"
+                raise TypeError_(f"{kind} '{bty.name}' has no field '{expr.field}'", expr.span)
             return fl.ty
 
         if isinstance(expr, IndexExpr):
@@ -573,28 +609,46 @@ class Checker:
 
         if isinstance(expr, StructLitExpr):
             st = self.structs.get(expr.struct_name)
-            if st is None:
-                raise TypeError_(f"unknown struct '{expr.struct_name}'", expr.span)
-            if len(expr.fields) != len(st.fields):
-                raise TypeError_(
-                    f"struct '{st.name}' expects {len(st.fields)} fields, got {len(expr.fields)}",
-                    expr.span,
-                )
-            seen: set[str] = set()
-            for fname, fexpr in expr.fields:
-                fl = st.get_field(fname)
+            if st is not None:
+                if len(expr.fields) != len(st.fields):
+                    raise TypeError_(
+                        f"struct '{st.name}' expects {len(st.fields)} fields, got {len(expr.fields)}",
+                        expr.span,
+                    )
+                seen: set[str] = set()
+                for fname, fexpr in expr.fields:
+                    fl = st.get_field(fname)
+                    if fl is None:
+                        raise TypeError_(f"struct '{st.name}' has no field '{fname}'", fexpr.span)
+                    if fname in seen:
+                        raise TypeError_(f"duplicate field '{fname}' in struct literal", fexpr.span)
+                    seen.add(fname)
+                    vty = self._check_expr(fexpr, expected=fl.ty)
+                    if not self._types_compatible_for_assign(fl.ty, vty):
+                        raise TypeError_(
+                            f"field '{fname}' expects {fl.ty.pretty()}, got {vty.pretty()}",
+                            fexpr.span,
+                        )
+                return st
+            ut = self.unions.get(expr.struct_name)
+            if ut is not None:
+                if len(expr.fields) != 1:
+                    raise TypeError_(
+                        f"union '{ut.name}' literal must initialize exactly 1 field, got {len(expr.fields)}",
+                        expr.span,
+                    )
+                fname, fexpr = expr.fields[0]
+                fl = ut.get_field(fname)
                 if fl is None:
-                    raise TypeError_(f"struct '{st.name}' has no field '{fname}'", fexpr.span)
-                if fname in seen:
-                    raise TypeError_(f"duplicate field '{fname}' in struct literal", fexpr.span)
-                seen.add(fname)
+                    raise TypeError_(f"union '{ut.name}' has no field '{fname}'", fexpr.span)
                 vty = self._check_expr(fexpr, expected=fl.ty)
                 if not self._types_compatible_for_assign(fl.ty, vty):
                     raise TypeError_(
                         f"field '{fname}' expects {fl.ty.pretty()}, got {vty.pretty()}",
                         fexpr.span,
                     )
-            return st
+                return ut
+            raise TypeError_(f"unknown struct or union '{expr.struct_name}'", expr.span)
 
         if isinstance(expr, CallExpr):
             return self._check_call(expr, expected=expected)
@@ -906,13 +960,13 @@ class Checker:
 
         if name == "offsetof":
             if len(expr.args) != 2 or not isinstance(expr.args[0], TypeNode) or not isinstance(expr.args[1], IdentExpr):
-                raise TypeError_("offsetof expects (StructType, field_name)", expr.span)
+                raise TypeError_("offsetof expects (StructOrUnionType, field_name)", expr.span)
             sty = self._resolve_type(expr.args[0])
-            if not isinstance(sty, StructType):
-                raise TypeError_(f"offsetof requires struct type, got {sty.pretty()}", expr.span)
+            if not isinstance(sty, (StructType, UnionType)):
+                raise TypeError_(f"offsetof requires struct or union type, got {sty.pretty()}", expr.span)
             fl = sty.get_field(expr.args[1].name)
             if fl is None:
-                raise TypeError_(f"struct '{sty.name}' has no field '{expr.args[1].name}'", expr.span)
+                raise TypeError_(f"type '{sty.name}' has no field '{expr.args[1].name}'", expr.span)
             return expected if isinstance(expected, IntType) else U64
 
         if name in ("prefetch_r", "prefetch_w"):

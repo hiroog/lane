@@ -792,6 +792,143 @@ fn main() -> i32 {
             fn_m = [f for f in rep["functions"] if f["name"] == "compact_even_u32x16"][0]
             self.assertEqual(fn_m["codegen"]["register_spills_and_reloads"], 0)
 
+    def test_v05_fastmath_directive_and_vrsqrt_asm(self) -> None:
+        src = """
+@inline(never)
+fn strict_rsqrt16(inp: *const f32, out: *f32) -> void {
+    let v: f32x16 = load_unaligned(f32x16, inp);
+    let r: f32x16 = splat(f32x16, 1.0) / sqrt(v);
+    store_unaligned(out, r);
+}
+
+@fastmath
+@inline(never)
+fn fast_rsqrt16(inp: *const f32, out: *f32) -> void {
+    let v: f32x16 = load_unaligned(f32x16, inp);
+    let r: f32x16 = splat(f32x16, 1.0) / sqrt(v);
+    store_unaligned(out, r);
+}
+
+fn main() -> i32 {
+    var a: [f32; 16];
+    var b: [f32; 16];
+    var c: [f32; 16];
+    var i: u64 = 0;
+    loop {
+        if i >= 16 { break; }
+        a[i] = cast(i + 1, f32) * 4.0;
+        i = i + 1;
+    }
+    strict_rsqrt16(&a[0], &b[0]);
+    fast_rsqrt16(&a[0], &c[0]);
+    i = 0;
+    loop {
+        if i >= 16 { break; }
+        let err: f32 = abs(b[i] - c[i]);
+        if err > 1.0e-5 { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+"""
+        _, ir, _ = compile_source(src)
+        # Strict function must NOT have fast flags; fastmath function MUST have fast flags & #0
+        strict_sec = ir.split("define void @strict_rsqrt16")[1].split("define void @fast_rsqrt16")[0]
+        fast_sec = ir.split("define void @fast_rsqrt16")[1].split("define i32 @main")[0]
+        self.assertNotIn("fdiv fast", strict_sec)
+        self.assertIn("fdiv fast", fast_sec)
+        self.assertIn("call fast <16 x float> @llvm.sqrt.v16f32", fast_sec)
+
+        with tempfile.TemporaryDirectory() as td:
+            src_path = Path(td) / "fm.lane"
+            asm_path = Path(td) / "fm.s"
+            src_path.write_text(src, encoding="utf-8")
+
+            proc = self._run_lane("run", str(src_path))
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
+            rep_proc = self._run_lane(
+                "build",
+                str(src_path),
+                "--emit-asm",
+                "--march=znver4",
+                "-o",
+                str(asm_path),
+                "--report=json",
+                check=True,
+            )
+            asm_text = asm_path.read_text(encoding="utf-8")
+            self.assertIn("vrsqrt14ps", asm_text)
+            rep = json.loads(rep_proc.stdout)
+            strict_f = [f for f in rep["functions"] if f["name"] == "strict_rsqrt16"][0]
+            fast_f = [f for f in rep["functions"] if f["name"] == "fast_rsqrt16"][0]
+            self.assertFalse(strict_f["fastmath"])
+            self.assertTrue(fast_f["fastmath"])
+
+    def test_v05_union_layout_memory_sharing_and_json_report(self) -> None:
+        src = """
+extern "C" fn printf(fmt: *const u8, ...) -> i32;
+
+union FloatBits {
+    f: f32,
+    u: u32,
+}
+
+union align(32) SimdBag {
+    v: f32x8,
+    lanes: [f32; 8],
+    raw: [u32; 8],
+}
+
+struct Tagged {
+    tag: u8,
+    val: FloatBits,
+}
+
+fn make_fb(x: f32) -> FloatBits {
+    return FloatBits { f: x };
+}
+
+fn main() -> i32 {
+    var fb: FloatBits = FloatBits { f: 1.0 };
+    let bits1: u32 = fb.u; // IEEE-754 1.0f = 0x3F800000 = 1065353216
+    fb.u = 1073741824;     // 0x40000000 = 2.0f
+    let f2: f32 = fb.f;
+    let rval_bits: u32 = make_fb(-2.0).u; // 0xC0000000 = 3221225472
+
+    var bag: SimdBag;
+    bag.v = splat(f32x8, 3.5);
+    let lane3: f32 = bag.lanes[3];
+
+    var tg: Tagged = Tagged { tag: 1, val: FloatBits { f: 4.5 } };
+    printf("%u %.1f %u %.1f %.1f %llu %llu %llu\\n",
+           bits1, f2, rval_bits, lane3, tg.val.f,
+           sizeof(FloatBits), sizeof(SimdBag), offsetof(SimdBag, raw));
+    return 0;
+}
+"""
+        res = self._compile_and_run(src)
+        self.assertEqual(res.stdout.strip(), "1065353216 2.0 3221225472 3.5 4.5 4 32 0")
+
+        checked, _, _ = compile_source(src)
+        rep = build_report(checked, "union_test.lane")
+        self.assertEqual(len(rep["unions"]), 2)
+        u_map = {u["name"]: u for u in rep["unions"]}
+        self.assertEqual(u_map["FloatBits"]["size_bytes"], 4)
+        self.assertEqual(u_map["SimdBag"]["size_bytes"], 32)
+        self.assertEqual(u_map["SimdBag"]["align_bytes"], 32)
+
+        # Union literal with != 1 field must be rejected
+        bad = """
+union U { a: i32, b: f32 }
+fn main() -> i32 {
+    let x: U = U { a: 1, b: 2.0 };
+    return 0;
+}
+"""
+        with self.assertRaises(TypeError_):
+            compile_source(bad)
+
 
 if __name__ == "__main__":
     unittest.main()

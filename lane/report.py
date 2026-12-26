@@ -13,7 +13,7 @@ SUB_RSP_RE = re.compile(r"\bsubq\s+\$(\d+),\s*%rsp\b")
 SPILL_COMMENT_RE = re.compile(r"#\s*\d+-byte\s+(?:Folded\s+)?(?:Spill|Reload)", re.IGNORECASE)
 SIMD_MNEMONIC_RE = re.compile(
     r"^(?:v?(?:mov[au]p[sd]|movnt[dp]s|movdqa|movdqu|movss|movsd|movmsk|broadcast|fmadd|fmsub|fnmadd|fnmsub|"
-    r"addp[sd]|subp[sd]|mulp[sd]|divp[sd]|sqrtp[sd]|maxp[sd]|minp[sd]|shufp[sd]|perm|blend|gather|ptest|"
+    r"addp[sd]|subp[sd]|mulp[sd]|divp[sd]|sqrtp[sd]|rsqrt|rcp|maxp[sd]|minp[sd]|shufp[sd]|perm|blend|gather|ptest|"
     r"padd|psub|pmul|pxor|por|pand|pshuf|cmpp[sd]|cmp[a-z]+p[sd]|xorps|xorpd|andps|orps|andnps|zeroupper|"
     r"p?compress|p?expand)|k(?:mov|and|or|xor|not|test|ortest)[bwdq]?$)"
 )
@@ -151,6 +151,7 @@ def build_report(
             "calling_convention": sig.cc,
             "inline": sig.inline_mode or "default",
             "hotness": sig.hotness or "normal",
+            "fastmath": sig.fastmath,
             "params": [
                 {
                     "name": pname,
@@ -165,11 +166,31 @@ def build_report(
             entry["codegen"] = asm_metrics[sig.name]
         fns_out.append(entry)
 
+    unions_out: list[dict[str, Any]] = []
+    for ut in checked.unions.values():
+        unions_out.append(
+            {
+                "name": ut.name,
+                "size_bytes": ut.total_size,
+                "align_bytes": ut.alignment,
+                "fields": [
+                    {
+                        "name": f.name,
+                        "type": f.ty.pretty(),
+                        "offset": f.offset,
+                        "size_bytes": f.size,
+                    }
+                    for f in ut.fields
+                ],
+            }
+        )
+
     return {
-        "compiler": "lane 0.4.0",
+        "compiler": "lane 0.5.0",
         "source": source_path,
         "backend": backend_info or {},
         "timings_ms": timings_ms or {},
         "structs": structs_out,
+        "unions": unions_out,
         "functions": fns_out,
     }

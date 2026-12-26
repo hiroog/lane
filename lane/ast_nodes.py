@@ -79,6 +79,14 @@ class StructDecl:
 
 
 @dataclass
+class UnionDecl:
+    name: str
+    align: Optional[int]
+    fields: list[FieldDecl]
+    span: Span
+
+
+@dataclass
 class Param:
     name: str
     type_node: TypeNode
@@ -109,6 +117,7 @@ class ExternFnDecl:
 class Program:
     imports: list[ImportDecl] = field(default_factory=list)
     structs: list[StructDecl] = field(default_factory=list)
+    unions: list[UnionDecl] = field(default_factory=list)
     extern_fns: list[ExternFnDecl] = field(default_factory=list)
     fns: list[FnDecl] = field(default_factory=list)
 

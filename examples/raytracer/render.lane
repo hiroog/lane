@@ -15,11 +15,13 @@ fn floor_i32_16(x: f32x16) -> i32x16 {
 }
 
 @inline(always)
+@fastmath
 fn clamp01_16(x: f32x16) -> f32x16 {
     return min(max(x, splat(f32x16, 0.0)), splat(f32x16, 1.0));
 }
 
 @inline(always)
+@fastmath
 fn sky_color_16(dx: f32x16, dy: f32x16, dz: f32x16) -> Rgb16 {
     let lx16: f32x16 = splat(f32x16, 0.53452248);
     let ly16: f32x16 = splat(f32x16, 0.74833148);
@@ -47,6 +49,7 @@ fn sky_color_16(dx: f32x16, dy: f32x16, dz: f32x16) -> Rgb16 {
 @inline(never)
 @hot
 @cc(fast)
+@fastmath
 fn shade_packet16(
     s: *const Scene,
     pc: *const PrimaryCache,
@@ -252,6 +255,7 @@ fn shade_packet16(
 
 @inline(never)
 @hot
+@fastmath
 fn render_rows(
     s: *const Scene,
     pcache: *const PrimaryCache,
