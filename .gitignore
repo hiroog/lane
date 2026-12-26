@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+*.o
+*.s
+*.ll
+examples/particle_bench/bench
+examples/particle_bench/particles_report.json
+examples/collision_bench/bench
+examples/collision_bench/collision_report.json

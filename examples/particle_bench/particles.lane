@@ -1,0 +1,87 @@
+// 3D Particle Physics Integration Kernel (SoA + Explicit AVX2 f32x8 + FMA)
+// All pointer parameters are `noalias` by default in Lane.
+// Compiled with faithful lowering (LLVM auto-vectorization & auto-unrolling disabled).
+
+struct align(64) ParticleStats {
+    active_count: u64,
+    step_index: u32,
+    dt: f32,
+}
+
+@inline(never)
+@hot
+fn lane_particles_step(
+    px: *f32,
+    py: *f32,
+    pz: *f32,
+    vx: *f32,
+    vy: *f32,
+    vz: *f32,
+    count: u64,
+    dt: f32,
+    gravity: f32,
+    damp: f32,
+) -> void {
+    let dt8: f32x8 = splat(f32x8, dt);
+    let damp8: f32x8 = splat(f32x8, damp);
+    let gdt8: f32x8 = splat(f32x8, gravity * dt);
+
+    // AI-chosen 2x manual unroll (16 particles per iteration) for ILP without register spills
+    var i: u64 = 0;
+    let limit16: u64 = count & (~cast(15, u64));
+    loop {
+        if @unlikely(i >= limit16) { break; }
+
+        let i1: u64 = i + 8;
+
+        // First 8 particles
+        let vx0: f32x8 = load_aligned(f32x8, ptr_add(vx, i)) * damp8;
+        let vy0: f32x8 = fma(load_aligned(f32x8, ptr_add(vy, i)), damp8, gdt8);
+        let vz0: f32x8 = load_aligned(f32x8, ptr_add(vz, i)) * damp8;
+
+        let px0: f32x8 = fma(vx0, dt8, load_aligned(f32x8, ptr_add(px, i)));
+        let py0: f32x8 = fma(vy0, dt8, load_aligned(f32x8, ptr_add(py, i)));
+        let pz0: f32x8 = fma(vz0, dt8, load_aligned(f32x8, ptr_add(pz, i)));
+
+        store_aligned(ptr_add(vx, i), vx0);
+        store_aligned(ptr_add(vy, i), vy0);
+        store_aligned(ptr_add(vz, i), vz0);
+        store_aligned(ptr_add(px, i), px0);
+        store_aligned(ptr_add(py, i), py0);
+        store_aligned(ptr_add(pz, i), pz0);
+
+        // Second 8 particles
+        let vx1: f32x8 = load_aligned(f32x8, ptr_add(vx, i1)) * damp8;
+        let vy1: f32x8 = fma(load_aligned(f32x8, ptr_add(vy, i1)), damp8, gdt8);
+        let vz1: f32x8 = load_aligned(f32x8, ptr_add(vz, i1)) * damp8;
+
+        let px1: f32x8 = fma(vx1, dt8, load_aligned(f32x8, ptr_add(px, i1)));
+        let py1: f32x8 = fma(vy1, dt8, load_aligned(f32x8, ptr_add(py, i1)));
+        let pz1: f32x8 = fma(vz1, dt8, load_aligned(f32x8, ptr_add(pz, i1)));
+
+        store_aligned(ptr_add(vx, i1), vx1);
+        store_aligned(ptr_add(vy, i1), vy1);
+        store_aligned(ptr_add(vz, i1), vz1);
+        store_aligned(ptr_add(px, i1), px1);
+        store_aligned(ptr_add(py, i1), py1);
+        store_aligned(ptr_add(pz, i1), pz1);
+
+        i = i + 16;
+    }
+
+    // Remainder 8-wide tail if count is multiple of 8
+    loop {
+        if @unlikely(i >= count) { break; }
+        let vx0: f32x8 = load_aligned(f32x8, ptr_add(vx, i)) * damp8;
+        let vy0: f32x8 = fma(load_aligned(f32x8, ptr_add(vy, i)), damp8, gdt8);
+        let vz0: f32x8 = load_aligned(f32x8, ptr_add(vz, i)) * damp8;
+
+        store_aligned(ptr_add(vx, i), vx0);
+        store_aligned(ptr_add(vy, i), vy0);
+        store_aligned(ptr_add(vz, i), vz0);
+        store_aligned(ptr_add(px, i), fma(vx0, dt8, load_aligned(f32x8, ptr_add(px, i))));
+        store_aligned(ptr_add(py, i), fma(vy0, dt8, load_aligned(f32x8, ptr_add(py, i))));
+        store_aligned(ptr_add(pz, i), fma(vz0, dt8, load_aligned(f32x8, ptr_add(pz, i))));
+        i = i + 8;
+    }
+}

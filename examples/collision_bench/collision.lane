@@ -1,0 +1,261 @@
+// 3D Particle Physics: Integration + Ground Bounce + Sphere Obstacle Collision
+// Demonstrates Lane v0.2 first-class SIMD masks (mask8), lane-wise select,
+// any(mask8) SIMD early-skip, FMA, and default noalias pointers.
+
+@inline(never)
+@hot
+fn lane_v1_branchless(
+    px: *f32, py: *f32, pz: *f32,
+    vx: *f32, vy: *f32, vz: *f32,
+    count: u64,
+    dt: f32, gravity: f32, damp: f32,
+    bounce: f32, friction: f32,
+    sx: f32, sy: f32, sz: f32, radius: f32,
+) -> void {
+    let dt8: f32x8 = splat(f32x8, dt);
+    let damp8: f32x8 = splat(f32x8, damp);
+    let gdt8: f32x8 = splat(f32x8, gravity * dt);
+    let zero8: f32x8 = splat(f32x8, 0.0);
+    let one8: f32x8 = splat(f32x8, 1.0);
+    let bounce8: f32x8 = splat(f32x8, bounce);
+    let neg_one_plus_b8: f32x8 = splat(f32x8, -(1.0 + bounce));
+    let fric8: f32x8 = splat(f32x8, friction);
+    let sx8: f32x8 = splat(f32x8, sx);
+    let sy8: f32x8 = splat(f32x8, sy);
+    let sz8: f32x8 = splat(f32x8, sz);
+    let r8: f32x8 = splat(f32x8, radius);
+    let r2_8: f32x8 = splat(f32x8, radius * radius);
+    let eps8: f32x8 = splat(f32x8, 1.0e-8);
+
+    var i: u64 = 0;
+    loop {
+        if @unlikely(i >= count) { break; }
+
+        // 1. Velocity & position integration
+        var cur_vx: f32x8 = load_aligned(f32x8, ptr_add(vx, i)) * damp8;
+        var cur_vy: f32x8 = fma(load_aligned(f32x8, ptr_add(vy, i)), damp8, gdt8);
+        var cur_vz: f32x8 = load_aligned(f32x8, ptr_add(vz, i)) * damp8;
+
+        var cur_px: f32x8 = fma(cur_vx, dt8, load_aligned(f32x8, ptr_add(px, i)));
+        var cur_py: f32x8 = fma(cur_vy, dt8, load_aligned(f32x8, ptr_add(py, i)));
+        var cur_pz: f32x8 = fma(cur_vz, dt8, load_aligned(f32x8, ptr_add(pz, i)));
+
+        // 2. Branchless ground plane bounce (py < 0)
+        let hit_g: mask8 = cur_py < zero8;
+        cur_py = select(hit_g, zero8, cur_py);
+        cur_vy = select(hit_g, abs(cur_vy) * bounce8, cur_vy);
+        cur_vx = select(hit_g, cur_vx * fric8, cur_vx);
+        cur_vz = select(hit_g, cur_vz * fric8, cur_vz);
+
+        // 3. Pure branchless sphere collision
+        let dx: f32x8 = cur_px - sx8;
+        let dy: f32x8 = cur_py - sy8;
+        let dz: f32x8 = cur_pz - sz8;
+        let dist2: f32x8 = fma(dx, dx, fma(dy, dy, dz * dz));
+        let hit_s: mask8 = (dist2 < r2_8) & (dist2 > eps8);
+
+        let safe_d2: f32x8 = select(hit_s, dist2, one8);
+        let inv_d: f32x8 = one8 / sqrt(safe_d2);
+        let nx: f32x8 = dx * inv_d;
+        let ny: f32x8 = dy * inv_d;
+        let nz: f32x8 = dz * inv_d;
+
+        cur_px = select(hit_s, fma(nx, r8, sx8), cur_px);
+        cur_py = select(hit_s, fma(ny, r8, sy8), cur_py);
+        cur_pz = select(hit_s, fma(nz, r8, sz8), cur_pz);
+
+        let vn: f32x8 = fma(cur_vx, nx, fma(cur_vy, ny, cur_vz * nz));
+        let reflect_m: mask8 = hit_s & (vn < zero8);
+        let imp: f32x8 = select(reflect_m, neg_one_plus_b8 * vn, zero8);
+        cur_vx = fma(imp, nx, cur_vx);
+        cur_vy = fma(imp, ny, cur_vy);
+        cur_vz = fma(imp, nz, cur_vz);
+
+        store_aligned(ptr_add(px, i), cur_px);
+        store_aligned(ptr_add(py, i), cur_py);
+        store_aligned(ptr_add(pz, i), cur_pz);
+        store_aligned(ptr_add(vx, i), cur_vx);
+        store_aligned(ptr_add(vy, i), cur_vy);
+        store_aligned(ptr_add(vz, i), cur_vz);
+
+        i = i + 8;
+    }
+}
+
+@inline(never)
+@hot
+fn lane_v2_hybrid_skip(
+    px: *f32, py: *f32, pz: *f32,
+    vx: *f32, vy: *f32, vz: *f32,
+    count: u64,
+    dt: f32, gravity: f32, damp: f32,
+    bounce: f32, friction: f32,
+    sx: f32, sy: f32, sz: f32, radius: f32,
+) -> void {
+    let dt8: f32x8 = splat(f32x8, dt);
+    let damp8: f32x8 = splat(f32x8, damp);
+    let gdt8: f32x8 = splat(f32x8, gravity * dt);
+    let zero8: f32x8 = splat(f32x8, 0.0);
+    let one8: f32x8 = splat(f32x8, 1.0);
+    let bounce8: f32x8 = splat(f32x8, bounce);
+    let neg_one_plus_b8: f32x8 = splat(f32x8, -(1.0 + bounce));
+    let fric8: f32x8 = splat(f32x8, friction);
+    let sx8: f32x8 = splat(f32x8, sx);
+    let sy8: f32x8 = splat(f32x8, sy);
+    let sz8: f32x8 = splat(f32x8, sz);
+    let r8: f32x8 = splat(f32x8, radius);
+    let r2_8: f32x8 = splat(f32x8, radius * radius);
+    let eps8: f32x8 = splat(f32x8, 1.0e-8);
+
+    var i: u64 = 0;
+    loop {
+        if @unlikely(i >= count) { break; }
+
+        // 1. Velocity & position integration
+        var cur_vx: f32x8 = load_aligned(f32x8, ptr_add(vx, i)) * damp8;
+        var cur_vy: f32x8 = fma(load_aligned(f32x8, ptr_add(vy, i)), damp8, gdt8);
+        var cur_vz: f32x8 = load_aligned(f32x8, ptr_add(vz, i)) * damp8;
+
+        var cur_px: f32x8 = fma(cur_vx, dt8, load_aligned(f32x8, ptr_add(px, i)));
+        var cur_py: f32x8 = fma(cur_vy, dt8, load_aligned(f32x8, ptr_add(py, i)));
+        var cur_pz: f32x8 = fma(cur_vz, dt8, load_aligned(f32x8, ptr_add(pz, i)));
+
+        // 2. Branchless ground plane bounce (py < 0)
+        let hit_g: mask8 = cur_py < zero8;
+        cur_py = select(hit_g, zero8, cur_py);
+        cur_vy = select(hit_g, abs(cur_vy) * bounce8, cur_vy);
+        cur_vx = select(hit_g, cur_vx * fric8, cur_vx);
+        cur_vz = select(hit_g, cur_vz * fric8, cur_vz);
+
+        // 3. Sphere collision with SIMD-wide any(mask8) early-skip
+        let dx: f32x8 = cur_px - sx8;
+        let dy: f32x8 = cur_py - sy8;
+        let dz: f32x8 = cur_pz - sz8;
+        let dist2: f32x8 = fma(dx, dx, fma(dy, dy, dz * dz));
+        let hit_s: mask8 = (dist2 < r2_8) & (dist2 > eps8);
+
+        if @unlikely(any(hit_s)) {
+            let safe_d2: f32x8 = select(hit_s, dist2, one8);
+            let inv_d: f32x8 = one8 / sqrt(safe_d2);
+            let nx: f32x8 = dx * inv_d;
+            let ny: f32x8 = dy * inv_d;
+            let nz: f32x8 = dz * inv_d;
+
+            cur_px = select(hit_s, fma(nx, r8, sx8), cur_px);
+            cur_py = select(hit_s, fma(ny, r8, sy8), cur_py);
+            cur_pz = select(hit_s, fma(nz, r8, sz8), cur_pz);
+
+            let vn: f32x8 = fma(cur_vx, nx, fma(cur_vy, ny, cur_vz * nz));
+            let reflect_m: mask8 = hit_s & (vn < zero8);
+            let imp: f32x8 = select(reflect_m, neg_one_plus_b8 * vn, zero8);
+            cur_vx = fma(imp, nx, cur_vx);
+            cur_vy = fma(imp, ny, cur_vy);
+            cur_vz = fma(imp, nz, cur_vz);
+        }
+
+        store_aligned(ptr_add(px, i), cur_px);
+        store_aligned(ptr_add(py, i), cur_py);
+        store_aligned(ptr_add(pz, i), cur_pz);
+        store_aligned(ptr_add(vx, i), cur_vx);
+        store_aligned(ptr_add(vy, i), cur_vy);
+        store_aligned(ptr_add(vz, i), cur_vz);
+
+        i = i + 8;
+    }
+}
+
+struct align(64) SimParams {
+    dt: f32,
+    gravity: f32,
+    damp: f32,
+    bounce: f32,
+    friction: f32,
+    sx: f32,
+    sy: f32,
+    sz: f32,
+    radius: f32,
+}
+
+@inline(never)
+@hot
+fn lane_v3_ai_tuned(
+    px: *f32, py: *f32, pz: *f32,
+    vx: *f32, vy: *f32, vz: *f32,
+    count: u64,
+    p: *const SimParams,
+) -> void {
+    // Keep hot-path constants live; keep ground bounce branchless (avoids branch mispredicts),
+    // and defer cold sphere-resolution constants (one8/r8/neg_1pb8/eps8) to the cold block.
+    let dt8: f32x8 = splat(f32x8, p.dt);
+    let damp8: f32x8 = splat(f32x8, p.damp);
+    let gdt8: f32x8 = splat(f32x8, p.gravity * p.dt);
+    let zero8: f32x8 = splat(f32x8, 0.0);
+    let bounce8: f32x8 = splat(f32x8, p.bounce);
+    let fric8: f32x8 = splat(f32x8, p.friction);
+    let sx8: f32x8 = splat(f32x8, p.sx);
+    let sy8: f32x8 = splat(f32x8, p.sy);
+    let sz8: f32x8 = splat(f32x8, p.sz);
+    let r2_8: f32x8 = splat(f32x8, p.radius * p.radius);
+
+    var i: u64 = 0;
+    loop {
+        if @unlikely(i >= count) { break; }
+
+        // 1. Velocity & position integration
+        var cur_vx: f32x8 = load_aligned(f32x8, ptr_add(vx, i)) * damp8;
+        var cur_vy: f32x8 = fma(load_aligned(f32x8, ptr_add(vy, i)), damp8, gdt8);
+        var cur_vz: f32x8 = load_aligned(f32x8, ptr_add(vz, i)) * damp8;
+
+        var cur_px: f32x8 = fma(cur_vx, dt8, load_aligned(f32x8, ptr_add(px, i)));
+        var cur_py: f32x8 = fma(cur_vy, dt8, load_aligned(f32x8, ptr_add(py, i)));
+        var cur_pz: f32x8 = fma(cur_vz, dt8, load_aligned(f32x8, ptr_add(pz, i)));
+
+        // 2. Branchless ground plane bounce (no branch mispredicts)
+        let hit_g: mask8 = cur_py < zero8;
+        cur_py = select(hit_g, zero8, cur_py);
+        cur_vy = select(hit_g, abs(cur_vy) * bounce8, cur_vy);
+        cur_vx = select(hit_g, cur_vx * fric8, cur_vx);
+        cur_vz = select(hit_g, cur_vz * fric8, cur_vz);
+
+        // 3. Sphere collision: single dist2 < r2 check on hot path, defer eps/sqrt/splats to cold path
+        let dx: f32x8 = cur_px - sx8;
+        let dy: f32x8 = cur_py - sy8;
+        let dz: f32x8 = cur_pz - sz8;
+        let dist2: f32x8 = fma(dx, dx, fma(dy, dy, dz * dz));
+        let near_s: mask8 = dist2 < r2_8;
+
+        if @unlikely(any(near_s)) {
+            let eps8: f32x8 = splat(f32x8, 1.0e-8);
+            let hit_s: mask8 = near_s & (dist2 > eps8);
+            let one8: f32x8 = splat(f32x8, 1.0);
+            let r8: f32x8 = splat(f32x8, p.radius);
+            let neg_1pb8: f32x8 = splat(f32x8, -(1.0 + p.bounce));
+
+            let safe_d2: f32x8 = select(hit_s, dist2, one8);
+            let inv_d: f32x8 = one8 / sqrt(safe_d2);
+            let nx: f32x8 = dx * inv_d;
+            let ny: f32x8 = dy * inv_d;
+            let nz: f32x8 = dz * inv_d;
+
+            cur_px = select(hit_s, fma(nx, r8, sx8), cur_px);
+            cur_py = select(hit_s, fma(ny, r8, sy8), cur_py);
+            cur_pz = select(hit_s, fma(nz, r8, sz8), cur_pz);
+
+            let vn: f32x8 = fma(cur_vx, nx, fma(cur_vy, ny, cur_vz * nz));
+            let reflect_m: mask8 = hit_s & (vn < zero8);
+            let imp: f32x8 = select(reflect_m, neg_1pb8 * vn, zero8);
+            cur_vx = fma(imp, nx, cur_vx);
+            cur_vy = fma(imp, ny, cur_vy);
+            cur_vz = fma(imp, nz, cur_vz);
+        }
+
+        store_aligned(ptr_add(px, i), cur_px);
+        store_aligned(ptr_add(py, i), cur_py);
+        store_aligned(ptr_add(pz, i), cur_pz);
+        store_aligned(ptr_add(vx, i), cur_vx);
+        store_aligned(ptr_add(vy, i), cur_vy);
+        store_aligned(ptr_add(vz, i), cur_vz);
+
+        i = i + 8;
+    }
+}

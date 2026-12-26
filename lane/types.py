@@ -1,0 +1,340 @@
+"""Type system and exact memory layout computation for Lane v0.1."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+
+@dataclass(frozen=True)
+class LaneType:
+    def llvm_ir(self) -> str:
+        raise NotImplementedError
+
+    def size(self) -> int:
+        raise NotImplementedError
+
+    def align(self) -> int:
+        raise NotImplementedError
+
+    def pretty(self) -> str:
+        raise NotImplementedError
+
+
+@dataclass(frozen=True)
+class VoidType(LaneType):
+    def llvm_ir(self) -> str:
+        return "void"
+
+    def size(self) -> int:
+        return 0
+
+    def align(self) -> int:
+        return 1
+
+    def pretty(self) -> str:
+        return "void"
+
+
+@dataclass(frozen=True)
+class BoolType(LaneType):
+    def llvm_ir(self) -> str:
+        return "i1"
+
+    def llvm_storage_ir(self) -> str:
+        return "i8"
+
+    def size(self) -> int:
+        return 1
+
+    def align(self) -> int:
+        return 1
+
+    def pretty(self) -> str:
+        return "bool"
+
+
+@dataclass(frozen=True)
+class IntType(LaneType):
+    bits: int
+    signed: bool
+    is_uptr: bool = False
+
+    def llvm_ir(self) -> str:
+        return f"i{self.bits}"
+
+    def size(self) -> int:
+        return self.bits // 8
+
+    def align(self) -> int:
+        return self.bits // 8
+
+    def pretty(self) -> str:
+        if self.is_uptr:
+            return "uptr"
+        prefix = "i" if self.signed else "u"
+        return f"{prefix}{self.bits}"
+
+
+@dataclass(frozen=True)
+class FloatType(LaneType):
+    bits: int  # 32 or 64
+
+    def llvm_ir(self) -> str:
+        return "float" if self.bits == 32 else "double"
+
+    def size(self) -> int:
+        return self.bits // 8
+
+    def align(self) -> int:
+        return self.bits // 8
+
+    def pretty(self) -> str:
+        return f"f{self.bits}"
+
+
+@dataclass(frozen=True)
+class VecType(LaneType):
+    elem: IntType | FloatType
+    lanes: int
+
+    def llvm_ir(self) -> str:
+        return f"<{self.lanes} x {self.elem.llvm_ir()}>"
+
+    def size(self) -> int:
+        return self.elem.size() * self.lanes
+
+    def align(self) -> int:
+        return self.size()
+
+    def pretty(self) -> str:
+        return f"{self.elem.pretty()}x{self.lanes}"
+
+
+@dataclass(frozen=True)
+class MaskType(LaneType):
+    lanes: int
+
+    def llvm_ir(self) -> str:
+        return f"<{self.lanes} x i1>"
+
+    def size(self) -> int:
+        return max(1, (self.lanes + 7) // 8)
+
+    def align(self) -> int:
+        return self.size()
+
+    def pretty(self) -> str:
+        return f"mask{self.lanes}"
+
+
+@dataclass(frozen=True)
+class PtrType(LaneType):
+    elem: LaneType
+    is_const: bool = False
+    is_alias: bool = False
+
+    def llvm_ir(self) -> str:
+        return "ptr"
+
+    def size(self) -> int:
+        return 8
+
+    def align(self) -> int:
+        return 8
+
+    def pretty(self) -> str:
+        parts = ["*"]
+        if self.is_const:
+            parts.append("const ")
+        if self.is_alias:
+            parts.append("alias ")
+        parts.append(self.elem.pretty())
+        return "".join(parts)
+
+
+@dataclass(frozen=True)
+class ArrayType(LaneType):
+    elem: LaneType
+    length: int
+
+    def llvm_ir(self) -> str:
+        et = self.elem.llvm_storage_ir() if isinstance(self.elem, BoolType) else self.elem.llvm_ir()
+        return f"[{self.length} x {et}]"
+
+    def size(self) -> int:
+        return self.elem.size() * self.length
+
+    def align(self) -> int:
+        return self.elem.align()
+
+    def pretty(self) -> str:
+        return f"[{self.elem.pretty()}; {self.length}]"
+
+
+@dataclass(frozen=True)
+class FieldLayout:
+    name: str
+    ty: LaneType
+    offset: int
+    size: int
+    padding_before: int
+    llvm_index: int
+
+
+@dataclass(frozen=True)
+class StructType(LaneType):
+    name: str
+    fields: tuple[FieldLayout, ...]
+    total_size: int
+    alignment: int
+    tail_padding: int
+    llvm_member_types: tuple[str, ...]
+
+    def llvm_ir(self) -> str:
+        return f"%struct.{self.name}"
+
+    def size(self) -> int:
+        return self.total_size
+
+    def align(self) -> int:
+        return self.alignment
+
+    def pretty(self) -> str:
+        return self.name
+
+    def total_padding(self) -> int:
+        return sum(f.padding_before for f in self.fields) + self.tail_padding
+
+    def get_field(self, name: str) -> FieldLayout | None:
+        for f in self.fields:
+            if f.name == name:
+                return f
+        return None
+
+
+def align_up(offset: int, alignment: int) -> int:
+    if alignment <= 1:
+        return offset
+    rem = offset % alignment
+    return offset if rem == 0 else offset + (alignment - rem)
+
+
+def compute_struct_layout(
+    name: str,
+    raw_fields: list[tuple[str, LaneType]],
+    explicit_align: int | None,
+) -> StructType:
+    """Compute exact C-order struct layout with explicit padding members for LLVM IR."""
+    offset = 0
+    max_align = 1
+    field_layouts: list[FieldLayout] = []
+    llvm_members: list[str] = []
+
+    for fname, fty in raw_fields:
+        fa = fty.align()
+        fs = fty.size()
+        max_align = max(max_align, fa)
+        aligned_off = align_up(offset, fa)
+        pad = aligned_off - offset
+        if pad > 0:
+            llvm_members.append(f"[{pad} x i8]")
+        llvm_idx = len(llvm_members)
+        llvm_ty = fty.llvm_storage_ir() if isinstance(fty, BoolType) else fty.llvm_ir()
+        llvm_members.append(llvm_ty)
+        field_layouts.append(
+            FieldLayout(
+                name=fname,
+                ty=fty,
+                offset=aligned_off,
+                size=fs,
+                padding_before=pad,
+                llvm_index=llvm_idx,
+            )
+        )
+        offset = aligned_off + fs
+
+    final_align = max_align
+    if explicit_align is not None:
+        final_align = max(final_align, explicit_align)
+
+    total_size = align_up(offset, final_align)
+    tail_pad = total_size - offset
+    if tail_pad > 0:
+        llvm_members.append(f"[{tail_pad} x i8]")
+    if not llvm_members:
+        llvm_members.append("i8")
+        total_size = max(total_size, 1)
+
+    return StructType(
+        name=name,
+        fields=tuple(field_layouts),
+        total_size=total_size,
+        alignment=final_align,
+        tail_padding=tail_pad,
+        llvm_member_types=tuple(llvm_members),
+    )
+
+
+# --- Builtin Type Table ---
+
+VOID = VoidType()
+BOOL = BoolType()
+I8 = IntType(8, True)
+I16 = IntType(16, True)
+I32 = IntType(32, True)
+I64 = IntType(64, True)
+U8 = IntType(8, False)
+U16 = IntType(16, False)
+U32 = IntType(32, False)
+U64 = IntType(64, False)
+UPTR = IntType(64, False, is_uptr=True)
+F32 = FloatType(32)
+F64 = FloatType(64)
+
+F32X4 = VecType(F32, 4)
+F32X8 = VecType(F32, 8)
+F64X2 = VecType(F64, 2)
+F64X4 = VecType(F64, 4)
+I32X4 = VecType(I32, 4)
+I32X8 = VecType(I32, 8)
+U32X4 = VecType(U32, 4)
+U32X8 = VecType(U32, 8)
+U8X16 = VecType(U8, 16)
+U8X32 = VecType(U8, 32)
+
+MASK2 = MaskType(2)
+MASK4 = MaskType(4)
+MASK8 = MaskType(8)
+MASK16 = MaskType(16)
+MASK32 = MaskType(32)
+
+PRIMITIVE_TYPES: dict[str, LaneType] = {
+    "void": VOID,
+    "bool": BOOL,
+    "i8": I8,
+    "i16": I16,
+    "i32": I32,
+    "i64": I64,
+    "u8": U8,
+    "u16": U16,
+    "u32": U32,
+    "u64": U64,
+    "uptr": UPTR,
+    "f32": F32,
+    "f64": F64,
+    "f32x4": F32X4,
+    "f32x8": F32X8,
+    "f64x2": F64X2,
+    "f64x4": F64X4,
+    "i32x4": I32X4,
+    "i32x8": I32X8,
+    "u32x4": U32X4,
+    "u32x8": U32X8,
+    "u8x16": U8X16,
+    "u8x32": U8X32,
+    "mask2": MASK2,
+    "mask4": MASK4,
+    "mask8": MASK8,
+    "mask16": MASK16,
+    "mask32": MASK32,
+}

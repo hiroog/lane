@@ -1,0 +1,230 @@
+"""AST definitions for Lane v0.1."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Optional
+
+
+@dataclass(frozen=True)
+class Span:
+    line: int
+    col: int
+
+    def __str__(self) -> str:
+        return f"{self.line}:{self.col}"
+
+
+# --- Type Syntax Nodes ---
+
+
+@dataclass
+class TypeNode:
+    span: Span
+
+
+@dataclass
+class NamedTypeNode(TypeNode):
+    name: str
+
+
+@dataclass
+class PtrTypeNode(TypeNode):
+    elem: TypeNode
+    is_const: bool = False
+    is_alias: bool = False
+
+
+@dataclass
+class ArrayTypeNode(TypeNode):
+    elem: TypeNode
+    length: int
+
+
+# --- Top-Level Declarations ---
+
+
+@dataclass
+class Attr:
+    name: str
+    arg: Optional[str]
+    span: Span
+
+
+@dataclass
+class FieldDecl:
+    name: str
+    type_node: TypeNode
+    span: Span
+
+
+@dataclass
+class StructDecl:
+    name: str
+    align: Optional[int]
+    fields: list[FieldDecl]
+    span: Span
+
+
+@dataclass
+class Param:
+    name: str
+    type_node: TypeNode
+    span: Span
+
+
+@dataclass
+class FnDecl:
+    name: str
+    params: list[Param]
+    ret_type: TypeNode
+    body: BlockStmt
+    attrs: list[Attr]
+    span: Span
+
+
+@dataclass
+class ExternFnDecl:
+    name: str
+    abi: str
+    params: list[Param]
+    ret_type: TypeNode
+    span: Span
+
+
+@dataclass
+class Program:
+    structs: list[StructDecl] = field(default_factory=list)
+    extern_fns: list[ExternFnDecl] = field(default_factory=list)
+    fns: list[FnDecl] = field(default_factory=list)
+
+
+# --- Statements ---
+
+
+@dataclass
+class Stmt:
+    span: Span
+
+
+@dataclass
+class BlockStmt(Stmt):
+    stmts: list[Stmt]
+
+
+@dataclass
+class VarDeclStmt(Stmt):
+    name: str
+    is_mut: bool  # False = let, True = var
+    type_node: TypeNode
+    init: Optional[Expr]
+
+
+@dataclass
+class AssignStmt(Stmt):
+    target: Expr
+    value: Expr
+
+
+@dataclass
+class IfStmt(Stmt):
+    cond: Expr
+    branch_hint: Optional[str]  # "likely", "unlikely", or None
+    then_block: BlockStmt
+    else_branch: Optional[Stmt]  # BlockStmt or IfStmt or None
+
+
+@dataclass
+class LoopStmt(Stmt):
+    body: BlockStmt
+
+
+@dataclass
+class BreakStmt(Stmt):
+    pass
+
+
+@dataclass
+class ContinueStmt(Stmt):
+    pass
+
+
+@dataclass
+class ReturnStmt(Stmt):
+    value: Optional[Expr]
+    musttail: bool = False
+
+
+@dataclass
+class ExprStmt(Stmt):
+    expr: Expr
+
+
+# --- Expressions ---
+
+
+@dataclass
+class Expr:
+    span: Span
+
+
+@dataclass
+class IntLitExpr(Expr):
+    value: int
+
+
+@dataclass
+class FloatLitExpr(Expr):
+    value: float
+
+
+@dataclass
+class BoolLitExpr(Expr):
+    value: bool
+
+
+@dataclass
+class StrLitExpr(Expr):
+    value: str
+
+
+@dataclass
+class IdentExpr(Expr):
+    name: str
+
+
+@dataclass
+class UnaryExpr(Expr):
+    op: str  # "-", "!", "~", "*", "&"
+    operand: Expr
+
+
+@dataclass
+class BinaryExpr(Expr):
+    op: str
+    left: Expr
+    right: Expr
+
+
+@dataclass
+class CallExpr(Expr):
+    callee: str
+    args: list[Expr | TypeNode]
+
+
+@dataclass
+class FieldExpr(Expr):
+    base: Expr
+    field: str
+
+
+@dataclass
+class IndexExpr(Expr):
+    base: Expr
+    index: Expr
+
+
+@dataclass
+class StructLitExpr(Expr):
+    struct_name: str
+    fields: list[tuple[str, Expr]]

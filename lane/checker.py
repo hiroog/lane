@@ -1,0 +1,766 @@
+"""Type checker and semantic analyzer for Lane v0.1."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Optional
+
+from .ast_nodes import (
+    ArrayTypeNode,
+    AssignStmt,
+    BinaryExpr,
+    BlockStmt,
+    BoolLitExpr,
+    BreakStmt,
+    CallExpr,
+    ContinueStmt,
+    Expr,
+    ExprStmt,
+    ExternFnDecl,
+    FieldExpr,
+    FloatLitExpr,
+    FnDecl,
+    IdentExpr,
+    IfStmt,
+    IndexExpr,
+    IntLitExpr,
+    LoopStmt,
+    NamedTypeNode,
+    Program,
+    PtrTypeNode,
+    ReturnStmt,
+    Span,
+    Stmt,
+    StrLitExpr,
+    StructLitExpr,
+    TypeNode,
+    UnaryExpr,
+    VarDeclStmt,
+)
+from .types import (
+    ArrayType,
+    BOOL,
+    BoolType,
+    F32,
+    F64,
+    FloatType,
+    I32,
+    I64,
+    IntType,
+    LaneType,
+    MaskType,
+    PRIMITIVE_TYPES,
+    PtrType,
+    StructType,
+    U32,
+    U64,
+    U8,
+    VOID,
+    VecType,
+    VoidType,
+    compute_struct_layout,
+)
+
+
+class TypeError_(Exception):
+    def __init__(self, msg: str, span: Span) -> None:
+        super().__init__(f"{span}: type error: {msg}")
+        self.msg = msg
+        self.span = span
+
+
+@dataclass(frozen=True)
+class FnSig:
+    name: str
+    params: tuple[tuple[str, LaneType], ...]
+    ret: LaneType
+    is_extern: bool
+    cc: str = "c"
+    inline_mode: Optional[str] = None  # "always" | "never" | None
+    hotness: Optional[str] = None  # "hot" | "cold" | None
+
+
+@dataclass
+class VarInfo:
+    name: str
+    ty: LaneType
+    is_mut: bool
+
+
+@dataclass
+class CheckedProgram:
+    program: Program
+    structs: dict[str, StructType]
+    fn_sigs: dict[str, FnSig]
+    expr_types: dict[int, LaneType] = field(default_factory=dict)
+    type_node_types: dict[int, LaneType] = field(default_factory=dict)
+
+
+class Checker:
+    def __init__(self, program: Program) -> None:
+        self.program = program
+        self.structs: dict[str, StructType] = {}
+        self.fn_sigs: dict[str, FnSig] = {}
+        self.expr_types: dict[int, LaneType] = {}
+        self.type_node_types: dict[int, LaneType] = {}
+        self.scopes: list[dict[str, VarInfo]] = []
+        self.current_fn: Optional[FnSig] = None
+        self.loop_depth = 0
+
+    def check(self) -> CheckedProgram:
+        self._resolve_structs()
+        self._resolve_fn_sigs()
+        for fn in self.program.fns:
+            self._check_fn(fn)
+        return CheckedProgram(
+            program=self.program,
+            structs=self.structs,
+            fn_sigs=self.fn_sigs,
+            expr_types=self.expr_types,
+            type_node_types=self.type_node_types,
+        )
+
+    def _resolve_structs(self) -> None:
+        decl_map = {}
+        for sd in self.program.structs:
+            if sd.name in decl_map or sd.name in PRIMITIVE_TYPES:
+                raise TypeError_(f"duplicate or reserved struct name '{sd.name}'", sd.span)
+            if sd.align is not None and (sd.align <= 0 or (sd.align & (sd.align - 1)) != 0):
+                raise TypeError_(f"struct alignment must be a power of 2, got {sd.align}", sd.span)
+            decl_map[sd.name] = sd
+
+        visiting: set[str] = set()
+
+        def resolve_one(name: str) -> StructType:
+            if name in self.structs:
+                return self.structs[name]
+            sd = decl_map[name]
+            if name in visiting:
+                raise TypeError_(f"cyclic struct definition involving '{name}'", sd.span)
+            visiting.add(name)
+            raw_fields: list[tuple[str, LaneType]] = []
+            seen: set[str] = set()
+            for f in sd.fields:
+                if f.name in seen:
+                    raise TypeError_(f"duplicate field '{f.name}' in struct '{name}'", f.span)
+                seen.add(f.name)
+                fty = self._resolve_type(f.type_node, struct_resolver=resolve_one, decl_map=decl_map)
+                if isinstance(fty, VoidType):
+                    raise TypeError_(f"field '{f.name}' cannot have type void", f.span)
+                raw_fields.append((f.name, fty))
+            visiting.remove(name)
+            st = compute_struct_layout(name, raw_fields, sd.align)
+            self.structs[name] = st
+            return st
+
+        for sd in self.program.structs:
+            resolve_one(sd.name)
+
+    def _resolve_type(
+        self,
+        node: TypeNode,
+        struct_resolver=None,
+        decl_map=None,
+    ) -> LaneType:
+        ty: LaneType
+        if isinstance(node, NamedTypeNode):
+            if node.name in PRIMITIVE_TYPES:
+                ty = PRIMITIVE_TYPES[node.name]
+            elif node.name in self.structs:
+                ty = self.structs[node.name]
+            elif decl_map is not None and node.name in decl_map:
+                ty = struct_resolver(node.name)
+            else:
+                raise TypeError_(f"unknown type '{node.name}'", node.span)
+        elif isinstance(node, PtrTypeNode):
+            elem = self._resolve_type(node.elem, struct_resolver, decl_map)
+            ty = PtrType(elem=elem, is_const=node.is_const, is_alias=node.is_alias)
+        elif isinstance(node, ArrayTypeNode):
+            if node.length <= 0:
+                raise TypeError_(f"array length must be > 0, got {node.length}", node.span)
+            elem = self._resolve_type(node.elem, struct_resolver, decl_map)
+            if isinstance(elem, VoidType):
+                raise TypeError_("array element cannot be void", node.span)
+            ty = ArrayType(elem=elem, length=node.length)
+        else:
+            raise TypeError_(f"unsupported type node {node}", node.span)
+        self.type_node_types[id(node)] = ty
+        return ty
+
+    def _resolve_fn_sigs(self) -> None:
+        for ex in self.program.extern_fns:
+            if ex.abi != "C":
+                raise TypeError_(f'unsupported extern ABI "{ex.abi}" (only "C" supported)', ex.span)
+            if ex.name in self.fn_sigs:
+                raise TypeError_(f"duplicate function '{ex.name}'", ex.span)
+            params = tuple((p.name, self._resolve_type(p.type_node)) for p in ex.params)
+            ret = self._resolve_type(ex.ret_type)
+            self.fn_sigs[ex.name] = FnSig(name=ex.name, params=params, ret=ret, is_extern=True, cc="c")
+
+        for fn in self.program.fns:
+            if fn.name in self.fn_sigs:
+                raise TypeError_(f"duplicate function '{fn.name}'", fn.span)
+            inline_mode = None
+            hotness = None
+            cc = "c"
+            for attr in fn.attrs:
+                if attr.name == "inline":
+                    if attr.arg not in ("always", "never"):
+                        raise TypeError_("@inline requires 'always' or 'never'", attr.span)
+                    inline_mode = attr.arg
+                elif attr.name in ("hot", "cold"):
+                    if attr.arg is not None:
+                        raise TypeError_(f"@{attr.name} takes no arguments", attr.span)
+                    hotness = attr.name
+                elif attr.name == "cc":
+                    if attr.arg not in ("c", "fast"):
+                        raise TypeError_("@cc requires 'c' or 'fast'", attr.span)
+                    cc = attr.arg
+                else:
+                    raise TypeError_(f"unknown function attribute @{attr.name}", attr.span)
+            params = tuple((p.name, self._resolve_type(p.type_node)) for p in fn.params)
+            ret = self._resolve_type(fn.ret_type)
+            self.fn_sigs[fn.name] = FnSig(
+                name=fn.name,
+                params=params,
+                ret=ret,
+                is_extern=False,
+                cc=cc,
+                inline_mode=inline_mode,
+                hotness=hotness,
+            )
+
+    def _push_scope(self) -> None:
+        self.scopes.append({})
+
+    def _pop_scope(self) -> None:
+        self.scopes.pop()
+
+    def _define_var(self, info: VarInfo, span: Span) -> None:
+        if info.name in self.scopes[-1]:
+            raise TypeError_(f"duplicate variable '{info.name}' in same scope", span)
+        self.scopes[-1][info.name] = info
+
+    def _lookup_var(self, name: str, span: Span) -> VarInfo:
+        for scope in reversed(self.scopes):
+            if name in scope:
+                return scope[name]
+        raise TypeError_(f"undefined variable '{name}'", span)
+
+    def _check_fn(self, fn: FnDecl) -> None:
+        sig = self.fn_sigs[fn.name]
+        self.current_fn = sig
+        self._push_scope()
+        for pname, pty in sig.params:
+            if isinstance(pty, VoidType):
+                raise TypeError_(f"parameter '{pname}' cannot be void", fn.span)
+            self._define_var(VarInfo(name=pname, ty=pty, is_mut=False), fn.span)
+        self._check_block(fn.body)
+        self._pop_scope()
+        self.current_fn = None
+
+    def _check_block(self, block: BlockStmt) -> None:
+        self._push_scope()
+        for stmt in block.stmts:
+            self._check_stmt(stmt)
+        self._pop_scope()
+
+    def _types_compatible_for_assign(self, expected: LaneType, actual: LaneType) -> bool:
+        if expected == actual:
+            return True
+        # Pointer constness / alias relaxation: *T -> *const T, *T -> *alias T, etc.
+        if isinstance(expected, PtrType) and isinstance(actual, PtrType):
+            if expected.elem != actual.elem:
+                return False
+            if actual.is_const and not expected.is_const:
+                return False
+            return True
+        return False
+
+    def _check_stmt(self, stmt: Stmt) -> None:
+        if isinstance(stmt, BlockStmt):
+            self._check_block(stmt)
+        elif isinstance(stmt, VarDeclStmt):
+            vty = self._resolve_type(stmt.type_node)
+            if isinstance(vty, VoidType):
+                raise TypeError_("variable cannot have type void", stmt.span)
+            if stmt.init is not None:
+                ity = self._check_expr(stmt.init, expected=vty)
+                if not self._types_compatible_for_assign(vty, ity):
+                    raise TypeError_(
+                        f"cannot initialize '{stmt.name}' of type {vty.pretty()} with {ity.pretty()}",
+                        stmt.span,
+                    )
+            self._define_var(VarInfo(name=stmt.name, ty=vty, is_mut=stmt.is_mut), stmt.span)
+        elif isinstance(stmt, AssignStmt):
+            tty = self._check_lvalue(stmt.target)
+            vty = self._check_expr(stmt.value, expected=tty)
+            if not self._types_compatible_for_assign(tty, vty):
+                raise TypeError_(
+                    f"cannot assign {vty.pretty()} to {tty.pretty()}",
+                    stmt.span,
+                )
+        elif isinstance(stmt, IfStmt):
+            cty = self._check_expr(stmt.cond, expected=BOOL)
+            if not isinstance(cty, BoolType):
+                raise TypeError_(f"if condition must be bool, got {cty.pretty()}", stmt.cond.span)
+            self._check_block(stmt.then_block)
+            if stmt.else_branch is not None:
+                self._check_stmt(stmt.else_branch)
+        elif isinstance(stmt, LoopStmt):
+            self.loop_depth += 1
+            self._check_block(stmt.body)
+            self.loop_depth -= 1
+        elif isinstance(stmt, (BreakStmt, ContinueStmt)):
+            if self.loop_depth <= 0:
+                raise TypeError_("break/continue outside of loop", stmt.span)
+        elif isinstance(stmt, ReturnStmt):
+            assert self.current_fn is not None
+            expected_ret = self.current_fn.ret
+            if stmt.musttail:
+                if not isinstance(stmt.value, CallExpr):
+                    raise TypeError_("musttail return requires a direct function call", stmt.span)
+            if stmt.value is None:
+                if not isinstance(expected_ret, VoidType):
+                    raise TypeError_(
+                        f"missing return value for function returning {expected_ret.pretty()}",
+                        stmt.span,
+                    )
+            else:
+                vty = self._check_expr(stmt.value, expected=expected_ret)
+                if not self._types_compatible_for_assign(expected_ret, vty):
+                    raise TypeError_(
+                        f"return type mismatch: expected {expected_ret.pretty()}, got {vty.pretty()}",
+                        stmt.span,
+                    )
+        elif isinstance(stmt, ExprStmt):
+            self._check_expr(stmt.expr)
+        else:
+            raise TypeError_(f"unhandled statement {stmt}", stmt.span)
+
+    def _check_lvalue(self, expr: Expr) -> LaneType:
+        if isinstance(expr, IdentExpr):
+            var = self._lookup_var(expr.name, expr.span)
+            if not var.is_mut:
+                raise TypeError_(f"cannot assign to immutable binding '{expr.name}' (use var)", expr.span)
+            self.expr_types[id(expr)] = var.ty
+            return var.ty
+        if isinstance(expr, UnaryExpr) and expr.op == "*":
+            pty = self._check_expr(expr.operand)
+            if not isinstance(pty, PtrType):
+                raise TypeError_(f"cannot dereference non-pointer type {pty.pretty()}", expr.span)
+            if pty.is_const:
+                raise TypeError_(f"cannot write through const pointer {pty.pretty()}", expr.span)
+            self.expr_types[id(expr)] = pty.elem
+            return pty.elem
+        if isinstance(expr, FieldExpr):
+            bty = self._check_lvalue(expr.base)
+            if isinstance(bty, PtrType):
+                if bty.is_const:
+                    raise TypeError_(f"cannot mutate field through const pointer {bty.pretty()}", expr.span)
+                bty = bty.elem
+            if not isinstance(bty, StructType):
+                raise TypeError_(f"field access on non-struct {bty.pretty()}", expr.span)
+            fl = bty.get_field(expr.field)
+            if fl is None:
+                raise TypeError_(f"struct '{bty.name}' has no field '{expr.field}'", expr.span)
+            self.expr_types[id(expr)] = fl.ty
+            return fl.ty
+        if isinstance(expr, IndexExpr):
+            bty = self._check_lvalue_or_ptr(expr.base)
+            ity = self._check_expr(expr.index, expected=U64)
+            if not isinstance(ity, IntType):
+                raise TypeError_(f"index must be integer, got {ity.pretty()}", expr.index.span)
+            if isinstance(bty, ArrayType):
+                self.expr_types[id(expr)] = bty.elem
+                return bty.elem
+            if isinstance(bty, PtrType):
+                if bty.is_const:
+                    raise TypeError_(f"cannot write through const pointer {bty.pretty()}", expr.span)
+                self.expr_types[id(expr)] = bty.elem
+                return bty.elem
+            raise TypeError_(f"cannot index type {bty.pretty()}", expr.span)
+        raise TypeError_("invalid assignment target", expr.span)
+
+    def _check_lvalue_or_ptr(self, expr: Expr) -> LaneType:
+        # Pointers themselves can be immutable bindings (`let p: *f32 = ...`) while allowing `p[i] = v`
+        if isinstance(expr, IdentExpr):
+            var = self._lookup_var(expr.name, expr.span)
+            if isinstance(var.ty, PtrType):
+                self.expr_types[id(expr)] = var.ty
+                return var.ty
+        return self._check_lvalue(expr)
+
+    def _check_expr(self, expr: Expr, expected: Optional[LaneType] = None) -> LaneType:
+        ty = self._infer_expr(expr, expected=expected)
+        self.expr_types[id(expr)] = ty
+        return ty
+
+    def _infer_expr(self, expr: Expr, expected: Optional[LaneType] = None) -> LaneType:
+        if isinstance(expr, IntLitExpr):
+            if isinstance(expected, IntType):
+                return expected
+            return I64
+        if isinstance(expr, FloatLitExpr):
+            if isinstance(expected, FloatType):
+                return expected
+            return F32
+        if isinstance(expr, BoolLitExpr):
+            return BOOL
+        if isinstance(expr, StrLitExpr):
+            return PtrType(elem=U8, is_const=True, is_alias=False)
+        if isinstance(expr, IdentExpr):
+            return self._lookup_var(expr.name, expr.span).ty
+
+        if isinstance(expr, UnaryExpr):
+            if expr.op == "&":
+                # Address of lvalue (can also take address of immutable local as *const T)
+                if isinstance(expr.operand, IdentExpr):
+                    v = self._lookup_var(expr.operand.name, expr.operand.span)
+                    self.expr_types[id(expr.operand)] = v.ty
+                    return PtrType(elem=v.ty, is_const=not v.is_mut, is_alias=False)
+                oty = self._check_expr(expr.operand)
+                return PtrType(elem=oty, is_const=False, is_alias=False)
+            if expr.op == "*":
+                pty = self._check_expr(expr.operand)
+                if not isinstance(pty, PtrType):
+                    raise TypeError_(f"cannot dereference {pty.pretty()}", expr.span)
+                return pty.elem
+            if expr.op == "-":
+                oty = self._check_expr(expr.operand, expected=expected)
+                if isinstance(oty, (IntType, FloatType, VecType)):
+                    return oty
+                raise TypeError_(f"cannot negate {oty.pretty()}", expr.span)
+            if expr.op == "!":
+                oty = self._check_expr(expr.operand, expected=expected if isinstance(expected, MaskType) else BOOL)
+                if isinstance(oty, (BoolType, MaskType)):
+                    return oty
+                raise TypeError_(f"'!' requires bool or maskN, got {oty.pretty()}", expr.span)
+            if expr.op == "~":
+                oty = self._check_expr(expr.operand, expected=expected)
+                if isinstance(oty, (IntType, MaskType)) or (isinstance(oty, VecType) and isinstance(oty.elem, IntType)):
+                    return oty
+                raise TypeError_(f"'~' requires integer or maskN, got {oty.pretty()}", expr.span)
+            raise TypeError_(f"unknown unary op {expr.op}", expr.span)
+
+        if isinstance(expr, BinaryExpr):
+            op = expr.op
+            if op in ("&&", "||"):
+                lt = self._check_expr(expr.left, expected=BOOL)
+                rt = self._check_expr(expr.right, expected=BOOL)
+                if not isinstance(lt, BoolType) or not isinstance(rt, BoolType):
+                    raise TypeError_(f"'{op}' requires bool operands", expr.span)
+                return BOOL
+
+            # Infer left/right with contextual literal typing
+            lt: LaneType
+            rt: LaneType
+            if isinstance(expr.left, (IntLitExpr, FloatLitExpr)) and not isinstance(
+                expr.right, (IntLitExpr, FloatLitExpr)
+            ):
+                rt = self._check_expr(expr.right, expected=expected if op not in ("==", "!=", "<", "<=", ">", ">=") else None)
+                lt = self._check_expr(expr.left, expected=rt)
+            else:
+                lt = self._check_expr(expr.left, expected=expected if op not in ("==", "!=", "<", "<=", ">", ">=") else None)
+                rt = self._check_expr(expr.right, expected=lt)
+
+            if lt != rt:
+                raise TypeError_(
+                    f"binary '{op}' type mismatch: {lt.pretty()} vs {rt.pretty()} (no implicit conversions)",
+                    expr.span,
+                )
+
+            if op in ("==", "!=", "<", "<=", ">", ">="):
+                if isinstance(lt, VecType):
+                    return MaskType(lt.lanes)
+                if not isinstance(lt, (IntType, FloatType, BoolType, PtrType)):
+                    raise TypeError_(f"cannot compare type {lt.pretty()}", expr.span)
+                return BOOL
+
+            if op in ("+", "-", "*", "/", "%"):
+                if isinstance(lt, (IntType, FloatType)):
+                    return lt
+                if isinstance(lt, VecType) and op != "%":
+                    return lt
+                raise TypeError_(f"arithmetic '{op}' not supported on {lt.pretty()}", expr.span)
+
+            if op in ("&", "|", "^", "<<", ">>"):
+                if isinstance(lt, MaskType) and op in ("&", "|", "^"):
+                    return lt
+                if isinstance(lt, IntType) or (isinstance(lt, VecType) and isinstance(lt.elem, IntType)):
+                    return lt
+                raise TypeError_(f"bitwise '{op}' requires integer or mask type, got {lt.pretty()}", expr.span)
+
+            raise TypeError_(f"unknown binary op {op}", expr.span)
+
+        if isinstance(expr, FieldExpr):
+            bty = self._check_expr(expr.base)
+            if isinstance(bty, PtrType):
+                bty = bty.elem
+            if not isinstance(bty, StructType):
+                raise TypeError_(f"field access on non-struct {bty.pretty()}", expr.span)
+            fl = bty.get_field(expr.field)
+            if fl is None:
+                raise TypeError_(f"struct '{bty.name}' has no field '{expr.field}'", expr.span)
+            return fl.ty
+
+        if isinstance(expr, IndexExpr):
+            bty = self._check_expr(expr.base)
+            ity = self._check_expr(expr.index, expected=U64)
+            if not isinstance(ity, IntType):
+                raise TypeError_(f"index must be integer, got {ity.pretty()}", expr.index.span)
+            if isinstance(bty, ArrayType):
+                return bty.elem
+            if isinstance(bty, PtrType):
+                return bty.elem
+            raise TypeError_(f"cannot index type {bty.pretty()}", expr.span)
+
+        if isinstance(expr, StructLitExpr):
+            st = self.structs.get(expr.struct_name)
+            if st is None:
+                raise TypeError_(f"unknown struct '{expr.struct_name}'", expr.span)
+            if len(expr.fields) != len(st.fields):
+                raise TypeError_(
+                    f"struct '{st.name}' expects {len(st.fields)} fields, got {len(expr.fields)}",
+                    expr.span,
+                )
+            seen: set[str] = set()
+            for fname, fexpr in expr.fields:
+                fl = st.get_field(fname)
+                if fl is None:
+                    raise TypeError_(f"struct '{st.name}' has no field '{fname}'", fexpr.span)
+                if fname in seen:
+                    raise TypeError_(f"duplicate field '{fname}' in struct literal", fexpr.span)
+                seen.add(fname)
+                vty = self._check_expr(fexpr, expected=fl.ty)
+                if not self._types_compatible_for_assign(fl.ty, vty):
+                    raise TypeError_(
+                        f"field '{fname}' expects {fl.ty.pretty()}, got {vty.pretty()}",
+                        fexpr.span,
+                    )
+            return st
+
+        if isinstance(expr, CallExpr):
+            return self._check_call(expr, expected=expected)
+
+        raise TypeError_(f"unhandled expression {expr}", expr.span)
+
+    def _check_call(self, expr: CallExpr, expected: Optional[LaneType]) -> LaneType:
+        name = expr.callee
+
+        # --- Builtin Intrinsics ---
+        if name == "splat":
+            if len(expr.args) != 2 or not isinstance(expr.args[0], TypeNode) or not isinstance(expr.args[1], Expr):
+                raise TypeError_("splat expects (VecType, scalar)", expr.span)
+            vty = self._resolve_type(expr.args[0])
+            if not isinstance(vty, VecType):
+                raise TypeError_(f"splat first arg must be vector type, got {vty.pretty()}", expr.span)
+            sty = self._check_expr(expr.args[1], expected=vty.elem)
+            if sty != vty.elem:
+                raise TypeError_(f"splat scalar must be {vty.elem.pretty()}, got {sty.pretty()}", expr.span)
+            return vty
+
+        if name in ("load_aligned", "load_unaligned"):
+            if len(expr.args) != 2 or not isinstance(expr.args[0], TypeNode) or not isinstance(expr.args[1], Expr):
+                raise TypeError_(f"{name} expects (Type, ptr)", expr.span)
+            rty = self._resolve_type(expr.args[0])
+            pty = self._check_expr(expr.args[1])
+            if not isinstance(pty, PtrType):
+                raise TypeError_(f"{name} second arg must be pointer, got {pty.pretty()}", expr.span)
+            return rty
+
+        if name in ("store_aligned", "store_unaligned", "store_nt"):
+            if len(expr.args) != 2 or not isinstance(expr.args[0], Expr) or not isinstance(expr.args[1], Expr):
+                raise TypeError_(f"{name} expects (ptr, value)", expr.span)
+            pty = self._check_expr(expr.args[0])
+            if not isinstance(pty, PtrType):
+                raise TypeError_(f"{name} first arg must be pointer, got {pty.pretty()}", expr.span)
+            if pty.is_const:
+                raise TypeError_(f"{name} cannot write through const pointer {pty.pretty()}", expr.span)
+            self._check_expr(expr.args[1])
+            return VOID
+
+        if name == "fma":
+            if len(expr.args) != 3:
+                raise TypeError_("fma expects 3 arguments (a, b, c)", expr.span)
+            assert all(isinstance(a, Expr) for a in expr.args)
+            a, b, c = expr.args  # type: ignore[misc]
+            ta = self._check_expr(a, expected=expected)
+            tb = self._check_expr(b, expected=ta)
+            tc = self._check_expr(c, expected=ta)
+            if not (ta == tb == tc):
+                raise TypeError_(f"fma operands must have identical types, got {ta.pretty()}, {tb.pretty()}, {tc.pretty()}", expr.span)
+            if not (isinstance(ta, FloatType) or (isinstance(ta, VecType) and isinstance(ta.elem, FloatType))):
+                raise TypeError_(f"fma requires float or float vector, got {ta.pretty()}", expr.span)
+            return ta
+
+        if name == "sqrt":
+            if len(expr.args) != 1 or not isinstance(expr.args[0], Expr):
+                raise TypeError_("sqrt expects 1 argument", expr.span)
+            ta = self._check_expr(expr.args[0], expected=expected)
+            if not (isinstance(ta, FloatType) or (isinstance(ta, VecType) and isinstance(ta.elem, FloatType))):
+                raise TypeError_(f"sqrt requires float or float vector, got {ta.pretty()}", expr.span)
+            return ta
+
+        if name == "abs":
+            if len(expr.args) != 1 or not isinstance(expr.args[0], Expr):
+                raise TypeError_("abs expects 1 argument", expr.span)
+            ta = self._check_expr(expr.args[0], expected=expected)
+            if isinstance(ta, (FloatType, IntType)) or isinstance(ta, VecType):
+                return ta
+            raise TypeError_(f"abs requires numeric scalar or vector, got {ta.pretty()}", expr.span)
+
+        if name in ("any", "all"):
+            if len(expr.args) != 1 or not isinstance(expr.args[0], Expr):
+                raise TypeError_(f"{name} expects (maskN)", expr.span)
+            mt = self._check_expr(expr.args[0])
+            if not isinstance(mt, MaskType):
+                raise TypeError_(f"{name} requires maskN, got {mt.pretty()}", expr.span)
+            return BOOL
+
+        if name == "bitmask":
+            if len(expr.args) != 1 or not isinstance(expr.args[0], Expr):
+                raise TypeError_("bitmask expects (maskN)", expr.span)
+            mt = self._check_expr(expr.args[0])
+            if not isinstance(mt, MaskType):
+                raise TypeError_(f"bitmask requires maskN, got {mt.pretty()}", expr.span)
+            return U32
+
+        if name == "shuffle":
+            if len(expr.args) < 3 or not isinstance(expr.args[0], Expr) or not isinstance(expr.args[1], Expr):
+                raise TypeError_("shuffle expects (vecA, vecB, lane_idx...)", expr.span)
+            va = self._check_expr(expr.args[0])
+            vb = self._check_expr(expr.args[1], expected=va)
+            if not isinstance(va, VecType) or va != vb:
+                raise TypeError_(f"shuffle requires two identical vector types, got {va.pretty()}, {vb.pretty()}", expr.span)
+            indices = expr.args[2:]
+            if len(indices) != va.lanes:
+                raise TypeError_(f"shuffle expects {va.lanes} lane indices for {va.pretty()}, got {len(indices)}", expr.span)
+            for idx_arg in indices:
+                if not isinstance(idx_arg, IntLitExpr) or not (0 <= idx_arg.value < va.lanes * 2):
+                    raise TypeError_(f"shuffle lane index must be integer literal in 0..{va.lanes * 2 - 1}", expr.span)
+            return va
+
+        if name in ("min", "max"):
+            if len(expr.args) != 2 or not isinstance(expr.args[0], Expr) or not isinstance(expr.args[1], Expr):
+                raise TypeError_(f"{name} expects 2 arguments", expr.span)
+            ta = self._check_expr(expr.args[0], expected=expected)
+            tb = self._check_expr(expr.args[1], expected=ta)
+            if ta != tb:
+                raise TypeError_(f"{name} operand type mismatch: {ta.pretty()} vs {tb.pretty()}", expr.span)
+            return ta
+
+        if name == "select":
+            if len(expr.args) != 3:
+                raise TypeError_("select expects (cond_or_mask, a, b)", expr.span)
+            assert all(isinstance(a, Expr) for a in expr.args)
+            cond, a, b = expr.args  # type: ignore[misc]
+            ta = self._check_expr(a, expected=expected)
+            tb = self._check_expr(b, expected=ta)
+            if ta != tb:
+                raise TypeError_(f"select branch types mismatch: {ta.pretty()} vs {tb.pretty()}", expr.span)
+            cond_expected = MaskType(ta.lanes) if isinstance(ta, VecType) else BOOL
+            ct = self._check_expr(cond, expected=cond_expected)
+            if isinstance(ct, BoolType):
+                return ta
+            if isinstance(ct, MaskType):
+                if not isinstance(ta, VecType) or ta.lanes != ct.lanes:
+                    raise TypeError_(
+                        f"lane-wise select with {ct.pretty()} requires {ct.lanes}-lane vector, got {ta.pretty()}",
+                        expr.span,
+                    )
+                return ta
+            raise TypeError_(f"select condition must be bool or maskN, got {ct.pretty()}", cond.span)
+
+        if name == "ptr_add":
+            if len(expr.args) != 2 or not isinstance(expr.args[0], Expr) or not isinstance(expr.args[1], Expr):
+                raise TypeError_("ptr_add expects (ptr, offset)", expr.span)
+            pty = self._check_expr(expr.args[0])
+            if not isinstance(pty, PtrType):
+                raise TypeError_(f"ptr_add first arg must be pointer, got {pty.pretty()}", expr.span)
+            oty = self._check_expr(expr.args[1], expected=U64)
+            if not isinstance(oty, IntType):
+                raise TypeError_(f"ptr_add offset must be integer, got {oty.pretty()}", expr.span)
+            return pty
+
+        if name in ("add_nsw", "sub_nsw", "mul_nsw"):
+            if len(expr.args) != 2 or not isinstance(expr.args[0], Expr) or not isinstance(expr.args[1], Expr):
+                raise TypeError_(f"{name} expects 2 signed integer arguments", expr.span)
+            ta = self._check_expr(expr.args[0], expected=expected)
+            tb = self._check_expr(expr.args[1], expected=ta)
+            if ta != tb or not isinstance(ta, IntType) or not ta.signed:
+                raise TypeError_(f"{name} requires matching signed integers, got {ta.pretty()}, {tb.pretty()}", expr.span)
+            return ta
+
+        if name in ("cast", "bitcast"):
+            if len(expr.args) != 2 or not isinstance(expr.args[0], Expr) or not isinstance(expr.args[1], TypeNode):
+                raise TypeError_(f"{name} expects (expr, TargetType)", expr.span)
+            src_ty = self._check_expr(expr.args[0])
+            dst_ty = self._resolve_type(expr.args[1])
+            if name == "bitcast" and src_ty.size() != dst_ty.size():
+                raise TypeError_(
+                    f"bitcast requires equal sizes: {src_ty.pretty()} ({src_ty.size()}B) vs {dst_ty.pretty()} ({dst_ty.size()}B)",
+                    expr.span,
+                )
+            return dst_ty
+
+        if name in ("sizeof", "alignof"):
+            if len(expr.args) != 1 or not isinstance(expr.args[0], TypeNode):
+                raise TypeError_(f"{name} expects (Type)", expr.span)
+            self._resolve_type(expr.args[0])
+            return expected if isinstance(expected, IntType) else U64
+
+        if name == "offsetof":
+            if len(expr.args) != 2 or not isinstance(expr.args[0], TypeNode) or not isinstance(expr.args[1], IdentExpr):
+                raise TypeError_("offsetof expects (StructType, field_name)", expr.span)
+            sty = self._resolve_type(expr.args[0])
+            if not isinstance(sty, StructType):
+                raise TypeError_(f"offsetof requires struct type, got {sty.pretty()}", expr.span)
+            fl = sty.get_field(expr.args[1].name)
+            if fl is None:
+                raise TypeError_(f"struct '{sty.name}' has no field '{expr.args[1].name}'", expr.span)
+            return expected if isinstance(expected, IntType) else U64
+
+        if name in ("prefetch_r", "prefetch_w"):
+            if len(expr.args) != 2 or not isinstance(expr.args[0], Expr) or not isinstance(expr.args[1], IntLitExpr):
+                raise TypeError_(f"{name} expects (ptr, locality_int_0_to_3)", expr.span)
+            pty = self._check_expr(expr.args[0])
+            if not isinstance(pty, PtrType):
+                raise TypeError_(f"{name} first arg must be pointer, got {pty.pretty()}", expr.span)
+            loc = expr.args[1].value
+            if not (0 <= loc <= 3):
+                raise TypeError_(f"{name} locality must be 0..3, got {loc}", expr.span)
+            return VOID
+
+        if name == "assume":
+            if len(expr.args) != 1 or not isinstance(expr.args[0], Expr):
+                raise TypeError_("assume expects (bool)", expr.span)
+            ct = self._check_expr(expr.args[0], expected=BOOL)
+            if not isinstance(ct, BoolType):
+                raise TypeError_(f"assume requires bool, got {ct.pretty()}", expr.span)
+            return VOID
+
+        if name == "unreachable":
+            if len(expr.args) != 0:
+                raise TypeError_("unreachable takes no arguments", expr.span)
+            return VOID
+
+        # --- User / Extern Functions ---
+        sig = self.fn_sigs.get(name)
+        if sig is None:
+            raise TypeError_(f"undefined function '{name}'", expr.span)
+        if len(expr.args) != len(sig.params):
+            raise TypeError_(
+                f"function '{name}' expects {len(sig.params)} arguments, got {len(expr.args)}",
+                expr.span,
+            )
+        for (_, pty), arg in zip(sig.params, expr.args):
+            if not isinstance(arg, Expr):
+                raise TypeError_("unexpected type argument in function call", expr.span)
+            aty = self._check_expr(arg, expected=pty)
+            if not self._types_compatible_for_assign(pty, aty):
+                raise TypeError_(
+                    f"argument type mismatch in call to '{name}': expected {pty.pretty()}, got {aty.pretty()}",
+                    arg.span,
+                )
+        return sig.ret
