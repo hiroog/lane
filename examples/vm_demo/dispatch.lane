@@ -1,0 +1,53 @@
+// Threaded tail-call dispatch table VM (using fn pointers + musttail return)
+import "bytecode.lane";
+
+@inline(never)
+fn tc_halt(vm: *VmState, pc: u64, acc: i64) -> i64 {
+    return acc;
+}
+
+@inline(never)
+fn tc_add(vm: *VmState, pc: u64, acc: i64) -> i64 {
+    let imm: i64 = cast(vm.code[pc + 1], i64);
+    let npc: u64 = pc + 2;
+    let nop: u64 = cast(vm.code[npc], u64);
+    musttail return vm.table[nop](vm, npc, acc + imm);
+}
+
+@inline(never)
+fn tc_sub(vm: *VmState, pc: u64, acc: i64) -> i64 {
+    let imm: i64 = cast(vm.code[pc + 1], i64);
+    let npc: u64 = pc + 2;
+    let nop: u64 = cast(vm.code[npc], u64);
+    musttail return vm.table[nop](vm, npc, acc - imm);
+}
+
+@inline(never)
+fn tc_mul(vm: *VmState, pc: u64, acc: i64) -> i64 {
+    let imm: i64 = cast(vm.code[pc + 1], i64);
+    let npc: u64 = pc + 2;
+    let nop: u64 = cast(vm.code[npc], u64);
+    musttail return vm.table[nop](vm, npc, acc * imm);
+}
+
+@inline(never)
+fn tc_xor(vm: *VmState, pc: u64, acc: i64) -> i64 {
+    let imm: i64 = cast(vm.code[pc + 1], i64);
+    let npc: u64 = pc + 2;
+    let nop: u64 = cast(vm.code[npc], u64);
+    musttail return vm.table[nop](vm, npc, acc ^ imm);
+}
+
+@inline(never)
+fn vm_run_tailcall(code: *const u8, init_acc: i64) -> i64 {
+    var tbl: [fn(*VmState, u64, i64) -> i64; 5];
+    tbl[0] = tc_halt;
+    tbl[1] = tc_add;
+    tbl[2] = tc_sub;
+    tbl[3] = tc_mul;
+    tbl[4] = tc_xor;
+
+    var state: VmState = VmState { code: code, table: &tbl[0] };
+    let first_op: u64 = cast(code[0], u64);
+    return tbl[first_op](&state, 0, init_acc);
+}

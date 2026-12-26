@@ -152,9 +152,14 @@ fn integrate_x(
   - 検証（`examples/collision_bench/` — 3Dパーティクル統合＋地面バウンド＋球体衝突判定 `sqrt`）:
     - `clang -O3 -march=native`（`restrict` + `assume_aligned` + `fmaf`）に対し、Lane の明示 `f32x8` + `mask8` + `any(mask8)` 早期スキップ + `--report=json` を用いたAIレジスタスピル削減チューニングで **2.2〜2.35倍高速**（数値誤差 `0.00e+00`）を達成。
 
-### 今後の検討メモ（v0.3 以降）
-- モジュール／ファイル分割の最小仕組み（`import`）
-- `union`、関数ポインタ、`switch`、Atomic / Fence
-- `--check-alias`（デバッグビルド時のエイリアス違反検査）
+- [x] **v0.3 コア言語拡張 & `--check-alias`**:
+  - マルチファイルモジュール `import "path.lane";`（相対パス解決・ダイヤモンド重複排除・循環インポート検出）
+  - `switch` 文（フォールスルーなし、複数ラベル `case 1, 2:`、重複値チェック、LLVM `switch` ジャンプテーブル直結）
+  - 関数ポインタ型 `fn(T1, T2) -> R`、ポインタ経由の自己参照構造体、間接呼び出し、および間接 `musttail return` ディスパッチテーブル（`examples/vm_demo/`）
+  - `--check-alias` フラグ（リリース時はコストゼロ、テスト時のみデフォルト `noalias` ポインタ引数間のメモリ重なりを実行時検出し診断＋アボート）
+
+### 今後の検討メモ（v0.4 以降）
+- `union`、Atomic / Fence
 - 浮動小数点最適化の明示制御（strict IEEE-754 vs `@fastmath`）
+- AI自律最適化エージェント（ベンチマーク＋`--report=json` の自動探索ループ）
 - コンパイラ本体のネイティブ化（Rust + Cranelift またはセルフホスト）

@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 
-@dataclass(frozen=True)
 class LaneType:
     def llvm_ir(self) -> str:
         raise NotImplementedError
@@ -172,6 +171,25 @@ class ArrayType(LaneType):
 
 
 @dataclass(frozen=True)
+class FnPtrType(LaneType):
+    params: tuple[LaneType, ...]
+    ret: LaneType
+
+    def llvm_ir(self) -> str:
+        return "ptr"
+
+    def size(self) -> int:
+        return 8
+
+    def align(self) -> int:
+        return 8
+
+    def pretty(self) -> str:
+        ps = ", ".join(p.pretty() for p in self.params)
+        return f"fn({ps}) -> {self.ret.pretty()}"
+
+
+@dataclass(frozen=True)
 class FieldLayout:
     name: str
     ty: LaneType
@@ -181,14 +199,21 @@ class FieldLayout:
     llvm_index: int
 
 
-@dataclass(frozen=True)
+@dataclass
 class StructType(LaneType):
     name: str
-    fields: tuple[FieldLayout, ...]
-    total_size: int
-    alignment: int
-    tail_padding: int
-    llvm_member_types: tuple[str, ...]
+    fields: tuple[FieldLayout, ...] = ()
+    total_size: int = 0
+    alignment: int = 1
+    tail_padding: int = 0
+    llvm_member_types: tuple[str, ...] = ()
+    resolved: bool = False
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, StructType) and self.name == other.name
+
+    def __hash__(self) -> int:
+        return hash(("StructType", self.name))
 
     def llvm_ir(self) -> str:
         return f"%struct.{self.name}"
@@ -223,6 +248,7 @@ def compute_struct_layout(
     name: str,
     raw_fields: list[tuple[str, LaneType]],
     explicit_align: int | None,
+    target: StructType | None = None,
 ) -> StructType:
     """Compute exact C-order struct layout with explicit padding members for LLVM IR."""
     offset = 0
@@ -265,14 +291,14 @@ def compute_struct_layout(
         llvm_members.append("i8")
         total_size = max(total_size, 1)
 
-    return StructType(
-        name=name,
-        fields=tuple(field_layouts),
-        total_size=total_size,
-        alignment=final_align,
-        tail_padding=tail_pad,
-        llvm_member_types=tuple(llvm_members),
-    )
+    st = target if target is not None else StructType(name=name)
+    st.fields = tuple(field_layouts)
+    st.total_size = total_size
+    st.alignment = final_align
+    st.tail_padding = tail_pad
+    st.llvm_member_types = tuple(llvm_members)
+    st.resolved = True
+    return st
 
 
 # --- Builtin Type Table ---

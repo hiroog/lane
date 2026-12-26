@@ -17,6 +17,7 @@ class LexError(Exception):
 KEYWORDS = {
     "fn",
     "extern",
+    "import",
     "struct",
     "align",
     "let",
@@ -25,6 +26,9 @@ KEYWORDS = {
     "alias",
     "if",
     "else",
+    "switch",
+    "case",
+    "default",
     "loop",
     "break",
     "continue",

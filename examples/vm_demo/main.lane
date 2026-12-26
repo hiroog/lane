@@ -1,0 +1,23 @@
+// Multi-file Lane v0.3 demo: import + switch + fn pointers + musttail dispatch
+import "bytecode.lane";
+import "dispatch.lane";
+
+extern "C" fn printf(fmt: *const u8, a: i64, b: i64) -> i32;
+
+fn main() -> i32 {
+    // Program: ((((10 + 5) * 4) - 6) ^ 3) = (((15 * 4) - 6) ^ 3) = (54 ^ 3) = 53
+    var prog: [u8; 9];
+    prog[0] = 1; prog[1] = 5;   // ADD 5
+    prog[2] = 3; prog[3] = 4;   // MUL 4
+    prog[4] = 2; prog[5] = 6;   // SUB 6
+    prog[6] = 4; prog[7] = 3;   // XOR 3
+    prog[8] = 0;                // HALT
+
+    let r_sw: i64 = vm_run_switch(&prog[0], 10);
+    let r_tc: i64 = vm_run_tailcall(&prog[0], 10);
+    printf("switch=%lld tailcall=%lld\n", r_sw, r_tc);
+    if r_sw == r_tc {
+        return 0;
+    }
+    return 1;
+}

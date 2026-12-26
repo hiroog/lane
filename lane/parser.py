@@ -21,9 +21,12 @@ from .ast_nodes import (
     FieldExpr,
     FloatLitExpr,
     FnDecl,
+    FnPtrTypeNode,
     IdentExpr,
     IfStmt,
+    ImportDecl,
     IndexExpr,
+    IndirectCallExpr,
     IntLitExpr,
     LoopStmt,
     NamedTypeNode,
@@ -36,6 +39,8 @@ from .ast_nodes import (
     StrLitExpr,
     StructDecl,
     StructLitExpr,
+    SwitchCase,
+    SwitchStmt,
     TypeNode,
     UnaryExpr,
     VarDeclStmt,
@@ -120,7 +125,11 @@ class Parser:
         while self.cur().kind != "EOF":
             attrs = self.parse_attrs()
             tok = self.cur()
-            if tok.kind == "STRUCT":
+            if tok.kind == "IMPORT":
+                if attrs:
+                    raise ParseError("attributes are not allowed before import", attrs[0].span)
+                prog.imports.append(self.parse_import())
+            elif tok.kind == "STRUCT":
                 if attrs:
                     raise ParseError("attributes are not allowed before struct", attrs[0].span)
                 prog.structs.append(self.parse_struct())
@@ -133,6 +142,12 @@ class Parser:
             else:
                 raise ParseError(f"expected top-level declaration, got {tok.kind} ({tok.value!r})", tok.span)
         return prog
+
+    def parse_import(self) -> ImportDecl:
+        imp_tok = self.expect("IMPORT")
+        path_tok = self.expect("STRING", "import path string")
+        self.expect("SEMI", "';'")
+        return ImportDecl(path=path_tok.value, span=imp_tok.span)
 
     def parse_attrs(self) -> list[Attr]:
         attrs: list[Attr] = []
@@ -232,6 +247,18 @@ class Parser:
             length = int(len_tok.value, 0)
             self.expect("RBRACKET")
             return ArrayTypeNode(span=tok.span, elem=elem, length=length)
+        if tok.kind == "FN":
+            self.advance()
+            self.expect("LPAREN")
+            param_types: list[TypeNode] = []
+            while self.cur().kind != "RPAREN":
+                param_types.append(self.parse_type())
+                if not self.match("COMMA"):
+                    break
+            self.expect("RPAREN")
+            self.expect("ARROW", "'->'")
+            ret_type = self.parse_type()
+            return FnPtrTypeNode(span=tok.span, param_types=param_types, ret_type=ret_type)
         if tok.kind == "IDENT":
             self.advance()
             return NamedTypeNode(span=tok.span, name=tok.value)
@@ -253,6 +280,8 @@ class Parser:
             return self.parse_var_decl()
         if tok.kind == "IF":
             return self.parse_if()
+        if tok.kind == "SWITCH":
+            return self.parse_switch()
         if tok.kind == "LOOP":
             return self.parse_loop()
         if tok.kind == "BREAK":
@@ -331,6 +360,36 @@ class Parser:
         body = self.parse_block()
         return LoopStmt(span=lp.span, body=body)
 
+    def parse_switch(self) -> SwitchStmt:
+        sw = self.expect("SWITCH")
+        scrutinee = self.parse_expr(allow_struct_lit=False)
+        self.expect("LBRACE")
+        cases: list[SwitchCase] = []
+        while self.cur().kind != "RBRACE":
+            tok = self.cur()
+            if tok.kind == "CASE":
+                self.advance()
+                vals: list[int] = []
+                while True:
+                    neg = bool(self.match("MINUS"))
+                    v_tok = self.expect("INT", "integer case label")
+                    v = int(v_tok.value, 0)
+                    vals.append(-v if neg else v)
+                    if not self.match("COMMA"):
+                        break
+                self.expect("COLON")
+                body = self.parse_block()
+                cases.append(SwitchCase(values=vals, body=body, span=tok.span))
+            elif tok.kind == "DEFAULT":
+                self.advance()
+                self.expect("COLON")
+                body = self.parse_block()
+                cases.append(SwitchCase(values=[], body=body, span=tok.span))
+            else:
+                raise ParseError(f"expected 'case' or 'default' in switch, got {tok.kind}", tok.span)
+        self.expect("RBRACE")
+        return SwitchStmt(span=sw.span, scrutinee=scrutinee, cases=cases)
+
     # --- Expressions (Pratt) ---
 
     def parse_expr(self, min_prec: int = 1, allow_struct_lit: bool = True) -> Expr:
@@ -363,6 +422,15 @@ class Parser:
                 idx = self.parse_expr()
                 self.expect("RBRACKET")
                 expr = IndexExpr(span=idx.span, base=expr, index=idx)
+            elif self.cur().kind == "LPAREN":
+                lp = self.advance()
+                args: list[Expr] = []
+                while self.cur().kind != "RPAREN":
+                    args.append(self.parse_expr())
+                    if not self.match("COMMA"):
+                        break
+                self.expect("RPAREN")
+                expr = IndirectCallExpr(span=lp.span, callee_expr=expr, args=args)
             else:
                 break
         return expr

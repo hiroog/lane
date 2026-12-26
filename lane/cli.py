@@ -15,6 +15,7 @@ from typing import Sequence
 from .checker import Checker, TypeError_
 from .codegen import CodeGen
 from .lexer import LexError
+from .loader import ImportError_, load_program_from_file
 from .parser import ParseError, parse_source
 from .report import build_report
 
@@ -27,13 +28,34 @@ def compile_source(
     source: str,
     source_path: str = "<memory>",
     faithful_loops: bool = True,
+    check_alias: bool = False,
 ) -> tuple[object, str, dict[str, float]]:
     t0 = time.perf_counter()
     prog = parse_source(source)
     t1 = time.perf_counter()
     checked = Checker(prog).check()
     t2 = time.perf_counter()
-    ir = CodeGen(checked, faithful_loops=faithful_loops).generate()
+    ir = CodeGen(checked, faithful_loops=faithful_loops, check_alias=check_alias).generate()
+    t3 = time.perf_counter()
+    timings = {
+        "parse_ms": round((t1 - t0) * 1000, 3),
+        "check_ms": round((t2 - t1) * 1000, 3),
+        "codegen_ms": round((t3 - t2) * 1000, 3),
+    }
+    return checked, ir, timings
+
+
+def compile_file(
+    src_path: Path,
+    faithful_loops: bool = True,
+    check_alias: bool = False,
+) -> tuple[object, str, dict[str, float]]:
+    t0 = time.perf_counter()
+    prog = load_program_from_file(src_path)
+    t1 = time.perf_counter()
+    checked = Checker(prog).check()
+    t2 = time.perf_counter()
+    ir = CodeGen(checked, faithful_loops=faithful_loops, check_alias=check_alias).generate()
     t3 = time.perf_counter()
     timings = {
         "parse_ms": round((t1 - t0) * 1000, 3),
@@ -73,8 +95,11 @@ def invoke_clang(
 
 def cmd_check(args: argparse.Namespace) -> int:
     src_path = Path(args.input)
-    source = src_path.read_text(encoding="utf-8")
-    checked, ir, timings = compile_source(source, str(src_path), faithful_loops=not args.allow_backend_loop_opt)
+    checked, ir, timings = compile_file(
+        src_path,
+        faithful_loops=not args.allow_backend_loop_opt,
+        check_alias=args.check_alias,
+    )
     if args.report == "json":
         rep = build_report(checked, str(src_path), timings_ms=timings, backend_info={"mode": "check"})
         print(json.dumps(rep, indent=2))
@@ -85,9 +110,12 @@ def cmd_check(args: argparse.Namespace) -> int:
 
 def cmd_build(args: argparse.Namespace) -> int:
     src_path = Path(args.input)
-    source = src_path.read_text(encoding="utf-8")
     faithful = not args.allow_backend_loop_opt
-    checked, ir, timings = compile_source(source, str(src_path), faithful_loops=faithful)
+    checked, ir, timings = compile_file(
+        src_path,
+        faithful_loops=faithful,
+        check_alias=args.check_alias,
+    )
 
     if args.emit_ir:
         out_path = Path(args.output) if args.output else src_path.with_suffix(".ll")
@@ -129,6 +157,7 @@ def cmd_build(args: argparse.Namespace) -> int:
                 "opt": args.opt,
                 "march": args.march,
                 "faithful_loops": faithful,
+                "check_alias": args.check_alias,
             },
         )
         _emit_report(rep, args.report_file)
@@ -138,9 +167,12 @@ def cmd_build(args: argparse.Namespace) -> int:
 
 def cmd_run(args: argparse.Namespace) -> int:
     src_path = Path(args.input)
-    source = src_path.read_text(encoding="utf-8")
     faithful = not args.allow_backend_loop_opt
-    checked, ir, timings = compile_source(source, str(src_path), faithful_loops=faithful)
+    checked, ir, timings = compile_file(
+        src_path,
+        faithful_loops=faithful,
+        check_alias=args.check_alias,
+    )
     with tempfile.TemporaryDirectory() as td:
         exe_path = Path(td) / "lane_out"
         invoke_clang(ir, exe_path, mode="exe", opt=args.opt, march=args.march, link_libs=args.link)
@@ -168,6 +200,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "--allow-backend-loop-opt",
             action="store_true",
             help="Allow LLVM to auto-vectorize/auto-unroll loops (disabled by default for faithful lowering)",
+        )
+        sp.add_argument(
+            "--check-alias",
+            action="store_true",
+            help="Instrument functions with runtime overlap checks for default-noalias pointer parameters",
         )
 
     sp_check = sub.add_parser("check", help="Parse and typecheck a .lane file")
@@ -200,7 +237,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return args.func(args)
-    except (LexError, ParseError, TypeError_, CompileError) as e:
+    except (LexError, ParseError, ImportError_, TypeError_, CompileError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
 

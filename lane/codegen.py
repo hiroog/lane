@@ -24,12 +24,14 @@ from .ast_nodes import (
     IdentExpr,
     IfStmt,
     IndexExpr,
+    IndirectCallExpr,
     IntLitExpr,
     LoopStmt,
     ReturnStmt,
     Stmt,
     StrLitExpr,
     StructLitExpr,
+    SwitchStmt,
     TypeNode,
     UnaryExpr,
     VarDeclStmt,
@@ -40,6 +42,7 @@ from .types import (
     BOOL,
     BoolType,
     FloatType,
+    FnPtrType,
     IntType,
     LaneType,
     MaskType,
@@ -84,9 +87,15 @@ class LocalSlot:
 
 
 class CodeGen:
-    def __init__(self, checked: CheckedProgram, faithful_loops: bool = True) -> None:
+    def __init__(
+        self,
+        checked: CheckedProgram,
+        faithful_loops: bool = True,
+        check_alias: bool = False,
+    ) -> None:
         self.checked = checked
         self.faithful_loops = faithful_loops
+        self.check_alias = check_alias
         self.lines: list[str] = []
         self.intrinsics: dict[str, str] = {}
         self.str_globals: list[tuple[str, bytes]] = []
@@ -192,12 +201,85 @@ class CodeGen:
     def _llvm_param_type(self, ty: LaneType) -> str:
         if isinstance(ty, PtrType):
             attrs = ["ptr"]
-            if not ty.is_alias:
+            if not ty.is_alias and not self.check_alias:
                 attrs.append("noalias")
             if ty.is_const:
                 attrs.append("readonly")
             return " ".join(attrs)
         return self._llvm_val_type(ty)
+
+    def _emit_alias_checks(self, sig: FnSig) -> None:
+        """Emit zero-false-positive runtime overlap checks for default-noalias pointer params."""
+        ptr_params: list[tuple[str, PtrType]] = [
+            (pname, pty) for pname, pty in sig.params if isinstance(pty, PtrType)
+        ]
+        if len(ptr_params) < 2:
+            return
+
+        pairs: list[tuple[str, PtrType, str, PtrType]] = []
+        for i in range(len(ptr_params)):
+            na, pa = ptr_params[i]
+            for j in range(i + 1, len(ptr_params)):
+                nb, pb = ptr_params[j]
+                # Only check pairs where at least one is mutable and at least one is noalias
+                if pa.is_const and pb.is_const:
+                    continue
+                if pa.is_alias and pb.is_alias:
+                    continue
+                pairs.append((na, pa, nb, pb))
+
+        if not pairs:
+            return
+
+        # Declare write/abort if not already declared as extern "C"
+        if "write" not in self.checked.fn_sigs:
+            self._declare_intrinsic("__lane_write", "declare i64 @write(i32, ptr, i64)")
+        if "abort" not in self.checked.fn_sigs:
+            self._declare_intrinsic("__lane_abort", "declare void @abort() noreturn")
+
+        for na, pa, nb, pb in pairs:
+            sa = max(1, pa.elem.size())
+            sb = max(1, pb.elem.size())
+            ia = self._fresh_reg("al.a")
+            ib = self._fresh_reg("al.b")
+            nza = self._fresh_reg("al.nza")
+            nzb = self._fresh_reg("al.nzb")
+            bnz = self._fresh_reg("al.bnz")
+            ea = self._fresh_reg("al.ea")
+            eb = self._fresh_reg("al.eb")
+            ov1 = self._fresh_reg("al.ov1")
+            ov2 = self._fresh_reg("al.ov2")
+            ov = self._fresh_reg("al.ov")
+            bad = self._fresh_reg("al.bad")
+            fail_lbl = self._fresh_label("alias.fail")
+            ok_lbl = self._fresh_label("alias.ok")
+
+            self._emit(f"{ia} = ptrtoint ptr %arg.{na} to i64")
+            self._emit(f"{ib} = ptrtoint ptr %arg.{nb} to i64")
+            self._emit(f"{nza} = icmp ne i64 {ia}, 0")
+            self._emit(f"{nzb} = icmp ne i64 {ib}, 0")
+            self._emit(f"{bnz} = and i1 {nza}, {nzb}")
+            self._emit(f"{ea} = add i64 {ia}, {sa}")
+            self._emit(f"{eb} = add i64 {ib}, {sb}")
+            self._emit(f"{ov1} = icmp ult i64 {ia}, {eb}")
+            self._emit(f"{ov2} = icmp ult i64 {ib}, {ea}")
+            self._emit(f"{ov} = and i1 {ov1}, {ov2}")
+            self._emit(f"{bad} = and i1 {bnz}, {ov}")
+            self._emit(f"br i1 {bad}, label %{fail_lbl}, label %{ok_lbl}")
+            self.terminated = True
+
+            self._emit_label(fail_lbl)
+            msg = f"lane alias check failed in fn '{sig.name}': noalias parameters '{na}' and '{nb}' overlap\n"
+            raw = msg.encode("utf-8")
+            gname = f"@.str.{self.str_counter}"
+            self.str_counter += 1
+            self.str_globals.append((gname, raw))
+            self._emit(f"call i64 @write(i32 2, ptr {gname}, i64 {len(raw)})")
+            self._emit("call void @abort()")
+            self._emit("unreachable")
+            self.terminated = True
+
+            self._emit_label(ok_lbl)
 
     def _gen_fn(self, fn: FnDecl) -> str:
         sig = self.checked.fn_sigs[fn.name]
@@ -235,6 +317,9 @@ class CodeGen:
             else:
                 self._emit(f"store {st_ty} %arg.{pname}, ptr {slot_reg}, align {pty.align()}")
             self.scopes[-1][pname] = LocalSlot(reg=slot_reg, ty=pty)
+
+        if self.check_alias:
+            self._emit_alias_checks(sig)
 
         self._gen_block(fn.body)
 
@@ -312,6 +397,39 @@ class CodeGen:
 
             if then_falls or else_falls or stmt.else_branch is None:
                 self._emit_label(end_lbl)
+        elif isinstance(stmt, SwitchStmt):
+            scrut_val = self._gen_expr(stmt.scrutinee)
+            scrut_ty = self.checked.expr_types[id(stmt.scrutinee)]
+            scrut_ir = self._llvm_val_type(scrut_ty)
+            end_lbl = self._fresh_label("sw.end")
+            default_lbl = end_lbl
+            arm_labels: list[tuple[list[int], str, BlockStmt]] = []
+            for case in stmt.cases:
+                if not case.values:
+                    default_lbl = self._fresh_label("sw.default")
+                    arm_labels.append(([], default_lbl, case.body))
+                else:
+                    lbl = self._fresh_label("sw.case")
+                    arm_labels.append((case.values, lbl, case.body))
+
+            jump_entries: list[str] = []
+            for vals, lbl, _ in arm_labels:
+                for v in vals:
+                    jump_entries.append(f"{scrut_ir} {v}, label %{lbl}")
+            entries_str = " ".join(jump_entries)
+            self._emit(f"switch {scrut_ir} {scrut_val}, label %{default_lbl} [ {entries_str} ]")
+            self.terminated = True
+
+            any_falls = default_lbl == end_lbl
+            for _, lbl, body in arm_labels:
+                self._emit_label(lbl)
+                self._gen_block(body)
+                if not self.terminated:
+                    self._emit(f"br label %{end_lbl}")
+                    self.terminated = True
+                    any_falls = True
+            if any_falls:
+                self._emit_label(end_lbl)
         elif isinstance(stmt, LoopStmt):
             head_lbl = self._fresh_label("loop.head")
             end_lbl = self._fresh_label("loop.end")
@@ -339,7 +457,7 @@ class CodeGen:
         elif isinstance(stmt, ReturnStmt):
             assert self.current_fn_sig is not None
             if stmt.musttail:
-                assert isinstance(stmt.value, CallExpr)
+                assert isinstance(stmt.value, (CallExpr, IndirectCallExpr))
                 self._gen_musttail_return(stmt.value)
             elif stmt.value is None:
                 self._emit("ret void")
@@ -354,7 +472,44 @@ class CodeGen:
         elif isinstance(stmt, ExprStmt):
             self._gen_expr(stmt.expr)
 
-    def _gen_musttail_return(self, call: CallExpr) -> None:
+    def _gen_musttail_return(self, call: CallExpr | IndirectCallExpr) -> None:
+        if isinstance(call, IndirectCallExpr):
+            fn_ptr = self._gen_expr(call.callee_expr)
+            fn_ty = self.checked.expr_types[id(call.callee_expr)]
+            assert isinstance(fn_ty, FnPtrType)
+            arg_parts = [
+                f"{self._llvm_val_type(pty)} {self._gen_expr(arg)}"
+                for pty, arg in zip(fn_ty.params, call.args)
+            ]
+            if isinstance(fn_ty.ret, VoidType):
+                self._emit(f"musttail call void {fn_ptr}({', '.join(arg_parts)})")
+                self._emit("ret void")
+            else:
+                res = self._fresh_reg("tail")
+                rty_ir = self._llvm_val_type(fn_ty.ret)
+                self._emit(f"{res} = musttail call {rty_ir} {fn_ptr}({', '.join(arg_parts)})")
+                self._emit(f"ret {rty_ir} {res}")
+            return
+
+        # Check if callee is a local function pointer variable
+        slot = self._try_lookup_slot(call.callee)
+        if slot is not None and isinstance(slot.ty, FnPtrType):
+            fn_ptr = self._load_from_ptr(slot.reg, slot.ty)
+            arg_parts = [
+                f"{self._llvm_val_type(pty)} {self._gen_expr(arg)}"
+                for pty, arg in zip(slot.ty.params, call.args)
+                if isinstance(arg, Expr)
+            ]
+            if isinstance(slot.ty.ret, VoidType):
+                self._emit(f"musttail call void {fn_ptr}({', '.join(arg_parts)})")
+                self._emit("ret void")
+            else:
+                res = self._fresh_reg("tail")
+                rty_ir = self._llvm_val_type(slot.ty.ret)
+                self._emit(f"{res} = musttail call {rty_ir} {fn_ptr}({', '.join(arg_parts)})")
+                self._emit(f"ret {rty_ir} {res}")
+            return
+
         sig = self.checked.fn_sigs[call.callee]
         cc_str = "fastcc " if sig.cc == "fast" else ""
         arg_parts = []
@@ -370,6 +525,12 @@ class CodeGen:
             rty_ir = self._llvm_val_type(sig.ret)
             self._emit(f"{res} = musttail call {cc_str}{rty_ir} @{sig.name}({', '.join(arg_parts)})")
             self._emit(f"ret {rty_ir} {res}")
+
+    def _try_lookup_slot(self, name: str) -> LocalSlot | None:
+        for scope in reversed(self.scopes):
+            if name in scope:
+                return scope[name]
+        return None
 
     def _store_to_ptr(self, ptr_reg: str, val: str, ty: LaneType, align: int | None = None, nontemporal: bool = False) -> None:
         al = align if align is not None else ty.align()
@@ -458,8 +619,12 @@ class CodeGen:
             self.str_globals.append((gname, raw))
             return gname
         if isinstance(expr, IdentExpr):
-            slot = self._lookup_slot(expr.name)
-            return self._load_from_ptr(slot.reg, slot.ty)
+            slot = self._try_lookup_slot(expr.name)
+            if slot is not None:
+                return self._load_from_ptr(slot.reg, slot.ty)
+            if expr.name in self.checked.fn_sigs:
+                return f"@{expr.name}"
+            raise KeyError(f"missing local slot or function for {expr.name}")
         if isinstance(expr, UnaryExpr):
             if expr.op == "&":
                 ptr, _ = self._gen_lvalue_ptr(expr.operand)
@@ -538,6 +703,21 @@ class CodeGen:
 
         if isinstance(expr, CallExpr):
             return self._gen_call(expr, ty)
+
+        if isinstance(expr, IndirectCallExpr):
+            fn_ptr = self._gen_expr(expr.callee_expr)
+            fn_ty = self.checked.expr_types[id(expr.callee_expr)]
+            assert isinstance(fn_ty, FnPtrType)
+            arg_parts = [
+                f"{self._llvm_val_type(pty)} {self._gen_expr(arg)}"
+                for pty, arg in zip(fn_ty.params, expr.args)
+            ]
+            if isinstance(fn_ty.ret, VoidType):
+                self._emit(f"call void {fn_ptr}({', '.join(arg_parts)})")
+                return ""
+            res = self._fresh_reg("icall")
+            self._emit(f"{res} = call {self._llvm_val_type(fn_ty.ret)} {fn_ptr}({', '.join(arg_parts)})")
+            return res
 
         raise ValueError(f"cannot codegen expr {expr}")
 
@@ -843,6 +1023,22 @@ class CodeGen:
             self._emit("unreachable")
             self.terminated = True
             return ""
+
+        # Local function pointer call
+        slot = self._try_lookup_slot(name)
+        if slot is not None and isinstance(slot.ty, FnPtrType):
+            fn_ptr = self._load_from_ptr(slot.reg, slot.ty)
+            arg_parts = [
+                f"{self._llvm_val_type(pty)} {self._gen_expr(arg)}"
+                for pty, arg in zip(slot.ty.params, expr.args)
+                if isinstance(arg, Expr)
+            ]
+            if isinstance(slot.ty.ret, VoidType):
+                self._emit(f"call void {fn_ptr}({', '.join(arg_parts)})")
+                return ""
+            res = self._fresh_reg("fcall")
+            self._emit(f"{res} = call {self._llvm_val_type(slot.ty.ret)} {fn_ptr}({', '.join(arg_parts)})")
+            return res
 
         # User / Extern function call
         sig = self.checked.fn_sigs[name]

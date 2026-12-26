@@ -1,0 +1,62 @@
+"""Multi-file module loader for Lane `import` statements."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from .ast_nodes import ExternFnDecl, FnDecl, Program, Span, StructDecl
+from .parser import parse_source
+
+
+class ImportError_(Exception):
+    def __init__(self, msg: str, span: Span | None = None) -> None:
+        prefix = f"{span}: " if span is not None else ""
+        super().__init__(f"{prefix}import error: {msg}")
+        self.msg = msg
+        self.span = span
+
+
+def load_program_from_file(entry_path: Path) -> Program:
+    """Recursively load entry_path and all transitively imported .lane modules."""
+    visited: set[Path] = set()
+    visiting: list[Path] = []
+    merged_structs: list[StructDecl] = []
+    merged_externs: list[ExternFnDecl] = []
+    seen_extern_names: set[str] = set()
+    merged_fns: list[FnDecl] = []
+
+    def visit(path: Path, import_span: Span | None = None) -> None:
+        resolved = path.resolve()
+        if resolved in visiting:
+            cycle = " -> ".join(p.name for p in visiting + [resolved])
+            raise ImportError_(f"circular import detected: {cycle}", import_span)
+        if resolved in visited:
+            return
+        if not resolved.exists():
+            raise ImportError_(f"imported file not found: {path}", import_span)
+
+        visiting.append(resolved)
+        source = resolved.read_text(encoding="utf-8")
+        prog = parse_source(source)
+
+        for imp in prog.imports:
+            target = (resolved.parent / imp.path)
+            visit(target, imp.span)
+
+        visiting.pop()
+        visited.add(resolved)
+
+        merged_structs.extend(prog.structs)
+        for ex in prog.extern_fns:
+            if ex.name not in seen_extern_names:
+                seen_extern_names.add(ex.name)
+                merged_externs.append(ex)
+        merged_fns.extend(prog.fns)
+
+    visit(entry_path)
+    return Program(
+        imports=[],
+        structs=merged_structs,
+        extern_fns=merged_externs,
+        fns=merged_fns,
+    )

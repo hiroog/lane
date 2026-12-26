@@ -41,7 +41,19 @@ class ArrayTypeNode(TypeNode):
     length: int
 
 
+@dataclass
+class FnPtrTypeNode(TypeNode):
+    param_types: list[TypeNode]
+    ret_type: TypeNode
+
+
 # --- Top-Level Declarations ---
+
+
+@dataclass
+class ImportDecl:
+    path: str
+    span: Span
 
 
 @dataclass
@@ -94,6 +106,7 @@ class ExternFnDecl:
 
 @dataclass
 class Program:
+    imports: list[ImportDecl] = field(default_factory=list)
     structs: list[StructDecl] = field(default_factory=list)
     extern_fns: list[ExternFnDecl] = field(default_factory=list)
     fns: list[FnDecl] = field(default_factory=list)
@@ -132,6 +145,19 @@ class IfStmt(Stmt):
     branch_hint: Optional[str]  # "likely", "unlikely", or None
     then_block: BlockStmt
     else_branch: Optional[Stmt]  # BlockStmt or IfStmt or None
+
+
+@dataclass
+class SwitchCase:
+    values: list[int]  # empty list means `default`
+    body: BlockStmt
+    span: Span
+
+
+@dataclass
+class SwitchStmt(Stmt):
+    scrutinee: Expr
+    cases: list[SwitchCase]
 
 
 @dataclass
@@ -210,6 +236,12 @@ class BinaryExpr(Expr):
 class CallExpr(Expr):
     callee: str
     args: list[Expr | TypeNode]
+
+
+@dataclass
+class IndirectCallExpr(Expr):
+    callee_expr: Expr
+    args: list[Expr]
 
 
 @dataclass

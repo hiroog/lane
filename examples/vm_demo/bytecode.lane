@@ -1,0 +1,37 @@
+// Shared VM state and switch-based bytecode interpreter
+// Opcodes: 0=HALT, 1=ADD(imm), 2=SUB(imm), 3=MUL(imm), 4=XOR(imm)
+
+struct align(64) VmState {
+    code: *const u8,
+    table: *const fn(*VmState, u64, i64) -> i64,
+}
+
+@inline(never)
+fn vm_run_switch(code: *const u8, init_acc: i64) -> i64 {
+    var pc: u64 = 0;
+    var acc: i64 = init_acc;
+    loop {
+        let op: u8 = code[pc];
+        switch op {
+            case 0: { return acc; }
+            case 1: {
+                acc = acc + cast(code[pc + 1], i64);
+                pc = pc + 2;
+            }
+            case 2: {
+                acc = acc - cast(code[pc + 1], i64);
+                pc = pc + 2;
+            }
+            case 3: {
+                acc = acc * cast(code[pc + 1], i64);
+                pc = pc + 2;
+            }
+            case 4: {
+                acc = acc ^ cast(code[pc + 1], i64);
+                pc = pc + 2;
+            }
+            default: { unreachable(); }
+        }
+    }
+    return acc;
+}

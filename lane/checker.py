@@ -20,9 +20,11 @@ from .ast_nodes import (
     FieldExpr,
     FloatLitExpr,
     FnDecl,
+    FnPtrTypeNode,
     IdentExpr,
     IfStmt,
     IndexExpr,
+    IndirectCallExpr,
     IntLitExpr,
     LoopStmt,
     NamedTypeNode,
@@ -33,6 +35,7 @@ from .ast_nodes import (
     Stmt,
     StrLitExpr,
     StructLitExpr,
+    SwitchStmt,
     TypeNode,
     UnaryExpr,
     VarDeclStmt,
@@ -44,6 +47,7 @@ from .types import (
     F32,
     F64,
     FloatType,
+    FnPtrType,
     I32,
     I64,
     IntType,
@@ -128,15 +132,17 @@ class Checker:
             if sd.align is not None and (sd.align <= 0 or (sd.align & (sd.align - 1)) != 0):
                 raise TypeError_(f"struct alignment must be a power of 2, got {sd.align}", sd.span)
             decl_map[sd.name] = sd
+            self.structs[sd.name] = StructType(name=sd.name)
 
         visiting: set[str] = set()
 
         def resolve_one(name: str) -> StructType:
-            if name in self.structs:
-                return self.structs[name]
+            st = self.structs[name]
+            if st.resolved:
+                return st
             sd = decl_map[name]
             if name in visiting:
-                raise TypeError_(f"cyclic struct definition involving '{name}'", sd.span)
+                raise TypeError_(f"cyclic struct value definition involving '{name}'", sd.span)
             visiting.add(name)
             raw_fields: list[tuple[str, LaneType]] = []
             seen: set[str] = set()
@@ -144,14 +150,17 @@ class Checker:
                 if f.name in seen:
                     raise TypeError_(f"duplicate field '{f.name}' in struct '{name}'", f.span)
                 seen.add(f.name)
-                fty = self._resolve_type(f.type_node, struct_resolver=resolve_one, decl_map=decl_map)
+                fty = self._resolve_type(
+                    f.type_node,
+                    struct_resolver=resolve_one,
+                    decl_map=decl_map,
+                    by_value=True,
+                )
                 if isinstance(fty, VoidType):
                     raise TypeError_(f"field '{f.name}' cannot have type void", f.span)
                 raw_fields.append((f.name, fty))
             visiting.remove(name)
-            st = compute_struct_layout(name, raw_fields, sd.align)
-            self.structs[name] = st
-            return st
+            return compute_struct_layout(name, raw_fields, sd.align, target=st)
 
         for sd in self.program.structs:
             resolve_one(sd.name)
@@ -161,27 +170,38 @@ class Checker:
         node: TypeNode,
         struct_resolver=None,
         decl_map=None,
+        by_value: bool = False,
     ) -> LaneType:
         ty: LaneType
         if isinstance(node, NamedTypeNode):
             if node.name in PRIMITIVE_TYPES:
                 ty = PRIMITIVE_TYPES[node.name]
             elif node.name in self.structs:
-                ty = self.structs[node.name]
-            elif decl_map is not None and node.name in decl_map:
-                ty = struct_resolver(node.name)
+                st = self.structs[node.name]
+                if by_value and struct_resolver is not None and not st.resolved:
+                    ty = struct_resolver(node.name)
+                else:
+                    ty = st
             else:
                 raise TypeError_(f"unknown type '{node.name}'", node.span)
         elif isinstance(node, PtrTypeNode):
-            elem = self._resolve_type(node.elem, struct_resolver, decl_map)
+            # Pointee type does not require by-value layout resolution (allows self-referential pointers)
+            elem = self._resolve_type(node.elem, struct_resolver, decl_map, by_value=False)
             ty = PtrType(elem=elem, is_const=node.is_const, is_alias=node.is_alias)
         elif isinstance(node, ArrayTypeNode):
             if node.length <= 0:
                 raise TypeError_(f"array length must be > 0, got {node.length}", node.span)
-            elem = self._resolve_type(node.elem, struct_resolver, decl_map)
+            elem = self._resolve_type(node.elem, struct_resolver, decl_map, by_value=by_value)
             if isinstance(elem, VoidType):
                 raise TypeError_("array element cannot be void", node.span)
             ty = ArrayType(elem=elem, length=node.length)
+        elif isinstance(node, FnPtrTypeNode):
+            ptys = tuple(self._resolve_type(p, struct_resolver, decl_map, by_value=False) for p in node.param_types)
+            for pty in ptys:
+                if isinstance(pty, VoidType):
+                    raise TypeError_("function pointer parameter cannot be void", node.span)
+            rty = self._resolve_type(node.ret_type, struct_resolver, decl_map, by_value=False)
+            ty = FnPtrType(params=ptys, ret=rty)
         else:
             raise TypeError_(f"unsupported type node {node}", node.span)
         self.type_node_types[id(node)] = ty
@@ -307,6 +327,23 @@ class Checker:
             self._check_block(stmt.then_block)
             if stmt.else_branch is not None:
                 self._check_stmt(stmt.else_branch)
+        elif isinstance(stmt, SwitchStmt):
+            sty = self._check_expr(stmt.scrutinee)
+            if not isinstance(sty, IntType):
+                raise TypeError_(f"switch scrutinee must be integer, got {sty.pretty()}", stmt.scrutinee.span)
+            seen_vals: set[int] = set()
+            seen_default = False
+            for case in stmt.cases:
+                if not case.values:
+                    if seen_default:
+                        raise TypeError_("duplicate default arm in switch", case.span)
+                    seen_default = True
+                else:
+                    for v in case.values:
+                        if v in seen_vals:
+                            raise TypeError_(f"duplicate case value {v} in switch", case.span)
+                        seen_vals.add(v)
+                self._check_block(case.body)
         elif isinstance(stmt, LoopStmt):
             self.loop_depth += 1
             self._check_block(stmt.body)
@@ -318,8 +355,8 @@ class Checker:
             assert self.current_fn is not None
             expected_ret = self.current_fn.ret
             if stmt.musttail:
-                if not isinstance(stmt.value, CallExpr):
-                    raise TypeError_("musttail return requires a direct function call", stmt.span)
+                if not isinstance(stmt.value, (CallExpr, IndirectCallExpr)):
+                    raise TypeError_("musttail return requires a direct or indirect function call", stmt.span)
             if stmt.value is None:
                 if not isinstance(expected_ret, VoidType):
                     raise TypeError_(
@@ -410,7 +447,18 @@ class Checker:
         if isinstance(expr, StrLitExpr):
             return PtrType(elem=U8, is_const=True, is_alias=False)
         if isinstance(expr, IdentExpr):
-            return self._lookup_var(expr.name, expr.span).ty
+            for scope in reversed(self.scopes):
+                if expr.name in scope:
+                    return scope[expr.name].ty
+            if expr.name in self.fn_sigs:
+                sig = self.fn_sigs[expr.name]
+                if sig.cc != "c":
+                    raise TypeError_(
+                        f"cannot take function pointer to @cc({sig.cc}) function '{expr.name}' (only C ABI fn pointers supported)",
+                        expr.span,
+                    )
+                return FnPtrType(params=tuple(pty for _, pty in sig.params), ret=sig.ret)
+            raise TypeError_(f"undefined variable or function '{expr.name}'", expr.span)
 
         if isinstance(expr, UnaryExpr):
             if expr.op == "&":
@@ -543,7 +591,28 @@ class Checker:
         if isinstance(expr, CallExpr):
             return self._check_call(expr, expected=expected)
 
+        if isinstance(expr, IndirectCallExpr):
+            return self._check_indirect_call(expr)
+
         raise TypeError_(f"unhandled expression {expr}", expr.span)
+
+    def _check_indirect_call(self, expr: IndirectCallExpr) -> LaneType:
+        cty = self._check_expr(expr.callee_expr)
+        if not isinstance(cty, FnPtrType):
+            raise TypeError_(f"cannot call non-function type {cty.pretty()}", expr.span)
+        if len(expr.args) != len(cty.params):
+            raise TypeError_(
+                f"function pointer expects {len(cty.params)} arguments, got {len(expr.args)}",
+                expr.span,
+            )
+        for pty, arg in zip(cty.params, expr.args):
+            aty = self._check_expr(arg, expected=pty)
+            if not self._types_compatible_for_assign(pty, aty):
+                raise TypeError_(
+                    f"argument type mismatch in indirect call: expected {pty.pretty()}, got {aty.pretty()}",
+                    arg.span,
+                )
+        return cty.ret
 
     def _check_call(self, expr: CallExpr, expected: Optional[LaneType]) -> LaneType:
         name = expr.callee
@@ -744,6 +813,28 @@ class Checker:
             if len(expr.args) != 0:
                 raise TypeError_("unreachable takes no arguments", expr.span)
             return VOID
+
+        # --- Local function pointer variable call ---
+        for scope in reversed(self.scopes):
+            if name in scope:
+                vty = scope[name].ty
+                if not isinstance(vty, FnPtrType):
+                    raise TypeError_(f"cannot call variable '{name}' of non-function type {vty.pretty()}", expr.span)
+                if len(expr.args) != len(vty.params):
+                    raise TypeError_(
+                        f"function pointer '{name}' expects {len(vty.params)} arguments, got {len(expr.args)}",
+                        expr.span,
+                    )
+                for pty, arg in zip(vty.params, expr.args):
+                    if not isinstance(arg, Expr):
+                        raise TypeError_("unexpected type argument in function pointer call", expr.span)
+                    aty = self._check_expr(arg, expected=pty)
+                    if not self._types_compatible_for_assign(pty, aty):
+                        raise TypeError_(
+                            f"argument type mismatch in call to '{name}': expected {pty.pretty()}, got {aty.pretty()}",
+                            arg.span,
+                        )
+                return vty.ret
 
         # --- User / Extern Functions ---
         sig = self.fn_sigs.get(name)

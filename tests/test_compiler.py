@@ -253,6 +253,217 @@ class LaneCompilerTests(unittest.TestCase):
         res = self._compile_and_run(src)
         self.assertEqual(res.stdout.strip(), "37 1 0 2.0 40.0")
 
+    def test_v03_switch_dispatch_and_duplicate_case_rejected(self) -> None:
+        src = """
+        extern "C" fn printf(fmt: *const u8, a: i32, b: i32, c: i32, d: i32) -> i32;
+
+        @inline(never)
+        fn classify(x: i32) -> i32 {
+            var out: i32 = 0;
+            switch x {
+                case -1: { out = 100; }
+                case 0: { out = 10; }
+                case 1, 2: { out = 20; }
+                default: { out = 999; }
+            }
+            return out;
+        }
+
+        fn main() -> i32 {
+            printf("%d %d %d %d\\n", classify(-1), classify(0), classify(2), classify(42));
+            return 0;
+        }
+        """
+        res = self._compile_and_run(src)
+        self.assertEqual(res.stdout.strip(), "100 10 20 999")
+
+        bad_src = """
+        fn bad(x: i32) -> i32 {
+            switch x {
+                case 1: { return 1; }
+                case 1: { return 2; }
+                default: { return 0; }
+            }
+        }
+        """
+        with self.assertRaises(TypeError_):
+            compile_source(bad_src)
+
+    def test_v03_fn_pointers_and_musttail_dispatch_table(self) -> None:
+        src = """
+        extern "C" fn printf(fmt: *const u8, a: i64, b: i32) -> i32;
+
+        fn add_i32(a: i32, b: i32) -> i32 { return a + b; }
+        fn mul_i32(a: i32, b: i32) -> i32 { return a * b; }
+
+        fn apply(op: fn(i32, i32) -> i32, x: i32, y: i32) -> i32 {
+            return op(x, y);
+        }
+
+        // Bytecode VM using indirect musttail dispatch table!
+        // Opcodes: 0=HALT, 1=ADD(imm), 2=MUL(imm)
+        struct Vm {
+            code: *const u8,
+            table: *const fn(*Vm, u64, i64) -> i64,
+        }
+
+        @inline(never)
+        fn op_halt(vm: *Vm, pc: u64, acc: i64) -> i64 {
+            return acc;
+        }
+
+        @inline(never)
+        fn op_add(vm: *Vm, pc: u64, acc: i64) -> i64 {
+            let imm: i64 = cast(vm.code[pc + 1], i64);
+            let next_pc: u64 = pc + 2;
+            let next_op: u64 = cast(vm.code[next_pc], u64);
+            musttail return vm.table[next_op](vm, next_pc, acc + imm);
+        }
+
+        @inline(never)
+        fn op_mul(vm: *Vm, pc: u64, acc: i64) -> i64 {
+            let imm: i64 = cast(vm.code[pc + 1], i64);
+            let next_pc: u64 = pc + 2;
+            let next_op: u64 = cast(vm.code[next_pc], u64);
+            musttail return vm.table[next_op](vm, next_pc, acc * imm);
+        }
+
+        fn main() -> i32 {
+            var tbl: [fn(*Vm, u64, i64) -> i64; 3];
+            tbl[0] = op_halt;
+            tbl[1] = op_add;
+            tbl[2] = op_mul;
+
+            // Program: ((0 + 5) * 4) + 7 = 27
+            var prog: [u8; 7];
+            prog[0] = 1; prog[1] = 5;
+            prog[2] = 2; prog[3] = 4;
+            prog[4] = 1; prog[5] = 7;
+            prog[6] = 0;
+
+            var vm: Vm = Vm { code: &prog[0], table: &tbl[0] };
+            let first_op: u64 = cast(prog[0], u64);
+            let vm_res: i64 = tbl[first_op](&vm, 0, 0);
+            let fn_res: i32 = apply(add_i32, 10, apply(mul_i32, 3, 4));
+            printf("%lld %d\\n", vm_res, fn_res);
+            return 0;
+        }
+        """
+        res = self._compile_and_run(src)
+        self.assertEqual(res.stdout.strip(), "27 22")
+
+    def test_v03_multifile_import_diamond_and_cycle_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "common.lane").write_text(
+                "struct Vec2 { x: f32, y: f32 }\n"
+                "fn dot2(a: Vec2, b: Vec2) -> f32 { return a.x * b.x + a.y * b.y; }\n",
+                encoding="utf-8",
+            )
+            (d / "a.lane").write_text(
+                'import "common.lane";\n'
+                "fn make_a() -> Vec2 { return Vec2 { x: 3.0, y: 4.0 }; }\n",
+                encoding="utf-8",
+            )
+            (d / "b.lane").write_text(
+                'import "common.lane";\n'
+                "fn make_b() -> Vec2 { return Vec2 { x: 2.0, y: 5.0 }; }\n",
+                encoding="utf-8",
+            )
+            (d / "main.lane").write_text(
+                'import "a.lane";\n'
+                'import "b.lane";\n'
+                'extern "C" fn printf(fmt: *const u8, v: f64) -> i32;\n'
+                "fn main() -> i32 {\n"
+                "    let r: f32 = dot2(make_a(), make_b());\n"
+                '    printf("%.1f\\n", cast(r, f64));\n'
+                "    return 0;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [str(LANE_BIN), "run", str(d / "main.lane")],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            # 3*2 + 4*5 = 26.0
+            self.assertEqual(proc.stdout.strip(), "26.0")
+
+            # Cycle detection
+            (d / "c1.lane").write_text('import "c2.lane";\n', encoding="utf-8")
+            (d / "c2.lane").write_text('import "c1.lane";\n', encoding="utf-8")
+            bad = subprocess.run(
+                [str(LANE_BIN), "check", str(d / "c1.lane")],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("circular import", bad.stderr)
+
+    def test_v03_check_alias_catches_overlap_and_allows_valid_calls(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            # 1. Valid calls: distinct ptrs, explicit *alias, and two *const ptrs
+            ok_file = d / "ok.lane"
+            ok_file.write_text(
+                """
+                @inline(never)
+                fn add_noalias(dst: *f32, src: *const f32) -> void {
+                    *dst = *dst + *src;
+                }
+                @inline(never)
+                fn add_alias(dst: *alias f32, src: *const alias f32) -> void {
+                    *dst = *dst + *src;
+                }
+                @inline(never)
+                fn read_both(a: *const f32, b: *const f32) -> f32 {
+                    return *a + *b;
+                }
+                fn main() -> i32 {
+                    var x: f32 = 1.0;
+                    var y: f32 = 2.0;
+                    add_noalias(&x, &y);
+                    add_alias(&x, &x);
+                    let r: f32 = read_both(&x, &x);
+                    if r > 11.0 { return 0; }
+                    return 1;
+                }
+                """,
+                encoding="utf-8",
+            )
+            ok_proc = subprocess.run(
+                [str(LANE_BIN), "run", "--check-alias", str(ok_file)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(ok_proc.returncode, 0, ok_proc.stderr)
+
+            # 2. Invalid call: passing &x twice to default-noalias (mutable + const)
+            bad_file = d / "bad.lane"
+            bad_file.write_text(
+                """
+                @inline(never)
+                fn add_noalias(dst: *f32, src: *const f32) -> void {
+                    *dst = *dst + *src;
+                }
+                fn main() -> i32 {
+                    var x: f32 = 1.0;
+                    add_noalias(&x, &x);
+                    return 0;
+                }
+                """,
+                encoding="utf-8",
+            )
+            bad_proc = subprocess.run(
+                [str(LANE_BIN), "run", "--check-alias", str(bad_file)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad_proc.returncode, 0)
+            self.assertIn("lane alias check failed in fn 'add_noalias'", bad_proc.stderr)
+            self.assertIn("'dst' and 'src' overlap", bad_proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
