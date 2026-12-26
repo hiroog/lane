@@ -111,3 +111,9 @@ fn integrate_x(px: *f32, vx: *const f32, count: u64, dt: f32) -> void {
   - `examples/vm_bench/` — バイトコードVM `switch` vs `musttail`
   - `examples/vm_demo/` — `import` を使ったマルチファイル構成デモ
 - `tests/` — エンドツーエンド自動テストスイート
+
+---
+
+## ライセンス
+
+[MIT License](LICENSE) © 2026 Hiroyuki Ogasawara
