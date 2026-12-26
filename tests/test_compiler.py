@@ -929,6 +929,96 @@ fn main() -> i32 {
         with self.assertRaises(TypeError_):
             compile_source(bad)
 
+    def test_v05_multitarget_aarch64_neon_and_wasm_simd128(self) -> None:
+        src = """
+@fastmath
+@inline(never)
+fn portable_kernel4(px: *f32, vx: *const f32, out: *f32, count: u64, dt: f32) -> u64 {
+    let dt4: f32x4 = splat(f32x4, dt);
+    let zero4: f32x4 = splat(f32x4, 0.0);
+    let one4: f32x4 = splat(f32x4, 1.0);
+    var out_cnt: u64 = 0;
+    var i: u64 = 0;
+    loop {
+        if @unlikely(i >= count) { break; }
+        let p: f32x4 = load_aligned(f32x4, ptr_add(px, i));
+        let v: f32x4 = load_aligned(f32x4, ptr_add(vx, i));
+        let np: f32x4 = fma(v, dt4, p);
+        let pos: mask4 = np > zero4;
+        let norm: f32x4 = select(pos, one4 / sqrt(max(np, one4)), zero4);
+        store_aligned(ptr_add(px, i), norm);
+        compress_store(ptr_add(out, out_cnt), norm, pos);
+        out_cnt = out_cnt + cast(popcnt(bitmask(pos)), u64);
+        i = i + 4;
+    }
+    return out_cnt;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            src_path = Path(td) / "portable.lane"
+            src_path.write_text(src, encoding="utf-8")
+
+            # 1. ARM64 NEON (aarch64-unknown-linux-gnu)
+            arm_s = Path(td) / "portable_arm64.s"
+            arm_proc = self._run_lane(
+                "build",
+                str(src_path),
+                "--emit-asm",
+                "--target=aarch64-unknown-linux-gnu",
+                "-o",
+                str(arm_s),
+                "--report=json",
+                check=True,
+            )
+            arm_asm = arm_s.read_text(encoding="utf-8")
+            self.assertIn("fmla", arm_asm)
+            self.assertTrue("bsl" in arm_asm or "bit" in arm_asm or "bif" in arm_asm)
+            arm_rep = json.loads(arm_proc.stdout)
+            arm_fn = [f for f in arm_rep["functions"] if f["name"] == "portable_kernel4"][0]
+            self.assertGreater(arm_fn["codegen"]["simd_instruction_count"], 5)
+            self.assertGreater(arm_fn["codegen"]["fma_instruction_count"], 0)
+
+            # 2. WebAssembly SIMD128 + Relaxed SIMD (wasm32-unknown-unknown)
+            wasm_s = Path(td) / "portable_wasm.s"
+            wasm_proc = self._run_lane(
+                "build",
+                str(src_path),
+                "--emit-asm",
+                "--target=wasm32-unknown-unknown",
+                "-o",
+                str(wasm_s),
+                "--report=json",
+                check=True,
+            )
+            wasm_asm = wasm_s.read_text(encoding="utf-8")
+            self.assertIn("v128.load", wasm_asm)
+            self.assertIn("v128.store", wasm_asm)
+            self.assertIn("f32x4.sqrt", wasm_asm)
+            self.assertIn("i32x4.bitmask", wasm_asm)
+            wasm_rep = json.loads(wasm_proc.stdout)
+            wasm_fn = [f for f in wasm_rep["functions"] if f["name"] == "portable_kernel4"][0]
+            self.assertGreater(wasm_fn["codegen"]["simd_instruction_count"], 5)
+
+            # 3. x86_64 AVX-512 (x86_64-unknown-linux-gnu + znver4)
+            x86_s = Path(td) / "portable_x86.s"
+            x86_proc = self._run_lane(
+                "build",
+                str(src_path),
+                "--emit-asm",
+                "--target=x86_64-unknown-linux-gnu",
+                "--march=znver4",
+                "-o",
+                str(x86_s),
+                "--report=json",
+                check=True,
+            )
+            x86_asm = x86_s.read_text(encoding="utf-8")
+            self.assertIn("vcompressps", x86_asm)
+            x86_rep = json.loads(x86_proc.stdout)
+            x86_fn = [f for f in x86_rep["functions"] if f["name"] == "portable_kernel4"][0]
+            self.assertGreater(x86_fn["codegen"]["simd_instruction_count"], 5)
+            self.assertGreater(x86_fn["codegen"]["fma_instruction_count"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

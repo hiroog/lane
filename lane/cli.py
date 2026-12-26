@@ -136,10 +136,14 @@ def invoke_clang(
 ) -> float:
     t0 = time.perf_counter()
     effective_target = target_triple or host_target_triple()
+    target_lower = effective_target.lower()
+    is_wasm = target_lower.startswith("wasm")
     cmd = [find_clang(), "-x", "ir", "-", f"-{opt}", "-Wno-override-module"]
     if target_triple:
         cmd.append(f"--target={target_triple}")
-    if march:
+    if is_wasm:
+        cmd += ["-msimd128", "-mrelaxed-simd"]
+    elif march and not (target_triple and march == "native"):
         cmd.append(f"-march={march}")
     if mode == "asm":
         cmd += ["-S", "-o", str(output_path)]
@@ -147,14 +151,14 @@ def invoke_clang(
         cmd += ["-c", "-o", str(output_path)]
     elif mode == "exe":
         cmd += ["-o", str(output_path)]
-        is_windows_msvc = "windows-msvc" in effective_target.lower() or (
-            platform.system() == "Windows" and "mingw" not in effective_target.lower()
+        is_windows_msvc = "windows-msvc" in target_lower or (
+            platform.system() == "Windows" and not target_triple and "mingw" not in target_lower
         )
         if is_windows_msvc:
             for lib_dir in find_windows_msvc_lib_dirs():
                 cmd.append(f"-Wl,/libpath:{lib_dir}")
             cmd += ["-llegacy_stdio_definitions"]
-        else:
+        elif not is_wasm:
             cmd += ["-lm", "-pthread"]
         for lib in link_libs or []:
             cmd.append(f"-l{lib}")
