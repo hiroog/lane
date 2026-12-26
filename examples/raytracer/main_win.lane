@@ -1,0 +1,158 @@
+// 100% Pure-Lane 3D Raytracer Entry Point for Native Windows (Win32 CreateThread + QPC!)
+// Shares 100% of scene.lane, intersect.lane, and render.lane with Linux/WSL2/macOS!
+import "scene.lane";
+import "render.lane";
+
+extern "C" fn QueryPerformanceCounter(out: *i64) -> i32;
+extern "C" fn QueryPerformanceFrequency(out: *i64) -> i32;
+extern "C" fn GetActiveProcessorCount(group: u16) -> u32;
+extern "C" fn CreateThread(
+    attr: *const u8,
+    stack_size: u64,
+    start: fn(*u8) -> u32,
+    arg: *u8,
+    flags: u32,
+    tid_out: *u32,
+) -> *u8;
+extern "C" fn WaitForSingleObject(handle: *u8, ms: u32) -> u32;
+extern "C" fn CloseHandle(handle: *u8) -> i32;
+extern "C" fn fopen(path: *const u8, mode: *const u8) -> *u8;
+extern "C" fn fprintf(stream: *u8, fmt: *const u8, ...) -> i32;
+extern "C" fn fwrite(ptr: *const u8, size: u64, nmemb: u64, stream: *u8) -> u64;
+extern "C" fn fclose(stream: *u8) -> i32;
+extern "C" fn printf(fmt: *const u8, ...) -> i32;
+
+fn now_ms(inv_freq_ms: f64) -> f64 {
+    var cnt: i64 = 0;
+    QueryPerformanceCounter(&cnt);
+    return cast(cnt, f64) * inv_freq_ms;
+}
+
+fn fnv1a_hash(buf: *const u8, n: u64) -> u64 {
+    var h: u64 = 1469598103934665603;
+    var i: u64 = 0;
+    loop {
+        if i >= n { break; }
+        h = (h ^ cast(buf[i], u64)) * 1099511628211;
+        i = i + 1;
+    }
+    return h;
+}
+
+fn win32_worker(arg: *u8) -> u32 {
+    render_worker_run(cast(arg, *RenderJob));
+    return 0;
+}
+
+@inline(never)
+fn render_frame_mt_win(
+    s: *const Scene,
+    width: u64,
+    height: u64,
+    fb: *u8,
+    num_threads: u64,
+) -> void {
+    var pcache: PrimaryCache;
+    primary_cache_build(s, 0.0, 3.2, -9.2, &pcache);
+
+    var counter: AtomicRowCounter = AtomicRowCounter { next_row: 0 };
+    var job: RenderJob = RenderJob {
+        counter: &counter,
+        scene: s,
+        pcache: &pcache,
+        fb: fb,
+        width: width,
+        height: height,
+        strip_rows: 4,
+    };
+
+    var threads: u64 = num_threads;
+    if threads < 1 { threads = 1; }
+    if threads > 32 { threads = 32; }
+
+    var handles: [*u8; 32];
+    let null_attr: *const u8 = cast(0, *const u8);
+    let null_u32: *u32 = cast(0, *u32);
+    let worker_count: u64 = threads - 1;
+
+    fence(release);
+
+    var t: u64 = 0;
+    loop {
+        if t >= worker_count { break; }
+        handles[t] = CreateThread(null_attr, 0, win32_worker, cast(&job, *u8), 0, null_u32);
+        t = t + 1;
+    }
+
+    // Main thread participates as a worker too
+    render_worker_run(&job);
+
+    t = 0;
+    loop {
+        if t >= worker_count { break; }
+        WaitForSingleObject(handles[t], 4294967295);
+        CloseHandle(handles[t]);
+        t = t + 1;
+    }
+}
+
+fn main() -> i32 {
+    var freq: i64 = 1;
+    QueryPerformanceFrequency(&freq);
+    let inv_freq_ms: f64 = 1000.0 / cast(freq, f64);
+
+    let width: u64 = 1280;
+    let height: u64 = 720;
+    let fb_size: u64 = width * height * 3;
+    let ncpus_raw: u32 = GetActiveProcessorCount(65535); // ALL_PROCESSOR_GROUPS = 0xFFFF
+    let ncpus: u64 = select(ncpus_raw > 1, cast(ncpus_raw, u64), 1);
+
+    var scene: Scene = scene_create();
+    let fb_st: *u8 = alloc_aligned64(fb_size);
+    let fb_mt: *u8 = alloc_aligned64(fb_size);
+
+    // 1. Single-threaded benchmark (best of 3)
+    var best_st: f64 = 1.0e30;
+    var r: i32 = 0;
+    loop {
+        if r >= 3 { break; }
+        let t0: f64 = now_ms(inv_freq_ms);
+        render_frame(&scene, width, height, fb_st);
+        let dt: f64 = now_ms(inv_freq_ms) - t0;
+        if dt < best_st { best_st = dt; }
+        r = r + 1;
+    }
+    let hash_st: u64 = fnv1a_hash(fb_st, fb_size);
+
+    // 2. Multicore lock-free work-stealing benchmark (best of 5)
+    render_frame_mt_win(&scene, width, height, fb_mt, ncpus); // warmup
+    var best_mt: f64 = 1.0e30;
+    r = 0;
+    loop {
+        if r >= 5 { break; }
+        let t0: f64 = now_ms(inv_freq_ms);
+        render_frame_mt_win(&scene, width, height, fb_mt, ncpus);
+        let dt: f64 = now_ms(inv_freq_ms) - t0;
+        if dt < best_mt { best_mt = dt; }
+        r = r + 1;
+    }
+    let hash_mt: u64 = fnv1a_hash(fb_mt, fb_size);
+
+    printf("Lane Win32 (1T AVX-512)  : %llux%llu (4xAA, 64 spheres, 4b) -> %6.2f ms (%5.2f FPS)\n",
+           width, height, best_st, 1000.0 / best_st);
+    printf("Lane Win32 (%lluT AVX-512) : %llux%llu (4xAA, 64 spheres, 4b) -> %6.2f ms (%5.2f FPS)  [scaling=%.2fx, bit_exact=%d]\n",
+           ncpus, width, height, best_mt, 1000.0 / best_mt, best_st / best_mt, select(hash_st == hash_mt, 1, 0));
+
+    // Write binary PPM (P6)
+    let fp: *u8 = fopen("examples/raytracer/render_lane_win.ppm", "wb");
+    if cast(fp, uptr) != 0 {
+        fprintf(fp, "P6\n%llu %llu\n255\n", width, height);
+        fwrite(fb_mt, 1, fb_size, fp);
+        fclose(fp);
+    }
+
+    free_aligned64(fb_st);
+    free_aligned64(fb_mt);
+    scene_destroy(&scene);
+    return select(hash_st == hash_mt, 0, 1);
+}

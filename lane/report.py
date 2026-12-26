@@ -90,7 +90,10 @@ def parse_x86_asm_functions(asm_text: str) -> dict[str, dict[str, Any]]:
             continue
         if not in_text:
             continue
-        if stripped.startswith(".size") or stripped.startswith(".Lfunc_end"):
+        if (
+            stripped.startswith((".size", ".Lfunc_end", ".seh_endproc", ".def"))
+            or "# -- End function" in stripped
+        ):
             finalize()
             continue
         if not raw.startswith(("\t", " ")):
@@ -101,7 +104,7 @@ def parse_x86_asm_functions(asm_text: str) -> dict[str, dict[str, Any]]:
                 asm_lines = []
                 continue
         if current_fn is not None:
-            if stripped.startswith((".cfi_", ".p2align", ".globl", ".type")):
+            if stripped.startswith((".cfi_", ".seh_", ".p2align", ".globl", ".type", ".def", ".scl", ".endef", ".cv_")):
                 continue
             asm_lines.append(raw)
 

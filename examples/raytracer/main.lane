@@ -9,11 +9,72 @@ struct Timespec {
 
 extern "C" fn clock_gettime(clk_id: i32, tp: *Timespec) -> i32;
 extern "C" fn sysconf(name: i32) -> i64;
+extern "C" fn pthread_create(
+    thread: *u64,
+    attr: *const u8,
+    start: fn(*u8) -> *u8,
+    arg: *u8,
+) -> i32;
+extern "C" fn pthread_join(thread: u64, retval: *u8) -> i32;
 extern "C" fn fopen(path: *const u8, mode: *const u8) -> *u8;
 extern "C" fn fprintf(stream: *u8, fmt: *const u8, ...) -> i32;
 extern "C" fn fwrite(ptr: *const u8, size: u64, nmemb: u64, stream: *u8) -> u64;
 extern "C" fn fclose(stream: *u8) -> i32;
 extern "C" fn printf(fmt: *const u8, ...) -> i32;
+
+fn posix_worker(arg: *u8) -> *u8 {
+    render_worker_run(cast(arg, *RenderJob));
+    return cast(0, *u8);
+}
+
+@inline(never)
+fn render_frame_mt(
+    s: *const Scene,
+    width: u64,
+    height: u64,
+    fb: *u8,
+    num_threads: u64,
+) -> void {
+    var pcache: PrimaryCache;
+    primary_cache_build(s, 0.0, 3.2, -9.2, &pcache);
+
+    var counter: AtomicRowCounter = AtomicRowCounter { next_row: 0 };
+    var job: RenderJob = RenderJob {
+        counter: &counter,
+        scene: s,
+        pcache: &pcache,
+        fb: fb,
+        width: width,
+        height: height,
+        strip_rows: 4,
+    };
+
+    var threads: u64 = num_threads;
+    if threads < 1 { threads = 1; }
+    if threads > 32 { threads = 32; }
+
+    var tids: [u64; 32];
+    let null_attr: *const u8 = cast(0, *const u8);
+    let worker_count: u64 = threads - 1;
+
+    fence(release);
+
+    var t: u64 = 0;
+    loop {
+        if t >= worker_count { break; }
+        pthread_create(&tids[t], null_attr, posix_worker, cast(&job, *u8));
+        t = t + 1;
+    }
+
+    render_worker_run(&job);
+
+    t = 0;
+    loop {
+        if t >= worker_count { break; }
+        pthread_join(tids[t], cast(0, *u8));
+        t = t + 1;
+    }
+}
 
 fn now_ms() -> f64 {
     var ts: Timespec = Timespec { tv_sec: 0, tv_nsec: 0 };
@@ -40,8 +101,8 @@ fn main() -> i32 {
     let ncpus: u64 = select(ncpus_raw > 1, cast(ncpus_raw, u64), 1);
 
     var scene: Scene = scene_create();
-    let fb_st: *u8 = aligned_alloc(64, fb_size);
-    let fb_mt: *u8 = aligned_alloc(64, fb_size);
+    let fb_st: *u8 = alloc_aligned64(fb_size);
+    let fb_mt: *u8 = alloc_aligned64(fb_size);
 
     // 1. Single-threaded benchmark (best of 3)
     var best_st: f64 = 1.0e30;
@@ -83,8 +144,8 @@ fn main() -> i32 {
         fclose(fp);
     }
 
-    free(fb_st);
-    free(fb_mt);
+    free_aligned64(fb_st);
+    free_aligned64(fb_mt);
     scene_destroy(&scene);
     return select(hash_st == hash_mt, 0, 1);
 }

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,14 +16,26 @@ from lane.report import build_report
 
 
 ROOT = Path(__file__).resolve().parent.parent
-LANE_BIN = ROOT / "bin" / "lane"
+LANE_CMD = [sys.executable, "-m", "lane"]
 
 
 class LaneCompilerTests(unittest.TestCase):
+    def _run_lane(self, *args: str, check: bool = False) -> subprocess.CompletedProcess[str]:
+        env = os.environ.copy()
+        py_path = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{ROOT}{os.pathsep}{py_path}" if py_path else str(ROOT)
+        return subprocess.run(
+            [*LANE_CMD, *args],
+            capture_output=True,
+            text=True,
+            check=check,
+            env=env,
+        )
+
     def _compile_and_run(self, src: str) -> subprocess.CompletedProcess[str]:
         with tempfile.TemporaryDirectory() as td:
             src_path = Path(td) / "test.lane"
-            exe_path = Path(td) / "test_bin"
+            exe_path = Path(td) / ("test_bin.exe" if os.name == "nt" else "test_bin")
             src_path.write_text(src, encoding="utf-8")
             _, ir, _ = compile_source(src, str(src_path))
             invoke_clang(ir, exe_path, mode="exe", opt="O2", march="native")
@@ -134,7 +148,7 @@ class LaneCompilerTests(unittest.TestCase):
 
     def test_simd_f32x8_fma_select_and_musttail_e2e(self) -> None:
         src = """
-        extern "C" fn printf(fmt: *const u8, a: f64, b: i32) -> i32;
+        extern "C" fn printf(fmt: *const u8, ...) -> i32;
 
         @inline(never)
         fn tail_sum(n: i32, acc: i32) -> i32 {
@@ -192,12 +206,7 @@ class LaneCompilerTests(unittest.TestCase):
             src_path = Path(td) / "kernel.lane"
             obj_path = Path(td) / "kernel.o"
             src_path.write_text(src, encoding="utf-8")
-            proc = subprocess.run(
-                [str(LANE_BIN), "build", str(src_path), "--emit-obj", "-o", str(obj_path), "--report=json"],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
+            proc = self._run_lane("build", str(src_path), "--emit-obj", "-o", str(obj_path), "--report=json", check=True)
             self.assertTrue(obj_path.exists())
             rep = json.loads(proc.stdout)
             fn_rep = rep["functions"][0]
@@ -208,7 +217,7 @@ class LaneCompilerTests(unittest.TestCase):
 
     def test_v02_simd_masks_select_bitmask_any_all_shuffle_abs(self) -> None:
         src = """
-        extern "C" fn printf(fmt: *const u8, a: u32, b: i32, c: i32, d: f64, e: f64) -> i32;
+        extern "C" fn printf(fmt: *const u8, ...) -> i32;
 
         @inline(never)
         fn test_masks(arr: *f32) -> u32 {
@@ -373,7 +382,7 @@ class LaneCompilerTests(unittest.TestCase):
             (d / "main.lane").write_text(
                 'import "a.lane";\n'
                 'import "b.lane";\n'
-                'extern "C" fn printf(fmt: *const u8, v: f64) -> i32;\n'
+                'extern "C" fn printf(fmt: *const u8, ...) -> i32;\n'
                 "fn main() -> i32 {\n"
                 "    let r: f32 = dot2(make_a(), make_b());\n"
                 '    printf("%.1f\\n", cast(r, f64));\n'
@@ -381,23 +390,14 @@ class LaneCompilerTests(unittest.TestCase):
                 "}\n",
                 encoding="utf-8",
             )
-            proc = subprocess.run(
-                [str(LANE_BIN), "run", str(d / "main.lane")],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
+            proc = self._run_lane("run", str(d / "main.lane"), check=True)
             # 3*2 + 4*5 = 26.0
             self.assertEqual(proc.stdout.strip(), "26.0")
 
             # Cycle detection
             (d / "c1.lane").write_text('import "c2.lane";\n', encoding="utf-8")
             (d / "c2.lane").write_text('import "c1.lane";\n', encoding="utf-8")
-            bad = subprocess.run(
-                [str(LANE_BIN), "check", str(d / "c1.lane")],
-                capture_output=True,
-                text=True,
-            )
+            bad = self._run_lane("check", str(d / "c1.lane"))
             self.assertNotEqual(bad.returncode, 0)
             self.assertIn("circular import", bad.stderr)
 
@@ -432,11 +432,7 @@ class LaneCompilerTests(unittest.TestCase):
                 """,
                 encoding="utf-8",
             )
-            ok_proc = subprocess.run(
-                [str(LANE_BIN), "run", "--check-alias", str(ok_file)],
-                capture_output=True,
-                text=True,
-            )
+            ok_proc = self._run_lane("run", "--check-alias", str(ok_file))
             self.assertEqual(ok_proc.returncode, 0, ok_proc.stderr)
 
             # 2. Invalid call: passing &x twice to default-noalias (mutable + const)
@@ -455,14 +451,11 @@ class LaneCompilerTests(unittest.TestCase):
                 """,
                 encoding="utf-8",
             )
-            bad_proc = subprocess.run(
-                [str(LANE_BIN), "run", "--check-alias", str(bad_file)],
-                capture_output=True,
-                text=True,
-            )
+            bad_proc = self._run_lane("run", "--check-alias", str(bad_file))
             self.assertNotEqual(bad_proc.returncode, 0)
-            self.assertIn("lane alias check failed in fn 'add_noalias'", bad_proc.stderr)
-            self.assertIn("'dst' and 'src' overlap", bad_proc.stderr)
+            diag = bad_proc.stdout + bad_proc.stderr
+            self.assertIn("lane alias check failed in fn 'add_noalias'", diag)
+            self.assertIn("'dst' and 'src' overlap", diag)
 
     def test_v03_ctz_and_popcnt(self) -> None:
         src = """
@@ -491,67 +484,134 @@ class LaneCompilerTests(unittest.TestCase):
         self.assertEqual(res.stdout.strip(), "1.50 2.25 7")
 
     def test_v04_atomics_fence_and_multithreaded_pthread(self) -> None:
-        src = """
-        extern "C" fn pthread_create(
-            thread: *u64,
-            attr: *const u8,
-            start: fn(*u8) -> *u8,
-            arg: *u8,
-        ) -> i32;
-        extern "C" fn pthread_join(thread: u64, retval: *u8) -> i32;
-        extern "C" fn printf(fmt: *const u8, ...) -> i32;
+        if os.name == "nt":
+            src = """
+            extern "C" fn CreateThread(
+                attr: *const u8,
+                stack_size: u64,
+                start: fn(*u8) -> u32,
+                arg: *u8,
+                flags: u32,
+                tid_out: *u32,
+            ) -> *u8;
+            extern "C" fn WaitForSingleObject(handle: *u8, ms: u32) -> u32;
+            extern "C" fn CloseHandle(handle: *u8) -> i32;
+            extern "C" fn printf(fmt: *const u8, ...) -> i32;
 
-        struct align(64) Shared {
-            add_counter: u64,
-            cas_counter: u64,
-            flag: u32,
-        }
+            struct align(64) Shared {
+                add_counter: u64,
+                cas_counter: u64,
+                flag: u32,
+            }
 
-        fn worker(arg: *u8) -> *u8 {
-            let sh: *Shared = cast(arg, *Shared);
-            var i: u64 = 0;
-            loop {
-                if i >= 10000 { break; }
-                atomic_add(&sh.add_counter, 1, relaxed);
-                // Lock-free CAS increment loop
+            fn worker(arg: *u8) -> u32 {
+                let sh: *Shared = cast(arg, *Shared);
+                var i: u64 = 0;
                 loop {
-                    let cur: u64 = atomic_load(&sh.cas_counter, relaxed);
-                    if atomic_cas(&sh.cas_counter, cur, cur + 1, acq_rel) {
-                        break;
+                    if i >= 10000 { break; }
+                    atomic_add(&sh.add_counter, 1, relaxed);
+                    loop {
+                        let cur: u64 = atomic_load(&sh.cas_counter, relaxed);
+                        if atomic_cas(&sh.cas_counter, cur, cur + 1, acq_rel) {
+                            break;
+                        }
                     }
+                    i = i + 1;
                 }
-                i = i + 1;
+                fence(release);
+                atomic_store(&sh.flag, 1, release);
+                return 0;
             }
-            fence(release);
-            atomic_store(&sh.flag, 1, release);
-            return cast(0, *u8);
-        }
 
-        fn main() -> i32 {
-            var sh: Shared = Shared { add_counter: 0, cas_counter: 0, flag: 0 };
-            var tids: [u64; 4];
-            let null_ptr: *const u8 = cast(0, *const u8);
-            var t: u64 = 0;
-            loop {
-                if t >= 4 { break; }
-                pthread_create(&tids[t], null_ptr, worker, cast(&sh, *u8));
-                t = t + 1;
+            fn main() -> i32 {
+                var sh: Shared = Shared { add_counter: 0, cas_counter: 0, flag: 0 };
+                var handles: [*u8; 4];
+                let null_c: *const u8 = cast(0, *const u8);
+                let null_u32: *u32 = cast(0, *u32);
+                var t: u64 = 0;
+                loop {
+                    if t >= 4 { break; }
+                    handles[t] = CreateThread(null_c, 0, worker, cast(&sh, *u8), 0, null_u32);
+                    t = t + 1;
+                }
+                t = 0;
+                loop {
+                    if t >= 4 { break; }
+                    WaitForSingleObject(handles[t], 4294967295);
+                    CloseHandle(handles[t]);
+                    t = t + 1;
+                }
+                fence(acquire);
+                let old_xchg: u32 = atomic_xchg(&sh.flag, 2, seq_cst);
+                let a: u64 = atomic_load(&sh.add_counter, seq_cst);
+                let c: u64 = atomic_load(&sh.cas_counter, seq_cst);
+                let prev_sub: u64 = atomic_sub(&sh.add_counter, 100, relaxed);
+                printf("%llu %llu %u %llu %llu\\n", a, c, old_xchg, prev_sub, atomic_load(&sh.add_counter, relaxed));
+                return 0;
             }
-            t = 0;
-            loop {
-                if t >= 4 { break; }
-                pthread_join(tids[t], cast(0, *u8));
-                t = t + 1;
+            """
+        else:
+            src = """
+            extern "C" fn pthread_create(
+                thread: *u64,
+                attr: *const u8,
+                start: fn(*u8) -> *u8,
+                arg: *u8,
+            ) -> i32;
+            extern "C" fn pthread_join(thread: u64, retval: *u8) -> i32;
+            extern "C" fn printf(fmt: *const u8, ...) -> i32;
+
+            struct align(64) Shared {
+                add_counter: u64,
+                cas_counter: u64,
+                flag: u32,
             }
-            fence(acquire);
-            let old_xchg: u32 = atomic_xchg(&sh.flag, 2, seq_cst);
-            let a: u64 = atomic_load(&sh.add_counter, seq_cst);
-            let c: u64 = atomic_load(&sh.cas_counter, seq_cst);
-            let prev_sub: u64 = atomic_sub(&sh.add_counter, 100, relaxed);
-            printf("%llu %llu %u %llu %llu\\n", a, c, old_xchg, prev_sub, atomic_load(&sh.add_counter, relaxed));
-            return 0;
-        }
-        """
+
+            fn worker(arg: *u8) -> *u8 {
+                let sh: *Shared = cast(arg, *Shared);
+                var i: u64 = 0;
+                loop {
+                    if i >= 10000 { break; }
+                    atomic_add(&sh.add_counter, 1, relaxed);
+                    // Lock-free CAS increment loop
+                    loop {
+                        let cur: u64 = atomic_load(&sh.cas_counter, relaxed);
+                        if atomic_cas(&sh.cas_counter, cur, cur + 1, acq_rel) {
+                            break;
+                        }
+                    }
+                    i = i + 1;
+                }
+                fence(release);
+                atomic_store(&sh.flag, 1, release);
+                return cast(0, *u8);
+            }
+
+            fn main() -> i32 {
+                var sh: Shared = Shared { add_counter: 0, cas_counter: 0, flag: 0 };
+                var tids: [u64; 4];
+                let null_ptr: *const u8 = cast(0, *const u8);
+                var t: u64 = 0;
+                loop {
+                    if t >= 4 { break; }
+                    pthread_create(&tids[t], null_ptr, worker, cast(&sh, *u8));
+                    t = t + 1;
+                }
+                t = 0;
+                loop {
+                    if t >= 4 { break; }
+                    pthread_join(tids[t], cast(0, *u8));
+                    t = t + 1;
+                }
+                fence(acquire);
+                let old_xchg: u32 = atomic_xchg(&sh.flag, 2, seq_cst);
+                let a: u64 = atomic_load(&sh.add_counter, seq_cst);
+                let c: u64 = atomic_load(&sh.cas_counter, seq_cst);
+                let prev_sub: u64 = atomic_sub(&sh.add_counter, 100, relaxed);
+                printf("%llu %llu %u %llu %llu\\n", a, c, old_xchg, prev_sub, atomic_load(&sh.add_counter, relaxed));
+                return 0;
+            }
+            """
         res = self._compile_and_run(src)
         self.assertEqual(res.stdout.strip(), "40000 40000 1 40000 39900")
 
@@ -605,19 +665,14 @@ class LaneCompilerTests(unittest.TestCase):
             src_path = Path(td) / "avx512.lane"
             asm_path = Path(td) / "avx512.s"
             src_path.write_text(src, encoding="utf-8")
-            proc = subprocess.run(
-                [
-                    str(LANE_BIN),
-                    "build",
-                    str(src_path),
-                    "--emit-asm",
-                    "--march=znver4",
-                    "-o",
-                    str(asm_path),
-                    "--report=json",
-                ],
-                capture_output=True,
-                text=True,
+            proc = self._run_lane(
+                "build",
+                str(src_path),
+                "--emit-asm",
+                "--march=znver4",
+                "-o",
+                str(asm_path),
+                "--report=json",
                 check=True,
             )
             asm_text = asm_path.read_text(encoding="utf-8")
@@ -630,19 +685,14 @@ class LaneCompilerTests(unittest.TestCase):
 
             # 3. Verify Windows MSVC cross-target IR & check-alias uses puts (not POSIX write)
             win_ir_path = Path(td) / "win.ll"
-            subprocess.run(
-                [
-                    str(LANE_BIN),
-                    "build",
-                    str(src_path),
-                    "--emit-ir",
-                    "--check-alias",
-                    "--target=x86_64-pc-windows-msvc",
-                    "-o",
-                    str(win_ir_path),
-                ],
-                capture_output=True,
-                text=True,
+            self._run_lane(
+                "build",
+                str(src_path),
+                "--emit-ir",
+                "--check-alias",
+                "--target=x86_64-pc-windows-msvc",
+                "-o",
+                str(win_ir_path),
                 check=True,
             )
             win_ir = win_ir_path.read_text(encoding="utf-8")
@@ -679,7 +729,7 @@ fn main() -> i32 {
         with tempfile.TemporaryDirectory() as td:
             src_path = Path(td) / "vcast.lane"
             src_path.write_text(src, encoding="utf-8")
-            proc = subprocess.run([str(LANE_BIN), "run", str(src_path)], capture_output=True, text=True)
+            proc = self._run_lane("run", str(src_path))
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
 
     def test_v05_compress_store_e2e_and_vpcompressd_asm(self) -> None:
@@ -722,23 +772,18 @@ fn main() -> i32 {
             src_path.write_text(src, encoding="utf-8")
 
             # 1. End-to-end execution
-            proc = subprocess.run([str(LANE_BIN), "run", str(src_path)], capture_output=True, text=True)
+            proc = self._run_lane("run", str(src_path))
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
 
             # 2. Verify AVX-512 hardware vpcompressd generation
-            rep_proc = subprocess.run(
-                [
-                    str(LANE_BIN),
-                    "build",
-                    str(src_path),
-                    "--emit-asm",
-                    "--march=znver4",
-                    "-o",
-                    str(asm_path),
-                    "--report=json",
-                ],
-                capture_output=True,
-                text=True,
+            rep_proc = self._run_lane(
+                "build",
+                str(src_path),
+                "--emit-asm",
+                "--march=znver4",
+                "-o",
+                str(asm_path),
+                "--report=json",
                 check=True,
             )
             asm_text = asm_path.read_text(encoding="utf-8")

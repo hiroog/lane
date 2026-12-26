@@ -52,7 +52,8 @@
 | **3D フラスタムカリング＋圧縮（クラスタ 262k×100）** | 35.03 ms (tuned 28.16 ms) | **3.21 ms** (8.17 G/s) | **10.92x** (tuned 比 **8.78x**) | 2平面早期スキップ + `compress_store` (`vpcompressd`)・0スピル |
 | **レイ vs 球体群 交差判定（4,096球×2,048レイ, 1T）** | 5.54 ms (tuned 5.41 ms) | **0.286 ms** (29.37 G/s) | **19.41x** (tuned 比 **18.95x**) | 32レイ×16球パケット + `%k` `kortestw`（Zen 5 FMAルーフライン9割超） |
 | **100% Lane 3Dレイトレーサー（1280×720 4xAA 4反射, 1T）** | 538.68 ms (1.86 FPS) | **57.57 ms** (17.37 FPS) | **9.36x** | 16-Ray Wavefront 512-bit シェーディング＋`sqrt`レスシャドウ（1Tで16T C超え） |
-| **100% Lane 3Dレイトレーサー（同上, 16T 並列）** | 76.30 ms (13.11 FPS) | **8.19 ms** (122.07 FPS) | **9.32x** (1T C 比 **65.8x**) | `atomic_add` ロックフリー動的ワークスティーリング（1T/16T ビット完全一致） |
+| **100% Lane 3Dレイトレーサー（同上, 16T 並列, WSL2）** | 76.30 ms (13.11 FPS) | **8.19 ms** (122.07 FPS) | **9.32x** (1T C 比 **65.8x**) | `atomic_add` ロックフリー動的ワークスティーリング（1T/16T ビット完全一致） |
+| **100% Lane 3Dレイトレーサー（同上, 16T, ネイティブ Windows）** | — | **7.70 ms** (129.87 FPS) | 1T: **51.72 ms** (19.33 FPS) | LLVM 23 + Win32 `CreateThread`（WSL2 と共通コア・`vcvarsall` 不要で自動リンク） |
 
 ### 100% Lane 製 3D レイトレーサー出力サンプル（1280×720, 4xAA, 64球, 4バウンス反射・影）
 
@@ -65,7 +66,14 @@
 ## クイックスタート
 
 必要環境: `python3` (3.12+) と `clang` (18+)。追加パッケージ不要です。
-Linux / WSL2 / macOS に加え、ネイティブ Windows（`bin\lane.cmd` または `python -m lane`）のコンパイルにも対応しています（※`examples/raytracer/` 等の `pthread`/`clock_gettime` サンプルは Linux/WSL2/macOS 向け）。
+Linux / WSL2 / macOS に加え、**ネイティブ Windows（`bin\lane.cmd` / `python -m lane` + Visual Studio / Windows SDK ライブラリ自動検出）** にも完全対応しています。
+
+```powershell
+# ネイティブ Windows（通常の PowerShell からそのまま実行可能・vcvarsall 不要）
+bin\lane.cmd run examples\vm_demo\main.lane
+bin\lane.cmd run examples\raytracer\main_win.lane   # 100% Lane 3D レイトレーサー（Win32 並列）
+python -m unittest discover -s tests -v             # 全 20 テスト PASS
+```
 
 ```bash
 # 1. マルチファイルデモを実行（import + switch + 関数ポインタ + musttail）

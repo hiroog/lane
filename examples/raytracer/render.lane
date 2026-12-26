@@ -250,14 +250,6 @@ fn shade_packet16(
     store_unaligned(out_b, acc_b);
 }
 
-extern "C" fn pthread_create(
-    thread: *u64,
-    attr: *const u8,
-    start: fn(*u8) -> *u8,
-    arg: *u8,
-) -> i32;
-extern "C" fn pthread_join(thread: u64, retval: *u8) -> i32;
-
 @inline(never)
 @hot
 fn render_rows(
@@ -435,64 +427,11 @@ struct align(64) RenderJob {
     strip_rows: u64,
 }
 
-fn render_worker(arg: *u8) -> *u8 {
-    let job: *RenderJob = cast(arg, *RenderJob);
+fn render_worker_run(job: *RenderJob) -> void {
     loop {
         let y0: u64 = atomic_add(&job.counter.next_row, job.strip_rows, relaxed);
         if y0 >= job.height { break; }
         let y1: u64 = min(y0 + job.strip_rows, job.height);
         render_rows(job.scene, job.pcache, job.width, job.height, y0, y1, job.fb);
-    }
-    return cast(0, *u8);
-}
-
-@inline(never)
-fn render_frame_mt(
-    s: *const Scene,
-    width: u64,
-    height: u64,
-    fb: *u8,
-    num_threads: u64,
-) -> void {
-    var pcache: PrimaryCache;
-    primary_cache_build(s, 0.0, 3.2, -9.2, &pcache);
-
-    var counter: AtomicRowCounter = AtomicRowCounter { next_row: 0 };
-    var job: RenderJob = RenderJob {
-        counter: &counter,
-        scene: s,
-        pcache: &pcache,
-        fb: fb,
-        width: width,
-        height: height,
-        strip_rows: 4,
-    };
-
-    var threads: u64 = num_threads;
-    if threads < 1 { threads = 1; }
-    if threads > 32 { threads = 32; }
-
-    var tids: [u64; 32];
-    let null_attr: *const u8 = cast(0, *const u8);
-    let worker_count: u64 = threads - 1;
-
-    // Release fence ensures pcache and job are visible to spawned workers
-    fence(release);
-
-    var t: u64 = 0;
-    loop {
-        if t >= worker_count { break; }
-        pthread_create(&tids[t], null_attr, render_worker, cast(&job, *u8));
-        t = t + 1;
-    }
-
-    // Main thread participates as a worker too
-    render_worker(cast(&job, *u8));
-
-    t = 0;
-    loop {
-        if t >= worker_count { break; }
-        pthread_join(tids[t], cast(0, *u8));
-        t = t + 1;
     }
 }

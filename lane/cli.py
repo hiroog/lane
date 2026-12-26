@@ -6,10 +6,12 @@ import argparse
 import json
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
+from functools import lru_cache
 from pathlib import Path
 from typing import Sequence
 
@@ -78,6 +80,51 @@ def compile_file(
     return checked, ir, timings
 
 
+@lru_cache(maxsize=1)
+def find_clang() -> str:
+    found = shutil.which("clang")
+    if found:
+        return found
+    if platform.system() == "Windows":
+        for candidate in (
+            Path(r"C:\Program Files\LLVM\bin\clang.exe"),
+            Path(r"C:\Program Files (x86)\LLVM\bin\clang.exe"),
+        ):
+            if candidate.is_file():
+                return str(candidate)
+    return "clang"
+
+
+@lru_cache(maxsize=1)
+def find_windows_msvc_lib_dirs() -> tuple[str, ...]:
+    """Auto-discover MSVC + Windows Kits x64 lib directories so plain PowerShell works without vcvarsall."""
+    if platform.system() != "Windows":
+        return ()
+    dirs: list[str] = []
+
+    # 1. Visual Studio MSVC lib\x64 (supports VS 2019 / 2022 / 18+ across Community/Pro/Enterprise/BuildTools)
+    msvc_candidates: list[Path] = []
+    for base in (Path(r"C:\Program Files\Microsoft Visual Studio"), Path(r"C:\Program Files (x86)\Microsoft Visual Studio")):
+        if base.is_dir():
+            msvc_candidates.extend(base.glob("*/*/VC/Tools/MSVC/*/lib/x64"))
+    if msvc_candidates:
+        msvc_candidates.sort(key=lambda p: p.parts)
+        dirs.append(str(msvc_candidates[-1]))
+
+    # 2. Windows 10/11 SDK UCRT + UM lib\x64
+    kits_base = Path(r"C:\Program Files (x86)\Windows Kits\10\Lib")
+    if kits_base.is_dir():
+        versions = sorted([p for p in kits_base.iterdir() if p.is_dir()], key=lambda p: p.name)
+        if versions:
+            latest = versions[-1]
+            for sub in ("ucrt", "um"):
+                p = latest / sub / "x64"
+                if p.is_dir():
+                    dirs.append(str(p))
+
+    return tuple(dirs)
+
+
 def invoke_clang(
     ir_text: str,
     output_path: Path,
@@ -89,7 +136,7 @@ def invoke_clang(
 ) -> float:
     t0 = time.perf_counter()
     effective_target = target_triple or host_target_triple()
-    cmd = ["clang", "-x", "ir", "-", f"-{opt}"]
+    cmd = [find_clang(), "-x", "ir", "-", f"-{opt}", "-Wno-override-module"]
     if target_triple:
         cmd.append(f"--target={target_triple}")
     if march:
@@ -103,7 +150,11 @@ def invoke_clang(
         is_windows_msvc = "windows-msvc" in effective_target.lower() or (
             platform.system() == "Windows" and "mingw" not in effective_target.lower()
         )
-        if not is_windows_msvc:
+        if is_windows_msvc:
+            for lib_dir in find_windows_msvc_lib_dirs():
+                cmd.append(f"-Wl,/libpath:{lib_dir}")
+            cmd += ["-llegacy_stdio_definitions"]
+        else:
             cmd += ["-lm", "-pthread"]
         for lib in link_libs or []:
             cmd.append(f"-l{lib}")

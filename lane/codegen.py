@@ -57,8 +57,17 @@ from .types import (
 
 @lru_cache(maxsize=1)
 def host_target_triple() -> str:
+    clang_exe = "clang"
+    if platform.system() == "Windows":
+        import shutil
+        from pathlib import Path
+        found = shutil.which("clang")
+        if found:
+            clang_exe = found
+        elif Path(r"C:\Program Files\LLVM\bin\clang.exe").is_file():
+            clang_exe = r"C:\Program Files\LLVM\bin\clang.exe"
     try:
-        proc = subprocess.run(["clang", "-dumpmachine"], capture_output=True, text=True, timeout=3)
+        proc = subprocess.run([clang_exe, "-dumpmachine"], capture_output=True, text=True, timeout=3)
         if proc.returncode == 0 and proc.stdout.strip():
             return proc.stdout.strip()
     except Exception:
@@ -254,6 +263,8 @@ class CodeGen:
         if is_windows:
             if "puts" not in self.checked.fn_sigs:
                 self._declare_intrinsic("__lane_puts", "declare i32 @puts(ptr)")
+            if "fflush" not in self.checked.fn_sigs:
+                self._declare_intrinsic("__lane_fflush", "declare i32 @fflush(ptr)")
         else:
             if "write" not in self.checked.fn_sigs:
                 self._declare_intrinsic("__lane_write", "declare i64 @write(i32, ptr, i64)")
@@ -299,6 +310,7 @@ class CodeGen:
             self.str_globals.append((gname, raw))
             if is_windows:
                 self._emit(f"call i32 @puts(ptr {gname})")
+                self._emit("call i32 @fflush(ptr null)")
             else:
                 self._emit(f"call i64 @write(i32 2, ptr {gname}, i64 {len(raw)})")
             self._emit("call void @abort()")

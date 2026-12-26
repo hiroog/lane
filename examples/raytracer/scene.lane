@@ -1,9 +1,24 @@
-// 3D Scene Data Structures (SoA layout for AVX2 f32x8 intersection) & Procedural Builder
+// 3D Scene Data Structures (SoA layout for AVX-512 f32x16 intersection) & Procedural Builder
 
-extern "C" fn aligned_alloc(alignment: u64, size: u64) -> *u8;
+extern "C" fn malloc(size: u64) -> *u8;
 extern "C" fn free(ptr: *u8) -> void;
 extern "C" fn sinf(x: f32) -> f32;
 extern "C" fn cosf(x: f32) -> f32;
+
+// 100% portable 64-byte aligned allocator (works identically on Linux, macOS, and Windows MSVC!)
+fn alloc_aligned64(bytes: u64) -> *u8 {
+    let raw: *u8 = malloc(bytes + 72);
+    let addr: uptr = cast(raw, uptr) + 8;
+    let aligned_addr: uptr = (addr + 63) & ~cast(63, uptr);
+    let header: *uptr = cast(aligned_addr - 8, *uptr);
+    *header = cast(raw, uptr);
+    return cast(aligned_addr, *u8);
+}
+
+fn free_aligned64(ptr: *u8) -> void {
+    let header: *uptr = cast(cast(ptr, uptr) - 8, *uptr);
+    free(cast(*header, *u8));
+}
 
 struct align(64) Scene {
     // SoA sphere geometry (32-byte aligned arrays)
@@ -40,14 +55,14 @@ fn scene_create() -> Scene {
     let count: u64 = 64;
     let bytes: u64 = count * 4;
     var s: Scene = Scene {
-        sx: cast(aligned_alloc(64, bytes), *f32),
-        sy: cast(aligned_alloc(64, bytes), *f32),
-        sz: cast(aligned_alloc(64, bytes), *f32),
-        sr2: cast(aligned_alloc(64, bytes), *f32),
-        mr: cast(aligned_alloc(64, bytes), *f32),
-        mg: cast(aligned_alloc(64, bytes), *f32),
-        mb: cast(aligned_alloc(64, bytes), *f32),
-        mrefl: cast(aligned_alloc(64, bytes), *f32),
+        sx: cast(alloc_aligned64(bytes), *f32),
+        sy: cast(alloc_aligned64(bytes), *f32),
+        sz: cast(alloc_aligned64(bytes), *f32),
+        sr2: cast(alloc_aligned64(bytes), *f32),
+        mr: cast(alloc_aligned64(bytes), *f32),
+        mg: cast(alloc_aligned64(bytes), *f32),
+        mb: cast(alloc_aligned64(bytes), *f32),
+        mrefl: cast(alloc_aligned64(bytes), *f32),
         count: count,
     };
 
@@ -105,12 +120,12 @@ fn scene_create() -> Scene {
 }
 
 fn scene_destroy(s: *Scene) -> void {
-    free(cast(s.sx, *u8));
-    free(cast(s.sy, *u8));
-    free(cast(s.sz, *u8));
-    free(cast(s.sr2, *u8));
-    free(cast(s.mr, *u8));
-    free(cast(s.mg, *u8));
-    free(cast(s.mb, *u8));
-    free(cast(s.mrefl, *u8));
+    free_aligned64(cast(s.sx, *u8));
+    free_aligned64(cast(s.sy, *u8));
+    free_aligned64(cast(s.sz, *u8));
+    free_aligned64(cast(s.sr2, *u8));
+    free_aligned64(cast(s.mr, *u8));
+    free_aligned64(cast(s.mg, *u8));
+    free_aligned64(cast(s.mb, *u8));
+    free_aligned64(cast(s.mrefl, *u8));
 }
