@@ -1,0 +1,167 @@
+# Lane v0.3 言語リファレンス
+
+人間とAIエージェントの双方が短時間で正確に Lane コードを書けるようにまとめた仕様リファレンスです。
+
+---
+
+## 1. モジュールとトップレベル宣言
+
+トップレベルには以下の4種類のみを記述します（ヘッダファイル・プリプロセッサなし）。
+
+```text
+import "math.lane";                                 // 相対パスで読み込み（重複排除・循環検出あり）
+struct align(64) Particle { x: f32, y: f32, z: f32 }
+extern "C" fn printf(fmt: *const u8, v: i32) -> i32;
+
+@inline(never)
+@hot
+fn step(p: *Particle, dt: f32) -> void { ... }
+```
+
+---
+
+## 2. 型システム
+
+**暗黙の型変換は一切ありません。** リテラル（整数・浮動小数）のみ文脈の型に合わせられます。
+
+### 2.1 スカラー型
+- 符号付き整数: `i8`, `i16`, `i32`, `i64`
+- 符号なし整数: `u8`, `u16`, `u32`, `u64`, `uptr`（ポインタ幅・64bit）
+- 浮動小数点: `f32`, `f64`
+- 論理・空: `bool`（メモリ上 1バイト）, `void`
+
+### 2.2 ポータブル SIMD ベクトル型 & マスク型
+- 浮動小数ベクトル: `f32x4`, `f32x8`, `f64x2`, `f64x4`
+- 整数ベクトル: `i32x4`, `i32x8`, `u32x4`, `u32x8`, `u8x16`, `u8x32`
+- マスク型: `mask2`, `mask4`, `mask8`, `mask16`, `mask32`
+  - ベクトル同士の比較（`<`, `<=`, `>`, `>=`, `==`, `!=`）は対応レーン長の `maskN` を返します。
+  - マスク同士は `&`, `|`, `^`, `!`（または `~`）で論理演算できます。
+
+### 2.3 ポインタ型とデフォルト `noalias`
+| 表記 | 書き込み | エイリアス規約（関数引数時） |
+| :--- | :---: | :--- |
+| `*T` | 可 | **非エイリアス（`noalias`）** |
+| `*const T` | 不可 | **非エイリアス（`noalias readonly`）** |
+| `*alias T` | 可 | エイリアス可 |
+| `*const alias T` | 不可 | エイリアス可（`readonly`） |
+
+- 関数パラメータのポインタはデフォルトで重ならない前提（Fortran 流儀）になります。
+- テスト時に `lane run --check-alias` / `lane build --check-alias` を付けると、重なり違反を実行時に検出し診断メッセージを出してアボートします（`*const` 同士の重複や `*alias` 引数は正常に許可）。
+
+### 2.4 複合型・関数ポインタ
+- **構造体**: `struct [align(N)] Name { field: Type, ... }`
+  - フィールドは**宣言順どおり**に配置され、コンパイラによる勝手な並び替えはありません。
+  - ポインタ経由の自己参照（`next: *Node` 等）が可能です。
+- **固定長配列**: `[T; N]`
+- **関数ポインタ**: `fn(T1, T2) -> R`（C ABI）
+  - 関数名をそのまま値として代入・引数渡し可能。配列に入れてディスパッチテーブルを作れます。
+
+---
+
+## 3. 変数・演算・制御構文
+
+### 3.1 束縛と代入
+```text
+let x: f32 = 1.0;        // 不変束縛（再代入不可）
+var i: u64 = 0;          // 可変変数
+var buf: [f32; 8];       // 未初期化スタック変数
+i = i + 1;
+```
+
+### 3.2 演算子と整数オーバーフロー
+- 算術: `+`, `-`, `*`, `/`, `%`（`+`, `-`, `*`, `/` は SIMD ベクトルにも対応）
+- ビット: `&`, `|`, `^`, `<<`, `>>`, `~`
+- 比較: `==`, `!=`, `<`, `<=`, `>`, `>=`
+- 短絡論理: `&&`, `||`, `!`（`bool`）
+- ポインタ: `&lvalue`（アドレス取得）, `*ptr`（参照外し）, `ptr[i]`, `p.field`
+- **整数の `+`, `-`, `*` は2の補数ラップに完全定義**（UB なし）。オーバーフローしない前提をコンパイラへ明示したい場合は `add_nsw(a, b)` / `sub_nsw(a, b)` / `mul_nsw(a, b)` を使います。
+
+### 3.3 制御構文（最小セット）
+`for` や `while` などの糖衣構文は持ちません。
+
+```text
+// loop / break / continue
+loop {
+    if @unlikely(i >= n) { break; }
+    if cond { continue; }
+    i = i + 1;
+}
+
+// if / else（分岐ヒント @likely / @unlikely 対応）
+if @likely(x > 0.0) {
+    ...
+} else if x < 0.0 {
+    ...
+} else {
+    ...
+}
+
+// switch（フォールスルーなし、複数ラベル対応、LLVMジャンプテーブル直結）
+switch op {
+    case 0: { return acc; }
+    case 1, 2: { acc = acc + 1; }
+    default: { unreachable(); }
+}
+
+// 通常の return と、末尾呼び出し保証 musttail return（直接・間接どちらにも対応）
+musttail return table[next_op](ip, table, acc);
+```
+
+---
+
+## 4. 関数ディレクティブ
+
+| ディレクティブ | 意味 |
+| :--- | :--- |
+| `@inline(always)` / `@inline(never)` | インライン展開を明示強制・禁止 |
+| `@hot` / `@cold` | 命令キャッシュ配置の最適化（`.text.hot` / `.text.unlikely`） |
+| `@cc(c)` / `@cc(fast)` | 呼び出し規約の指定（デフォルトは `c`） |
+
+---
+
+## 5. 組み込みプリミティブ（Builtins）
+
+### SIMD・数値
+- `splat(VecType, scalar) -> VecType` — スカラーを全レーンにブロードキャスト
+- `fma(a, b, c)` — ハードウェア積和演算 `a * b + c`（`f32`, `f64`, `f32x4`, `f32x8`, `f64x2`, `f64x4`）
+- `sqrt(x)` / `abs(x)` / `min(a, b)` / `max(a, b)` — スカラー・SIMD 両対応
+- `select(cond_or_mask, a, b)` — `bool` なら分岐レス条件選択（`cmov`）、`maskN` ならレーン単位ブレンド（`vblendvps`）
+- `any(maskN) -> bool` / `all(maskN) -> bool` — マスクの横方向リダクション（`vptest` 等）
+- `bitmask(maskN) -> u32` — マスクを整数ビット列へ変換（`vmovmskps`）
+- `shuffle(vecA, vecB, idx0, idx1, ...)` — 定数レーンシャッフル
+
+### メモリ・キャッシュ・ポインタ
+- `load_aligned(Type, ptr)` / `load_unaligned(Type, ptr)`
+- `store_aligned(ptr, val)` / `store_unaligned(ptr, val)`
+- `store_nt(ptr, val)` — Non-temporal 書き込み（キャッシュ非汚染）
+- `ptr_add(ptr, offset)` — 要素単位のポインタ加算
+- `prefetch_r(ptr, locality)` / `prefetch_w(ptr, locality)`（`locality` は `0..3`）
+
+### 型変換・レイアウト・ビット操作・ヒント
+- `cast(expr, TargetType)` — 明示的な値変換
+- `bitcast(expr, TargetType)` — 同一サイズ型のビット再解釈
+- `sizeof(Type)` / `alignof(Type)` / `offsetof(StructType, field)` — コンパイル時定数
+- `ctz(int)` — 末尾ゼロビット数（`tzcnt`）
+- `popcnt(int)` — 立っているビット数（`popcnt`）
+- `assume(bool)` / `unreachable()` — AIが保証する不変条件・到達不能の通知
+
+---
+
+## 6. CLI と AIフィードバックレポート（`--report=json`）
+
+```bash
+lane check <file.lane> [--report=json] [--check-alias]
+lane build <file.lane> [-o OUT] [--emit-ir | --emit-asm | --emit-obj]
+                       [--opt=O0|O1|O2|O3] [--march=native]
+                       [--allow-backend-loop-opt] [--check-alias]
+                       [--report=json | --report-file=PATH]
+lane run   <file.lane> [--check-alias] [args...]
+```
+
+`--report=json` は以下の構造化メトリクスを出力します：
+- `timings_ms`: `parse_ms`, `check_ms`, `codegen_ms`, `backend_ms`
+- `structs[]`: `size_bytes`, `align_bytes`, `total_padding_bytes`, `tail_padding_bytes`, 各フィールドの `offset` / `padding_before`
+- `functions[].codegen`:
+  - `instruction_count`, `simd_instruction_count`, `simd_ratio`, `fma_instruction_count`
+  - `branch_count`, `call_count`, `stack_frame_bytes`, `register_spills_and_reloads`
+  - `assembly`: 関数単位の生成アセンブリ全文

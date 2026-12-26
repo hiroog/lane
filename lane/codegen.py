@@ -902,6 +902,26 @@ class CodeGen:
             self._emit(f"{res} = zext i{mty.lanes} {bc} to i32")
             return res
 
+        if name == "ctz":
+            assert isinstance(expr.args[0], Expr) and isinstance(res_ty, IntType)
+            va = self._gen_expr(expr.args[0])
+            t_ir = res_ty.llvm_ir()
+            iname = f"@llvm.cttz.{t_ir}"
+            self._declare_intrinsic(iname, f"declare {t_ir} {iname}({t_ir}, i1 immarg)")
+            res = self._fresh_reg("ctz")
+            self._emit(f"{res} = call {t_ir} {iname}({t_ir} {va}, i1 false)")
+            return res
+
+        if name == "popcnt":
+            assert isinstance(expr.args[0], Expr) and isinstance(res_ty, IntType)
+            va = self._gen_expr(expr.args[0])
+            t_ir = res_ty.llvm_ir()
+            iname = f"@llvm.ctpop.{t_ir}"
+            self._declare_intrinsic(iname, f"declare {t_ir} {iname}({t_ir})")
+            res = self._fresh_reg("popcnt")
+            self._emit(f"{res} = call {t_ir} {iname}({t_ir} {va})")
+            return res
+
         if name == "shuffle":
             assert isinstance(expr.args[0], Expr) and isinstance(expr.args[1], Expr)
             assert isinstance(res_ty, VecType)

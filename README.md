@@ -1,0 +1,105 @@
+# Lane
+
+**Lane** は、**「AIがコードを書いて直接最適化する」ことを前提に設計された、Cライク・CPU非依存の性能特化プログラミング言語**です（現在 v0.3 プロトタイプ）。
+
+> **基本思想**: コンパイラの自動最適化よりも、今後のAIの能力向上のほうが速い。
+> コンパイラが複雑な解析や勝手な変形（自動ベクトル化・自動展開・UB前提の最適化）でAIの意図を邪魔するのではなく、**言語仕様を極限までシンプルかつ明示的にし、コンパイラは「忠実な変換器＋AI向けフィードバック器」に徹する**。
+
+---
+
+## 特徴（5つの柱）
+
+1. **隠れたコストゼロ・極限シンプルな構文**
+   - 暗黙の型変換・暗黙のメモリ確保・例外・RAII・ヘッダファイル・プリプロセッサを廃止。
+   - 整数演算はデフォルトで2の補数ラップに完全定義（予測不能なUBを排除。必要な時のみ `add_nsw` 等で明示）。
+2. **第一級ポータブル SIMD & マスク型**
+   - `f32x4`, `f32x8`, `i32x8`, `u32x8`, `mask8` 等を標準型として提供。
+   - `fma`, `select(mask, a, b)`, `any`, `all`, `bitmask`, `shuffle`, `ctz`, `popcnt`, `load_aligned`, `store_nt` で x86_64 AVX2/FMA や ARM64 NEON 相当へ素直に落ちるコードを移植性高く書ける。
+3. **メモリレイアウトとエイリアスの完全制御**
+   - `struct align(64)` で宣言順どおりにレイアウト確定（勝手な並び替えなし）。
+   - **関数パラメータのポインタはデフォルト `noalias`**（重なり得る場合のみ `*alias T` と明示）。デバッグ時は `--check-alias` で実行時違反を即座に検出可能。
+4. **コンパイラへの「お願い」ではなく「命令」**
+   - `@inline(always|never)`, `@hot`, `@cold`, `@likely`, `@unlikely`, `musttail return`（間接末尾呼び出しジャンプ）, `switch`（フォールスルーなし）, `prefetch_r/w`, `assume`, `unreachable`。
+   - ループにはデフォルトで `llvm.loop.vectorize.enable=false` / `llvm.loop.unroll.disable` を付与し、AIが書いたSIMDや展開構造を忠実に保つ（Faithful Lowering）。
+5. **AI最適化ループ向けフィードバック（`--report=json`）**
+   - コンパイル時に `struct` のオフセット・パディング量、各関数の命令数・SIMD比率・FMA数・分岐数・スタックサイズ・**レジスタスピル回数**・生成アセンブリを JSON で返却。
+
+---
+
+## ベンチマーク結果（vs `clang 18 -O3 -march=native`）
+
+測定環境: Linux x86_64（AMD Ryzen 7 5825U / AVX2 + FMA、シングルスレッド）。
+全ケースで C 側も `restrict` + `__builtin_assume_aligned` + `fmaf` を入れたチューニング版と比較し、出力の完全一致を検証しています。
+
+| ベンチマーク | C naive (`-O3`) | C tuned (`-O3`) | **Lane（AI最適化）** | 最大高速化 | ポイント |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| **3D フラスタムカリング＋圧縮**（ランダム 262k×100） | 380.82 ms | 369.02 ms | **29.86 ms** (878M/s) | **12.76x** | `f32x8`+`bitmask`+完全分岐レス圧縮（`br=2`） |
+| **3D フラスタムカリング＋圧縮**（クラスタ 262k×100） | 61.36 ms | 54.56 ms | **14.91 ms** (1.76G/s) | **4.12x** | 早期2平面スキップ＋全可視256bit一括ストア＋`ctz` |
+| **レイ vs 球体群 交差判定**（4,096球×2,048レイ） | 11.52 ms | 10.71 ms | **1.10 ms** (7.65G/s) | **10.51x** | `any(mask8)` 早期スキップ＋4レイパケット共有 |
+| **3D 衝突物理**（地面バウンド＋球体衝突 `sqrt`） | 13.44 ms | 12.77 ms | **5.72 ms** (1.72G/s) | **2.35x** | 地面分岐レス＋球体 `any` スキップ＋JSONスピル削減 |
+| **バイトコードVM**（ランダム命令 50k×200） | 68.85 ms | — | **62.24 ms** (161M/s) | **1.11x** | `ip` レジスタ固定の間接 `musttail` ディスパッチ |
+| **3D パーティクル積分**（単純SoA 262k×200） | 22.25 ms | 22.14 ms | **21.95 ms** (2.39G/s) | **1.01x** | 自動ベクトル化OFFでも `clang -O3` と同等以上 |
+
+---
+
+## クイックスタート
+
+必要環境: `python3` (3.12+) と `clang` (18+)。追加パッケージ不要です。
+
+```bash
+# 1. マルチファイルデモを実行（import + switch + 関数ポインタ + musttail）
+./bin/lane run examples/vm_demo/main.lane
+
+# 2. デフォルト noalias 違反を実行時チェック付きで実行
+./bin/lane run --check-alias examples/vm_demo/main.lane
+
+# 3. コンパイル + AI向け JSON フィードバックレポートを確認
+./bin/lane build examples/collision_bench/collision.lane --emit-obj --report=json
+
+# 4. ベンチマーク評価ツール（コンパイル + レポート + C比較を一括実行）
+./tools/lane_eval.py examples/ray_bench/raycast.lane examples/ray_bench/bench.c
+./tools/lane_eval.py examples/culling_bench/culling.lane examples/culling_bench/bench.c
+./tools/lane_eval.py examples/vm_bench/vm.lane examples/vm_bench/bench.c
+
+# 5. 全ユニットテスト実行
+python3 -m unittest discover -s tests -v
+```
+
+---
+
+## コードの雰囲気
+
+```text
+@inline(never)
+@hot
+fn integrate_x(px: *f32, vx: *const f32, count: u64, dt: f32) -> void {
+    // ポインタ引数はデフォルトで noalias（重なる時だけ *alias f32）
+    let dt8: f32x8 = splat(f32x8, dt);
+    var i: u64 = 0;
+    loop {
+        if @unlikely(i >= count) { break; }
+        let p: f32x8 = load_aligned(f32x8, ptr_add(px, i));
+        let v: f32x8 = load_aligned(f32x8, ptr_add(vx, i));
+        store_aligned(ptr_add(px, i), fma(v, dt8, p));
+        i = i + 8;
+    }
+}
+```
+
+---
+
+## ドキュメント・ディレクトリ構成
+
+- [DESIGN.md](DESIGN.md) — 設計思想・決定事項・ロードマップメモ
+- [docs/LANGUAGE.md](docs/LANGUAGE.md) — **Lane v0.3 言語リファレンス**（型・構文・SIMD・ディレクティブ・CLI・JSONレポート仕様）
+- `lane/` — コンパイラ本体（Python フロントエンド → LLVM IR → `clang` ネイティブ化）
+- `bin/lane` — CLI エントリポイント
+- `tools/lane_eval.py` — AI 最適化ループ用のビルド・レポート・ベンチマーク評価ツール
+- `examples/` — デモおよび C (`clang -O3`) 比較ベンチマーク集
+  - `examples/particle_bench/` — 3D SoA パーティクル積分
+  - `examples/collision_bench/` — 3D 地面バウンド＋球体衝突物理
+  - `examples/ray_bench/` — レイ vs 球体群 交差判定（10.5x）
+  - `examples/culling_bench/` — 3D フラスタムカリング＋ストリーム圧縮（12.8x）
+  - `examples/vm_bench/` — バイトコードVM `switch` vs `musttail`
+  - `examples/vm_demo/` — `import` を使ったマルチファイル構成デモ
+- `tests/` — エンドツーエンド自動テストスイート

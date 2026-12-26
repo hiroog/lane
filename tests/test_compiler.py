@@ -464,6 +464,18 @@ class LaneCompilerTests(unittest.TestCase):
             self.assertIn("lane alias check failed in fn 'add_noalias'", bad_proc.stderr)
             self.assertIn("'dst' and 'src' overlap", bad_proc.stderr)
 
+    def test_v03_ctz_and_popcnt(self) -> None:
+        src = """
+        extern "C" fn printf(fmt: *const u8, a: u32, b: u32) -> i32;
+        fn main() -> i32 {
+            let x: u32 = 0x58; // binary 0101_1000 -> ctz=3, popcnt=3
+            printf("%u %u\\n", ctz(x), popcnt(x));
+            return 0;
+        }
+        """
+        res = self._compile_and_run(src)
+        self.assertEqual(res.stdout.strip(), "3 3")
+
 
 if __name__ == "__main__":
     unittest.main()

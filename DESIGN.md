@@ -160,6 +160,8 @@ fn integrate_x(
 - [x] **AI最適化＆ベンチマーク評価基盤（`tools/lane_eval.py`）**:
   - バイトコードVM対決（`examples/vm_bench/`）：レジスタ固定 `musttail` ディスパッチがランダム命令列で C `-O3` `switch` 比 **1.11倍**、構造化命令列で Lane `switch` が **1.32倍**。
   - レイトレーシング交差判定（`examples/ray_bench/`、4,096球 × 2,048レイ）：C `-O3`（11.52ms）に対し、Lane の段階的AI最適化（分岐レスSIMD 3.14ms → `any(mask8)` 早期スキップ 1.71ms → 4レイパケット 1.25ms → 順次評価チューニング **1.10ms**）で **10.51倍高速（7.65 G ray-sphere/sec、結果完全一致）** を達成。
+  - 3D フラスタムカリング＋ストリーム圧縮（`examples/culling_bench/`、262,144エンティティ × 100フレーム、`ctz`/`popcnt` 追加）：ランダム配置で完全分岐レス圧縮（`br=2`）が **12.76倍高速（29.86ms / 878M entities/sec）**、クラスタ配置で早期2平面スキップ＋256bit一括ストアが **4.12倍高速（14.91ms / 1.76G entities/sec）**（出力IDリスト完全一致）。
+- [x] **ドキュメント整備**: `README.md` および言語リファレンス `docs/LANGUAGE.md` を作成。
 
 ### 今後の検討メモ（v0.4 以降）
 - `union`、Atomic / Fence

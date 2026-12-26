@@ -695,6 +695,14 @@ class Checker:
                 raise TypeError_(f"bitmask requires maskN, got {mt.pretty()}", expr.span)
             return U32
 
+        if name in ("ctz", "popcnt"):
+            if len(expr.args) != 1 or not isinstance(expr.args[0], Expr):
+                raise TypeError_(f"{name} expects (int)", expr.span)
+            ta = self._check_expr(expr.args[0], expected=expected)
+            if not isinstance(ta, IntType):
+                raise TypeError_(f"{name} requires integer type, got {ta.pretty()}", expr.span)
+            return ta
+
         if name == "shuffle":
             if len(expr.args) < 3 or not isinstance(expr.args[0], Expr) or not isinstance(expr.args[1], Expr):
                 raise TypeError_("shuffle expects (vecA, vecB, lane_idx...)", expr.span)
