@@ -80,7 +80,7 @@ def invoke_clang(
     elif mode == "obj":
         cmd += ["-c", "-o", str(output_path)]
     elif mode == "exe":
-        cmd += ["-o", str(output_path), "-lm"]
+        cmd += ["-o", str(output_path), "-lm", "-pthread"]
         for lib in link_libs or []:
             cmd.append(f"-l{lib}")
     else:

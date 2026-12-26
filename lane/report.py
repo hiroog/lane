@@ -162,7 +162,7 @@ def build_report(
         fns_out.append(entry)
 
     return {
-        "compiler": "lane 0.3.0",
+        "compiler": "lane 0.4.0",
         "source": source_path,
         "backend": backend_info or {},
         "timings_ms": timings_ms or {},

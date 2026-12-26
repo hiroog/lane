@@ -924,6 +924,66 @@ class CodeGen:
             self._emit(f"{res} = call {t_ir} {iname}({t_ir} {va})")
             return res
 
+        if name == "fence":
+            assert isinstance(expr.args[0], IdentExpr)
+            ord_ir = self._llvm_ordering(expr.args[0].name)
+            self._emit(f"fence {ord_ir}")
+            return ""
+
+        if name == "atomic_load":
+            assert isinstance(expr.args[0], Expr) and isinstance(expr.args[1], IdentExpr)
+            ptr = self._gen_expr(expr.args[0])
+            ord_ir = self._llvm_ordering(expr.args[1].name)
+            t_ir = self._llvm_val_type(res_ty)
+            res = self._fresh_reg("ald")
+            self._emit(f"{res} = load atomic {t_ir}, ptr {ptr} {ord_ir}, align {res_ty.align()}")
+            return res
+
+        if name == "atomic_store":
+            assert isinstance(expr.args[0], Expr) and isinstance(expr.args[1], Expr) and isinstance(expr.args[2], IdentExpr)
+            ptr = self._gen_expr(expr.args[0])
+            val = self._gen_expr(expr.args[1])
+            pty = self.checked.expr_types[id(expr.args[0])]
+            assert isinstance(pty, PtrType)
+            ord_ir = self._llvm_ordering(expr.args[2].name)
+            t_ir = self._llvm_val_type(pty.elem)
+            self._emit(f"store atomic {t_ir} {val}, ptr {ptr} {ord_ir}, align {pty.elem.align()}")
+            return ""
+
+        if name in ("atomic_add", "atomic_sub", "atomic_xchg"):
+            assert isinstance(expr.args[0], Expr) and isinstance(expr.args[1], Expr) and isinstance(expr.args[2], IdentExpr)
+            ptr = self._gen_expr(expr.args[0])
+            val = self._gen_expr(expr.args[1])
+            ord_ir = self._llvm_ordering(expr.args[2].name)
+            rmw_op = {"atomic_add": "add", "atomic_sub": "sub", "atomic_xchg": "xchg"}[name]
+            t_ir = self._llvm_val_type(res_ty)
+            res = self._fresh_reg("armw")
+            self._emit(f"{res} = atomicrmw {rmw_op} ptr {ptr}, {t_ir} {val} {ord_ir}, align {res_ty.align()}")
+            return res
+
+        if name == "atomic_cas":
+            assert (
+                isinstance(expr.args[0], Expr)
+                and isinstance(expr.args[1], Expr)
+                and isinstance(expr.args[2], Expr)
+                and isinstance(expr.args[3], IdentExpr)
+            )
+            ptr = self._gen_expr(expr.args[0])
+            exp_v = self._gen_expr(expr.args[1])
+            des_v = self._gen_expr(expr.args[2])
+            pty = self.checked.expr_types[id(expr.args[0])]
+            assert isinstance(pty, PtrType)
+            ord_ir = self._llvm_ordering(expr.args[3].name)
+            fail_ord = "acquire" if ord_ir in ("acquire", "acq_rel") else ("seq_cst" if ord_ir == "seq_cst" else "monotonic")
+            t_ir = self._llvm_val_type(pty.elem)
+            pair = self._fresh_reg("cas.pair")
+            ok = self._fresh_reg("cas.ok")
+            self._emit(
+                f"{pair} = cmpxchg ptr {ptr}, {t_ir} {exp_v}, {t_ir} {des_v} {ord_ir} {fail_ord}, align {pty.elem.align()}"
+            )
+            self._emit(f"{ok} = extractvalue {{ {t_ir}, i1 }} {pair}, 1")
+            return ok
+
         if name == "shuffle":
             assert isinstance(expr.args[0], Expr) and isinstance(expr.args[1], Expr)
             assert isinstance(res_ty, VecType)
@@ -1091,6 +1151,9 @@ class CodeGen:
         res = self._fresh_reg("call")
         self._emit(f"{res} = call {cc_str}{fn_sig_ir} @{sig.name}({', '.join(arg_parts)})")
         return res
+
+    def _llvm_ordering(self, name: str) -> str:
+        return "monotonic" if name == "relaxed" else name
 
     def _gen_cast(self, val: str, src: LaneType, dst: LaneType) -> str:
         if src == dst:

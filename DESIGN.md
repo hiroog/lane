@@ -166,8 +166,13 @@ fn integrate_x(
   - 4ファイル `import` 構成（`scene.lane`, `intersect.lane`, `render.lane`, `main.lane`）＋可変長 `extern "C"` (`...`) 対応。
   - 1280×720 4xAA・64球・4バウンス鏡面反射・影・チェッカーボード床を 100% Lane でレンダリング（`render_lane.png`）。シングルスレッド **331 ms（3.01 FPS）** で、同等の C `-O3 -march=native` 版（`1,083 ms / 0.92 FPS`）に対し **3.26倍高速**。
 
-### 今後の検討メモ（v0.4 以降）
-- `union`、Atomic / Fence
+- [x] **v0.4 Atomic / Fence & マルチコア並列化**:
+  - `atomic_load` / `atomic_store` / `atomic_add` / `atomic_sub` / `atomic_xchg` / `atomic_cas` / `fence`（明示メモリオーダリング `relaxed`, `acquire`, `release`, `acq_rel`, `seq_cst`）および `-pthread` 自動リンクを実装。
+  - 100% Lane 3D レイトレーサーを `atomic_add` 動的ワークスティーリングで 6コア並列化し、**92.71 ms（10.79 FPS、ビット完全一致）** を達成（6コア C `-O3` 292.84 ms 比 **3.16倍**、1コア C `-O3` 1,195 ms 比 **12.89倍**）。
+
+### 今後の検討メモ（v0.5 以降）
+- `union`
 - 浮動小数点最適化の明示制御（strict IEEE-754 vs `@fastmath`）
+- マルチターゲット出力の実証（ARM64 NEON / WebAssembly SIMD128）
 - AI自律最適化エージェント（ベンチマーク＋`--report=json` の自動探索ループ）
 - コンパイラ本体のネイティブ化（Rust + Cranelift またはセルフホスト）

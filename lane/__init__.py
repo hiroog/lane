@@ -1,3 +1,3 @@
-"""Lane v0.3 compiler package."""
+"""Lane v0.4 compiler package."""
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"

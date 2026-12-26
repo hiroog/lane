@@ -2,10 +2,13 @@
 // Renders the exact same 1280x720 4xAA, 64-sphere, 4-bounce scene as examples/raytracer/*.lane
 
 #include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
+#include <unistd.h>
 
 typedef struct __attribute__((aligned(64))) {
     float *sx, *sy, *sz, *sr2;
@@ -191,12 +194,15 @@ static inline Rgb shade_ray(const Scene *restrict s, float ox, float oy, float o
 }
 
 __attribute__((noinline))
-static void render_frame_c(const Scene *restrict s, uint64_t width, uint64_t height, uint8_t *restrict fb) {
+static void render_rows_c(
+    const Scene *restrict s, uint64_t width, uint64_t height,
+    uint64_t y_start, uint64_t y_end, uint8_t *restrict fb
+) {
     const float cam_x = 0.0f, cam_y = 3.2f, cam_z = -9.2f;
     const float fwd_y = -0.2325711f, fwd_z = 0.9725794f;
     const float up_y  =  0.9725794f, up_z  = 0.2325711f;
     const float wf = (float)width, hf = (float)height, aspect = wf / hf, fov_scale = 0.62f;
-    for (uint64_t y = 0; y < height; y++) {
+    for (uint64_t y = y_start; y < y_end; y++) {
         uint64_t row_off = y * width * 3;
         for (uint64_t x = 0; x < width; x++) {
             float sr = 0, sg = 0, sb = 0;
@@ -221,6 +227,40 @@ static void render_frame_c(const Scene *restrict s, uint64_t width, uint64_t hei
     }
 }
 
+typedef struct {
+    _Alignas(64) atomic_uint_fast64_t next_row;
+    const Scene *s;
+    uint8_t *fb;
+    uint64_t w, h, strip;
+} CJob;
+
+static void *c_worker(void *arg) {
+    CJob *job = (CJob *)arg;
+    for (;;) {
+        uint64_t y0 = atomic_fetch_add_explicit(&job->next_row, job->strip, memory_order_relaxed);
+        if (y0 >= job->h) break;
+        uint64_t y1 = y0 + job->strip;
+        if (y1 > job->h) y1 = job->h;
+        render_rows_c(job->s, job->w, job->h, y0, y1, job->fb);
+    }
+    return NULL;
+}
+
+static void render_frame_c_mt(const Scene *s, uint64_t w, uint64_t h, uint8_t *fb, uint64_t nthreads) {
+    CJob job;
+    atomic_init(&job.next_row, 0);
+    job.s = s; job.fb = fb; job.w = w; job.h = h; job.strip = 4;
+    if (nthreads > 32) nthreads = 32;
+    pthread_t tids[32];
+    for (uint64_t t = 0; t + 1 < nthreads; t++) {
+        pthread_create(&tids[t], NULL, c_worker, &job);
+    }
+    c_worker(&job);
+    for (uint64_t t = 0; t + 1 < nthreads; t++) {
+        pthread_join(tids[t], NULL);
+    }
+}
+
 static double now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -229,25 +269,33 @@ static double now_ms(void) {
 
 int main(void) {
     const uint64_t w = 1280, h = 720, fb_size = w * h * 3;
+    long nc = sysconf(_SC_NPROCESSORS_ONLN);
+    uint64_t ncpus = nc > 1 ? (uint64_t)nc : 1;
     Scene s = scene_create();
     uint8_t *fb = aligned_alloc(64, fb_size);
 
-    double best_ms = 1e30;
+    double best_st = 1e30;
     for (int r = 0; r < 3; r++) {
         double t0 = now_ms();
-        render_frame_c(&s, w, h, fb);
+        render_rows_c(&s, w, h, 0, h, fb);
         double dt = now_ms() - t0;
-        if (dt < best_ms) best_ms = dt;
+        if (dt < best_st) best_st = dt;
     }
-    printf("C (-O3 -march=native): %llux%llu (4xAA, 64 spheres, 4 bounces) -> %.2f ms (%.2f FPS)\n",
-           (unsigned long long)w, (unsigned long long)h, best_ms, 1000.0 / best_ms);
+    printf("C (1T -O3)           : %llux%llu (4xAA, 64 spheres, 4b) -> %6.2f ms (%5.2f FPS)\n",
+           (unsigned long long)w, (unsigned long long)h, best_st, 1000.0 / best_st);
 
-    FILE *fp = fopen("examples/raytracer/render_c.ppm", "wb");
-    if (fp) {
-        fprintf(fp, "P6\n%llu %llu\n255\n", (unsigned long long)w, (unsigned long long)h);
-        fwrite(fb, 1, fb_size, fp);
-        fclose(fp);
+    render_frame_c_mt(&s, w, h, fb, ncpus); // warmup
+    double best_mt = 1e30;
+    for (int r = 0; r < 5; r++) {
+        double t0 = now_ms();
+        render_frame_c_mt(&s, w, h, fb, ncpus);
+        double dt = now_ms() - t0;
+        if (dt < best_mt) best_mt = dt;
     }
+    printf("C (%lluT lock-free -O3): %llux%llu (4xAA, 64 spheres, 4b) -> %6.2f ms (%5.2f FPS)  [scaling=%.2fx]\n",
+           (unsigned long long)ncpus, (unsigned long long)w, (unsigned long long)h,
+           best_mt, 1000.0 / best_mt, best_st / best_mt);
+
     free(fb);
     free(s.sx); free(s.sy); free(s.sz); free(s.sr2);
     free(s.mr); free(s.mg); free(s.mb); free(s.mrefl);

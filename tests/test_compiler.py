@@ -490,6 +490,80 @@ class LaneCompilerTests(unittest.TestCase):
         res = self._compile_and_run(src)
         self.assertEqual(res.stdout.strip(), "1.50 2.25 7")
 
+    def test_v04_atomics_fence_and_multithreaded_pthread(self) -> None:
+        src = """
+        extern "C" fn pthread_create(
+            thread: *u64,
+            attr: *const u8,
+            start: fn(*u8) -> *u8,
+            arg: *u8,
+        ) -> i32;
+        extern "C" fn pthread_join(thread: u64, retval: *u8) -> i32;
+        extern "C" fn printf(fmt: *const u8, ...) -> i32;
+
+        struct align(64) Shared {
+            add_counter: u64,
+            cas_counter: u64,
+            flag: u32,
+        }
+
+        fn worker(arg: *u8) -> *u8 {
+            let sh: *Shared = cast(arg, *Shared);
+            var i: u64 = 0;
+            loop {
+                if i >= 10000 { break; }
+                atomic_add(&sh.add_counter, 1, relaxed);
+                // Lock-free CAS increment loop
+                loop {
+                    let cur: u64 = atomic_load(&sh.cas_counter, relaxed);
+                    if atomic_cas(&sh.cas_counter, cur, cur + 1, acq_rel) {
+                        break;
+                    }
+                }
+                i = i + 1;
+            }
+            fence(release);
+            atomic_store(&sh.flag, 1, release);
+            return cast(0, *u8);
+        }
+
+        fn main() -> i32 {
+            var sh: Shared = Shared { add_counter: 0, cas_counter: 0, flag: 0 };
+            var tids: [u64; 4];
+            let null_ptr: *const u8 = cast(0, *const u8);
+            var t: u64 = 0;
+            loop {
+                if t >= 4 { break; }
+                pthread_create(&tids[t], null_ptr, worker, cast(&sh, *u8));
+                t = t + 1;
+            }
+            t = 0;
+            loop {
+                if t >= 4 { break; }
+                pthread_join(tids[t], cast(0, *u8));
+                t = t + 1;
+            }
+            fence(acquire);
+            let old_xchg: u32 = atomic_xchg(&sh.flag, 2, seq_cst);
+            let a: u64 = atomic_load(&sh.add_counter, seq_cst);
+            let c: u64 = atomic_load(&sh.cas_counter, seq_cst);
+            let prev_sub: u64 = atomic_sub(&sh.add_counter, 100, relaxed);
+            printf("%llu %llu %u %llu %llu\\n", a, c, old_xchg, prev_sub, atomic_load(&sh.add_counter, relaxed));
+            return 0;
+        }
+        """
+        res = self._compile_and_run(src)
+        self.assertEqual(res.stdout.strip(), "40000 40000 1 40000 39900")
+
+        # Const pointer atomic write must be rejected
+        bad = """
+        fn bad(p: *const u64) -> void {
+            atomic_add(p, 1, relaxed);
+        }
+        """
+        with self.assertRaises(TypeError_):
+            compile_source(bad)
+
 
 if __name__ == "__main__":
     unittest.main()

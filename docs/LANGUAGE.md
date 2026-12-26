@@ -1,4 +1,4 @@
-# Lane v0.3 言語リファレンス
+# Lane v0.4 言語リファレンス
 
 人間とAIエージェントの双方が短時間で正確に Lane コードを書けるようにまとめた仕様リファレンスです。
 
@@ -136,6 +136,16 @@ musttail return table[next_op](ip, table, acc);
 - `store_nt(ptr, val)` — Non-temporal 書き込み（キャッシュ非汚染）
 - `ptr_add(ptr, offset)` — 要素単位のポインタ加算
 - `prefetch_r(ptr, locality)` / `prefetch_w(ptr, locality)`（`locality` は `0..3`）
+
+### Atomic・メモリオーダリング・並列（v0.4）
+メモリオーダリングは識別子で明示します：`relaxed` / `acquire` / `release` / `acq_rel` / `seq_cst`。
+実行ファイル生成時は `-pthread` が自動リンクされるため、`extern "C" fn pthread_create(...)` 等と組み合わせてそのままマルチスレッド実行できます。
+
+- `atomic_load(ptr, ordering) -> T`（`relaxed | acquire | seq_cst`）
+- `atomic_store(ptr, val, ordering) -> void`（`relaxed | release | seq_cst`）
+- `atomic_add(ptr, val, ordering) -> T` / `atomic_sub` / `atomic_xchg`（旧値を返す RMW）
+- `atomic_cas(ptr, expected, desired, ordering) -> bool`（成功時 `true`）
+- `fence(ordering) -> void`（`acquire | release | acq_rel | seq_cst`）
 
 ### 型変換・レイアウト・ビット操作・ヒント
 - `cast(expr, TargetType)` — 明示的な値変換

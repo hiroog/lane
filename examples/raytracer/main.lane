@@ -1,4 +1,4 @@
-// 100% Pure-Lane 3D Raytracer Entry Point (renders 1280x720 4xAA PPM image & reports FPS)
+// 100% Pure-Lane 3D Raytracer Entry Point (1-thread + Lock-Free Multicore Work-Stealing!)
 import "scene.lane";
 import "render.lane";
 
@@ -8,6 +8,7 @@ struct Timespec {
 }
 
 extern "C" fn clock_gettime(clk_id: i32, tp: *Timespec) -> i32;
+extern "C" fn sysconf(name: i32) -> i64;
 extern "C" fn fopen(path: *const u8, mode: *const u8) -> *u8;
 extern "C" fn fprintf(stream: *u8, fmt: *const u8, ...) -> i32;
 extern "C" fn fwrite(ptr: *const u8, size: u64, nmemb: u64, stream: *u8) -> u64;
@@ -16,45 +17,74 @@ extern "C" fn printf(fmt: *const u8, ...) -> i32;
 
 fn now_ms() -> f64 {
     var ts: Timespec = Timespec { tv_sec: 0, tv_nsec: 0 };
-    clock_gettime(1, &ts); // CLOCK_MONOTONIC = 1
+    clock_gettime(1, &ts);
     return cast(ts.tv_sec, f64) * 1000.0 + cast(ts.tv_nsec, f64) * 1.0e-6;
+}
+
+fn fnv1a_hash(buf: *const u8, n: u64) -> u64 {
+    var h: u64 = 1469598103934665603;
+    var i: u64 = 0;
+    loop {
+        if i >= n { break; }
+        h = (h ^ cast(buf[i], u64)) * 1099511628211;
+        i = i + 1;
+    }
+    return h;
 }
 
 fn main() -> i32 {
     let width: u64 = 1280;
     let height: u64 = 720;
     let fb_size: u64 = width * height * 3;
+    let ncpus_raw: i64 = sysconf(84); // _SC_NPROCESSORS_ONLN = 84 on Linux
+    let ncpus: u64 = select(ncpus_raw > 1, cast(ncpus_raw, u64), 1);
 
     var scene: Scene = scene_create();
-    let fb: *u8 = aligned_alloc(64, fb_size);
+    let fb_st: *u8 = aligned_alloc(64, fb_size);
+    let fb_mt: *u8 = aligned_alloc(64, fb_size);
 
-    // Best of 3 runs (matches ref_c.c benchmark methodology)
-    var best_ms: f64 = 1.0e30;
+    // 1. Single-threaded benchmark (best of 3)
+    var best_st: f64 = 1.0e30;
     var r: i32 = 0;
     loop {
         if r >= 3 { break; }
         let t0: f64 = now_ms();
-        render_frame(&scene, width, height, fb);
-        let dt_ms: f64 = now_ms() - t0;
-        if dt_ms < best_ms {
-            best_ms = dt_ms;
-        }
+        render_frame(&scene, width, height, fb_st);
+        let dt: f64 = now_ms() - t0;
+        if dt < best_st { best_st = dt; }
         r = r + 1;
     }
-    let fps: f64 = 1000.0 / best_ms;
+    let hash_st: u64 = fnv1a_hash(fb_st, fb_size);
 
-    printf("Lane (100%% Lane AVX2): %llux%llu (4xAA, 64 spheres, 4 bounces) -> %.2f ms (%.2f FPS)\n",
-           width, height, best_ms, fps);
+    // 2. Multicore lock-free work-stealing benchmark (best of 5)
+    render_frame_mt(&scene, width, height, fb_mt, ncpus); // warmup
+    var best_mt: f64 = 1.0e30;
+    r = 0;
+    loop {
+        if r >= 5 { break; }
+        let t0: f64 = now_ms();
+        render_frame_mt(&scene, width, height, fb_mt, ncpus);
+        let dt: f64 = now_ms() - t0;
+        if dt < best_mt { best_mt = dt; }
+        r = r + 1;
+    }
+    let hash_mt: u64 = fnv1a_hash(fb_mt, fb_size);
+
+    printf("Lane (1T AVX2)       : %llux%llu (4xAA, 64 spheres, 4b) -> %6.2f ms (%5.2f FPS)\n",
+           width, height, best_st, 1000.0 / best_st);
+    printf("Lane (%lluT lock-free)  : %llux%llu (4xAA, 64 spheres, 4b) -> %6.2f ms (%5.2f FPS)  [scaling=%.2fx, bit_exact=%d]\n",
+           ncpus, width, height, best_mt, 1000.0 / best_mt, best_st / best_mt, select(hash_st == hash_mt, 1, 0));
 
     // Write binary PPM (P6)
     let fp: *u8 = fopen("examples/raytracer/render_lane.ppm", "wb");
     if cast(fp, uptr) != 0 {
         fprintf(fp, "P6\n%llu %llu\n255\n", width, height);
-        fwrite(fb, 1, fb_size, fp);
+        fwrite(fb_mt, 1, fb_size, fp);
         fclose(fp);
     }
 
-    free(fb);
+    free(fb_st);
+    free(fb_mt);
     scene_destroy(&scene);
-    return 0;
+    return select(hash_st == hash_mt, 0, 1);
 }

@@ -711,6 +711,85 @@ class Checker:
                 raise TypeError_(f"{name} requires integer type, got {ta.pretty()}", expr.span)
             return ta
 
+        if name == "fence":
+            if len(expr.args) != 1 or not isinstance(expr.args[0], IdentExpr):
+                raise TypeError_("fence expects (ordering: acquire|release|acq_rel|seq_cst)", expr.span)
+            if expr.args[0].name not in ("acquire", "release", "acq_rel", "seq_cst"):
+                raise TypeError_(f"invalid fence ordering '{expr.args[0].name}'", expr.args[0].span)
+            return VOID
+
+        if name == "atomic_load":
+            if len(expr.args) != 2 or not isinstance(expr.args[0], Expr) or not isinstance(expr.args[1], IdentExpr):
+                raise TypeError_("atomic_load expects (ptr, ordering)", expr.span)
+            pty = self._check_expr(expr.args[0])
+            if not isinstance(pty, PtrType) or not isinstance(pty.elem, (IntType, PtrType)):
+                raise TypeError_(f"atomic_load requires pointer to integer or pointer, got {pty.pretty()}", expr.span)
+            if expr.args[1].name not in ("relaxed", "acquire", "seq_cst"):
+                raise TypeError_(f"invalid atomic_load ordering '{expr.args[1].name}'", expr.args[1].span)
+            return pty.elem
+
+        if name == "atomic_store":
+            if (
+                len(expr.args) != 3
+                or not isinstance(expr.args[0], Expr)
+                or not isinstance(expr.args[1], Expr)
+                or not isinstance(expr.args[2], IdentExpr)
+            ):
+                raise TypeError_("atomic_store expects (ptr, value, ordering)", expr.span)
+            pty = self._check_expr(expr.args[0])
+            if not isinstance(pty, PtrType) or not isinstance(pty.elem, (IntType, PtrType)):
+                raise TypeError_(f"atomic_store requires pointer to integer or pointer, got {pty.pretty()}", expr.span)
+            if pty.is_const:
+                raise TypeError_(f"atomic_store cannot write through const pointer {pty.pretty()}", expr.span)
+            vty = self._check_expr(expr.args[1], expected=pty.elem)
+            if not self._types_compatible_for_assign(pty.elem, vty):
+                raise TypeError_(f"atomic_store value mismatch: expected {pty.elem.pretty()}, got {vty.pretty()}", expr.span)
+            if expr.args[2].name not in ("relaxed", "release", "seq_cst"):
+                raise TypeError_(f"invalid atomic_store ordering '{expr.args[2].name}'", expr.args[2].span)
+            return VOID
+
+        if name in ("atomic_add", "atomic_sub", "atomic_xchg"):
+            if (
+                len(expr.args) != 3
+                or not isinstance(expr.args[0], Expr)
+                or not isinstance(expr.args[1], Expr)
+                or not isinstance(expr.args[2], IdentExpr)
+            ):
+                raise TypeError_(f"{name} expects (ptr, value, ordering)", expr.span)
+            pty = self._check_expr(expr.args[0])
+            if not isinstance(pty, PtrType) or not isinstance(pty.elem, IntType):
+                raise TypeError_(f"{name} requires pointer to integer, got {pty.pretty()}", expr.span)
+            if pty.is_const:
+                raise TypeError_(f"{name} cannot write through const pointer {pty.pretty()}", expr.span)
+            vty = self._check_expr(expr.args[1], expected=pty.elem)
+            if vty != pty.elem:
+                raise TypeError_(f"{name} value mismatch: expected {pty.elem.pretty()}, got {vty.pretty()}", expr.span)
+            if expr.args[2].name not in ("relaxed", "acquire", "release", "acq_rel", "seq_cst"):
+                raise TypeError_(f"invalid {name} ordering '{expr.args[2].name}'", expr.args[2].span)
+            return pty.elem
+
+        if name == "atomic_cas":
+            if (
+                len(expr.args) != 4
+                or not isinstance(expr.args[0], Expr)
+                or not isinstance(expr.args[1], Expr)
+                or not isinstance(expr.args[2], Expr)
+                or not isinstance(expr.args[3], IdentExpr)
+            ):
+                raise TypeError_("atomic_cas expects (ptr, expected, desired, ordering)", expr.span)
+            pty = self._check_expr(expr.args[0])
+            if not isinstance(pty, PtrType) or not isinstance(pty.elem, (IntType, PtrType)):
+                raise TypeError_(f"atomic_cas requires pointer to integer or pointer, got {pty.pretty()}", expr.span)
+            if pty.is_const:
+                raise TypeError_(f"atomic_cas cannot write through const pointer {pty.pretty()}", expr.span)
+            ety = self._check_expr(expr.args[1], expected=pty.elem)
+            dty = self._check_expr(expr.args[2], expected=pty.elem)
+            if not self._types_compatible_for_assign(pty.elem, ety) or not self._types_compatible_for_assign(pty.elem, dty):
+                raise TypeError_(f"atomic_cas operand type mismatch for {pty.elem.pretty()}", expr.span)
+            if expr.args[3].name not in ("relaxed", "acquire", "release", "acq_rel", "seq_cst"):
+                raise TypeError_(f"invalid atomic_cas ordering '{expr.args[3].name}'", expr.args[3].span)
+            return BOOL
+
         if name == "shuffle":
             if len(expr.args) < 3 or not isinstance(expr.args[0], Expr) or not isinstance(expr.args[1], Expr):
                 raise TypeError_("shuffle expects (vecA, vecB, lane_idx...)", expr.span)
