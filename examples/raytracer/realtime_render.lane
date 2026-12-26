@@ -1,0 +1,539 @@
+// 100% Pure-Lane Realtime AVX-512 16-Wide Wavefront Renderer with Free 3D Camera & Direct BGRA Output
+// Supports both 4xAA (2x2 supersampling) and 1xAA (1 ray/px ultra-high FPS) modes!
+import "scene.lane";
+import "intersect.lane";
+
+struct Rgb16 {
+    r: f32x16,
+    g: f32x16,
+    b: f32x16,
+}
+
+struct align(64) Camera {
+    px: f32, py: f32, pz: f32, fov: f32,
+    rx: f32, ry: f32, rz: f32, aspect_fov: f32,
+    ux: f32, uy: f32, uz: f32, _pad0: f32,
+    fx: f32, fy: f32, fz: f32, _pad1: f32,
+}
+
+struct align(64) AtomicRowCounter {
+    next_row: u64,
+}
+
+struct align(64) RealtimeJob {
+    counter: *AtomicRowCounter,
+    scene: *const Scene,
+    pcache: *const PrimaryCache,
+    cam: *const Camera,
+    fb_bgra: *u32,
+    width: u64,
+    height: u64,
+    strip_rows: u64,
+    aa_mode: u32, // 1 = 1xAA (16 pixels/pkt), 4 = 4xAA (4 pixels/pkt)
+}
+
+@inline(always)
+fn floor_i32_16(x: f32x16) -> i32x16 {
+    let ix: i32x16 = cast(x, i32x16);
+    return select(x < cast(ix, f32x16), ix - splat(i32x16, 1), ix);
+}
+
+@inline(always)
+fn clamp01_16(x: f32x16) -> f32x16 {
+    return min(max(x, splat(f32x16, 0.0)), splat(f32x16, 1.0));
+}
+
+@inline(always)
+fn sky_color_16(dx: f32x16, dy: f32x16, dz: f32x16) -> Rgb16 {
+    let lx16: f32x16 = splat(f32x16, 0.53452248);
+    let ly16: f32x16 = splat(f32x16, 0.74833148);
+    let lz16: f32x16 = splat(f32x16, 0.39554664);
+    let one16: f32x16 = splat(f32x16, 1.0);
+    let half16: f32x16 = splat(f32x16, 0.5);
+
+    let t: f32x16 = clamp01_16(fma(dy, half16, half16));
+    let inv_t: f32x16 = one16 - t;
+
+    let sun_dot: f32x16 = max(fma(dx, lx16, fma(dy, ly16, dz * lz16)), splat(f32x16, 0.0));
+    let s2: f32x16 = sun_dot * sun_dot;
+    let s4: f32x16 = s2 * s2;
+    let s8: f32x16 = s4 * s4;
+    let s16: f32x16 = s8 * s8;
+    let glow: f32x16 = s16 * s16 * splat(f32x16, 1.4);
+
+    let r: f32x16 = fma(inv_t, splat(f32x16, 0.92), fma(t, splat(f32x16, 0.14), glow));
+    let g: f32x16 = fma(inv_t, splat(f32x16, 0.78), fma(t, splat(f32x16, 0.34), glow * splat(f32x16, 0.85)));
+    let b: f32x16 = fma(inv_t, splat(f32x16, 0.68), fma(t, splat(f32x16, 0.78), glow * splat(f32x16, 0.55)));
+    return Rgb16 { r: r, g: g, b: b };
+}
+
+// Gently animate the inner ring & floating spiral spheres each frame!
+fn scene_animate(s: *Scene, t_sec: f32) -> void {
+    // Centerpiece hero sphere gentle hover
+    s.sy[0] = 1.6 + 0.18 * sinf(t_sec * 1.4);
+
+    // Inner ring of 20 orbs rotates smoothly
+    var k: u64 = 0;
+    loop {
+        if k >= 20 { break; }
+        let kf: f32 = cast(k, f32);
+        let angle: f32 = kf * 0.314159265 + t_sec * 0.35;
+        let rad_ring: f32 = 5.4;
+        s.sx[4 + k] = cosf(angle) * rad_ring;
+        s.sz[4 + k] = sinf(angle) * rad_ring;
+        let r: f32 = 0.42 + 0.12 * sinf(kf * 0.314159265 * 3.0);
+        let bob: f32 = select((k & 1) == 0, 0.25 + 0.25 * sinf(t_sec * 2.2 + kf * 0.6), 0.0);
+        s.sy[4 + k] = r + bob;
+        k = k + 1;
+    }
+
+    // Floating outer spheres bob softly
+    k = 0;
+    loop {
+        if k >= 40 { break; }
+        if (k & 3) == 0 {
+            let kf: f32 = cast(k, f32);
+            let r: f32 = 0.35 + 0.25 * abs(sinf(kf * 0.73));
+            let float_h: f32 = 1.3 + 0.7 * sinf(kf + t_sec * 1.7);
+            s.sy[24 + k] = r + float_h;
+        }
+        k = k + 1;
+    }
+}
+
+@inline(never)
+@hot
+@cc(fast)
+fn shade_packet16_rt(
+    s: *const Scene,
+    pc: *const PrimaryCache,
+    cam_x: f32, cam_y: f32, cam_z: f32,
+    rdx: *const f32, rdy: *const f32, rdz: *const f32,
+    init_t: *const f32, init_idx: *const i32,
+    out_r: *f32, out_g: *f32, out_b: *f32,
+) -> void {
+    let zero16: f32x16 = splat(f32x16, 0.0);
+    let one16: f32x16  = splat(f32x16, 1.0);
+    let lx16: f32x16   = splat(f32x16, 0.53452248);
+    let ly16: f32x16   = splat(f32x16, 0.74833148);
+    let lz16: f32x16   = splat(f32x16, 0.39554664);
+
+    var ox: f32x16 = splat(f32x16, cam_x);
+    var oy: f32x16 = splat(f32x16, cam_y);
+    var oz: f32x16 = splat(f32x16, cam_z);
+    var dx: f32x16 = load_unaligned(f32x16, rdx);
+    var dy: f32x16 = load_unaligned(f32x16, rdy);
+    var dz: f32x16 = load_unaligned(f32x16, rdz);
+    var cur_t: f32x16   = load_unaligned(f32x16, init_t);
+    var cur_idx: i32x16 = load_unaligned(i32x16, init_idx);
+
+    var acc_r: f32x16 = zero16;
+    var acc_g: f32x16 = zero16;
+    var acc_b: f32x16 = zero16;
+    var att_r: f32x16 = one16;
+    var att_g: f32x16 = one16;
+    var att_b: f32x16 = one16;
+
+    var active: mask16 = cur_idx == cur_idx;
+
+    var bit_arr: [u32; 16];
+    bit_arr[0] = 1;     bit_arr[1] = 2;     bit_arr[2] = 4;     bit_arr[3] = 8;
+    bit_arr[4] = 16;    bit_arr[5] = 32;    bit_arr[6] = 64;    bit_arr[7] = 128;
+    bit_arr[8] = 256;   bit_arr[9] = 512;   bit_arr[10] = 1024; bit_arr[11] = 2048;
+    bit_arr[12] = 4096; bit_arr[13] = 8192; bit_arr[14] = 16384; bit_arr[15] = 32768;
+    let bit_lanes: u32x16 = load_unaligned(u32x16, &bit_arr[0]);
+    let uzero16: u32x16   = splat(u32x16, 0);
+
+    var bounce: i32 = 0;
+    loop {
+        if bounce >= 4 { break; }
+
+        if bounce > 0 {
+            var next_t: [f32; 16];
+            var next_idx: [i32; 16];
+            trace_closest_packet16(s, ox, oy, oz, dx, dy, dz, bitmask(active), &next_t[0], &next_idx[0]);
+            cur_t = load_unaligned(f32x16, &next_t[0]);
+            cur_idx = load_unaligned(i32x16, &next_idx[0]);
+        }
+
+        let is_sky: mask16 = active & (cur_idx == splat(i32x16, -2));
+        if any(is_sky) {
+            let sky: Rgb16 = sky_color_16(dx, dy, dz);
+            acc_r = select(is_sky, fma(att_r, sky.r, acc_r), acc_r);
+            acc_g = select(is_sky, fma(att_g, sky.g, acc_g), acc_g);
+            acc_b = select(is_sky, fma(att_b, sky.b, acc_b), acc_b);
+            active = active & !is_sky;
+            if !any(active) { break; }
+        }
+
+        let px: f32x16 = fma(dx, cur_t, ox);
+        let py: f32x16 = fma(dy, cur_t, oy);
+        let pz: f32x16 = fma(dz, cur_t, oz);
+
+        let cx: i32x16 = floor_i32_16(px * splat(f32x16, 0.65));
+        let cz: i32x16 = floor_i32_16(pz * splat(f32x16, 0.65));
+        let is_light: mask16 = ((cx ^ cz) & splat(i32x16, 1)) == splat(i32x16, 0);
+
+        var nx: f32x16     = zero16;
+        var ny: f32x16     = one16;
+        var nz: f32x16     = zero16;
+        var base_r: f32x16 = select(is_light, splat(f32x16, 0.86), splat(f32x16, 0.16));
+        var base_g: f32x16 = select(is_light, splat(f32x16, 0.84), splat(f32x16, 0.19));
+        var base_b: f32x16 = select(is_light, splat(f32x16, 0.80), splat(f32x16, 0.24));
+        var refl: f32x16   = select(is_light, splat(f32x16, 0.22), splat(f32x16, 0.32));
+
+        let is_sph: mask16 = active & (cur_idx >= splat(i32x16, 0));
+        if any(is_sph) {
+            var id_arr: [i32; 16];
+            store_unaligned(&id_arr[0], cur_idx);
+            var scx: [f32; 16]; var scy: [f32; 16]; var scz: [f32; 16];
+            var smr: [f32; 16]; var smg: [f32; 16]; var smb: [f32; 16]; var smrf: [f32; 16];
+            var m: u32 = bitmask(is_sph);
+            loop {
+                if m == 0 { break; }
+                let lane: u64 = cast(ctz(m), u64);
+                m = m & (m - 1);
+                let sid: u64 = cast(id_arr[lane], u64);
+                scx[lane]  = s.sx[sid];
+                scy[lane]  = s.sy[sid];
+                scz[lane]  = s.sz[sid];
+                smr[lane]  = s.mr[sid];
+                smg[lane]  = s.mg[sid];
+                smb[lane]  = s.mb[sid];
+                smrf[lane] = s.mrefl[sid];
+            }
+            let gx: f32x16 = px - load_unaligned(f32x16, &scx[0]);
+            let gy: f32x16 = py - load_unaligned(f32x16, &scy[0]);
+            let gz: f32x16 = pz - load_unaligned(f32x16, &scz[0]);
+            let g2: f32x16 = fma(gx, gx, fma(gy, gy, gz * gz));
+            let inv_len: f32x16 = one16 / sqrt(select(is_sph, g2, one16));
+            nx     = select(is_sph, gx * inv_len, nx);
+            ny     = select(is_sph, gy * inv_len, ny);
+            nz     = select(is_sph, gz * inv_len, nz);
+            base_r = select(is_sph, load_unaligned(f32x16, &smr[0]),  base_r);
+            base_g = select(is_sph, load_unaligned(f32x16, &smg[0]),  base_g);
+            base_b = select(is_sph, load_unaligned(f32x16, &smb[0]),  base_b);
+            refl   = select(is_sph, load_unaligned(f32x16, &smrf[0]), refl);
+        }
+
+        let eps16: f32x16 = splat(f32x16, 0.002);
+        let sox: f32x16 = fma(nx, eps16, px);
+        let soy: f32x16 = fma(ny, eps16, py);
+        let soz: f32x16 = fma(nz, eps16, pz);
+        let sh_bits: u32 = trace_shadow_packet16(s, pc, sox, soy, soz, bitmask(active));
+        let in_shadow: mask16 = (splat(u32x16, sh_bits) & bit_lanes) != uzero16;
+
+        let ndotl: f32x16 = max(fma(nx, lx16, fma(ny, ly16, nz * lz16)), zero16);
+        let diff: f32x16  = select(in_shadow, zero16, ndotl);
+
+        let hemi: f32x16  = fma(ny, splat(f32x16, 0.5), splat(f32x16, 0.5));
+        let amb_r: f32x16 = fma(hemi, splat(f32x16, 0.14), splat(f32x16, 0.06));
+        let amb_g: f32x16 = fma(hemi, splat(f32x16, 0.18), splat(f32x16, 0.06));
+        let amb_b: f32x16 = fma(hemi, splat(f32x16, 0.26), splat(f32x16, 0.07));
+
+        var lit_r: f32x16 = base_r * fma(diff, splat(f32x16, 1.15), amb_r);
+        var lit_g: f32x16 = base_g * fma(diff, splat(f32x16, 1.08), amb_g);
+        var lit_b: f32x16 = base_b * fma(diff, splat(f32x16, 0.96), amb_b);
+
+        let spec_m: mask16 = active & !in_shadow & (ndotl > zero16);
+        if any(spec_m) {
+            let hx: f32x16 = lx16 - dx;
+            let hy: f32x16 = ly16 - dy;
+            let hz: f32x16 = lz16 - dz;
+            let hinv: f32x16 = one16 / sqrt(fma(hx, hx, fma(hy, hy, hz * hz)));
+            let ndoth: f32x16 = max(fma(nx, hx * hinv, fma(ny, hy * hinv, nz * hz * hinv)), zero16);
+            let p2: f32x16 = ndoth * ndoth;
+            let p4: f32x16 = p2 * p2;
+            let p8: f32x16 = p4 * p4;
+            let p16: f32x16 = p8 * p8;
+            let p32: f32x16 = p16 * p16;
+            let spec: f32x16 = select(spec_m, p32 * fma(refl, splat(f32x16, 0.85), splat(f32x16, 0.35)), zero16);
+            lit_r = lit_r + spec;
+            lit_g = fma(spec, splat(f32x16, 0.96), lit_g);
+            lit_b = fma(spec, splat(f32x16, 0.90), lit_b);
+        }
+
+        let fog: f32x16 = clamp01_16(fma(cur_t, splat(f32x16, -0.011), one16));
+        let fog_inv: f32x16 = one16 - fog;
+        let sky_fog: Rgb16 = sky_color_16(dx, max(dy, splat(f32x16, 0.05)), dz);
+        lit_r = fma(lit_r, fog, sky_fog.r * fog_inv);
+        lit_g = fma(lit_g, fog, sky_fog.g * fog_inv);
+        lit_b = fma(lit_b, fog, sky_fog.b * fog_inv);
+
+        let ndotv: f32x16 = clamp01_16(-(fma(dx, nx, fma(dy, ny, dz * nz))));
+        let om: f32x16 = one16 - ndotv;
+        let om2: f32x16 = om * om;
+        let fresnel: f32x16 = fma((one16 - refl) * (om2 * om2), splat(f32x16, 0.45), refl);
+        let eff_refl: f32x16 = fresnel * fog;
+        let keep: f32x16 = one16 - eff_refl;
+
+        acc_r = select(active, fma(att_r * keep, lit_r, acc_r), acc_r);
+        acc_g = select(active, fma(att_g * keep, lit_g, acc_g), acc_g);
+        acc_b = select(active, fma(att_b * keep, lit_b, acc_b), acc_b);
+
+        active = active & (eff_refl >= splat(f32x16, 0.03));
+        if !any(active) || bounce == 3 { break; }
+
+        let c35: f32x16 = splat(f32x16, 0.35);
+        let c65: f32x16 = splat(f32x16, 0.65);
+        att_r = att_r * eff_refl * fma(base_r, c65, c35);
+        att_g = att_g * eff_refl * fma(base_g, c65, c35);
+        att_b = att_b * eff_refl * fma(base_b, c65, c35);
+
+        let two_dn: f32x16 = splat(f32x16, 2.0) * fma(dx, nx, fma(dy, ny, dz * nz));
+        dx = fma(-two_dn, nx, dx);
+        dy = fma(-two_dn, ny, dy);
+        dz = fma(-two_dn, nz, dz);
+        ox = sox;
+        oy = soy;
+        oz = soz;
+
+        bounce = bounce + 1;
+    }
+
+    store_unaligned(out_r, acc_r);
+    store_unaligned(out_g, acc_g);
+    store_unaligned(out_b, acc_b);
+}
+
+// 4xAA mode: 4 pixels (16 rays) per packet -> writes 4 u32 BGRA pixels directly!
+@inline(never)
+@hot
+fn render_rows_cam_4xaa_bgra(
+    s: *const Scene,
+    pcache: *const PrimaryCache,
+    cam: *const Camera,
+    width: u64,
+    height: u64,
+    y_start: u64,
+    y_end: u64,
+    fb_bgra: *u32,
+) -> void {
+    let wf: f32 = cast(width, f32);
+    let hf: f32 = cast(height, f32);
+    let inv_wf: f32 = 1.0 / wf;
+    let inv_hf: f32 = 1.0 / hf;
+    let aspect_fov: f32 = cam.aspect_fov;
+    let fov_scale: f32 = cam.fov;
+    let u_step: f32 = inv_wf * 2.0 * aspect_fov;
+
+    let rx16: f32x16 = splat(f32x16, cam.rx);
+    let ry16: f32x16 = splat(f32x16, cam.ry);
+    let rz16: f32x16 = splat(f32x16, cam.rz);
+    let one16: f32x16 = splat(f32x16, 1.0);
+    let u_step16: f32x16 = splat(f32x16, u_step);
+    let afov16: f32x16   = splat(f32x16, aspect_fov);
+
+    let zero4: f32x4  = splat(f32x4, 0.0);
+    let one4: f32x4   = splat(f32x4, 1.0);
+    let tm35_4: f32x4 = splat(f32x4, 0.35);
+    let c255_4: f32x4 = splat(f32x4, 255.0);
+
+    var x_offs_arr: [f32; 16];
+    x_offs_arr[0]  = 0.25; x_offs_arr[1]  = 0.75; x_offs_arr[2]  = 0.25; x_offs_arr[3]  = 0.75;
+    x_offs_arr[4]  = 1.25; x_offs_arr[5]  = 1.75; x_offs_arr[6]  = 1.25; x_offs_arr[7]  = 1.75;
+    x_offs_arr[8]  = 2.25; x_offs_arr[9]  = 2.75; x_offs_arr[10] = 2.25; x_offs_arr[11] = 2.75;
+    x_offs_arr[12] = 3.25; x_offs_arr[13] = 3.75; x_offs_arr[14] = 3.25; x_offs_arr[15] = 3.75;
+    let x_offs16: f32x16 = load_unaligned(f32x16, &x_offs_arr[0]);
+
+    var rdx: [f32; 16]; var rdy: [f32; 16]; var rdz: [f32; 16];
+    var ht: [f32; 16]; var hidx: [i32; 16];
+    var cr: [f32; 16]; var cg: [f32; 16]; var cb: [f32; 16];
+
+    var y: u64 = y_start;
+    loop {
+        if @unlikely(y >= y_end) { break; }
+        let row_off: u64 = y * width;
+        let yf: f32 = cast(y, f32);
+        let v0: f32 = (1.0 - (yf + 0.25) * inv_hf * 2.0) * fov_scale;
+        let v1: f32 = (1.0 - (yf + 0.75) * inv_hf * 2.0) * fov_scale;
+
+        let bx0: f32 = fma(v0, cam.ux, cam.fx);
+        let by0: f32 = fma(v0, cam.uy, cam.fy);
+        let bz0: f32 = fma(v0, cam.uz, cam.fz);
+        let bx1: f32 = fma(v1, cam.ux, cam.fx);
+        let by1: f32 = fma(v1, cam.uy, cam.fy);
+        let bz1: f32 = fma(v1, cam.uz, cam.fz);
+
+        var bx_a: [f32; 16]; var by_a: [f32; 16]; var bz_a: [f32; 16];
+        var p: u64 = 0;
+        loop {
+            if p >= 16 { break; }
+            bx_a[p] = bx0; bx_a[p + 1] = bx0; bx_a[p + 2] = bx1; bx_a[p + 3] = bx1;
+            by_a[p] = by0; by_a[p + 1] = by0; by_a[p + 2] = by1; by_a[p + 3] = by1;
+            bz_a[p] = bz0; bz_a[p + 1] = bz0; bz_a[p + 2] = bz1; bz_a[p + 3] = bz1;
+            p = p + 4;
+        }
+        let bx16: f32x16 = load_unaligned(f32x16, &bx_a[0]);
+        let by16: f32x16 = load_unaligned(f32x16, &by_a[0]);
+        let bz16: f32x16 = load_unaligned(f32x16, &bz_a[0]);
+
+        var x: u64 = 0;
+        loop {
+            if @unlikely(x >= width) { break; }
+
+            let u16: f32x16 = fma(splat(f32x16, cast(x, f32)) + x_offs16, u_step16, -afov16);
+            let raw_x: f32x16 = fma(u16, rx16, bx16);
+            let raw_y: f32x16 = fma(u16, ry16, by16);
+            let raw_z: f32x16 = fma(u16, rz16, bz16);
+            let il16: f32x16  = one16 / sqrt(fma(raw_x, raw_x, fma(raw_y, raw_y, raw_z * raw_z)));
+            let dx16: f32x16  = raw_x * il16;
+            let dy16: f32x16  = raw_y * il16;
+            let dz16: f32x16  = raw_z * il16;
+            store_unaligned(&rdx[0], dx16);
+            store_unaligned(&rdy[0], dy16);
+            store_unaligned(&rdz[0], dz16);
+
+            let any_hit: bool = trace_primary_packet16(pcache, cam.py, &rdx[0], &rdy[0], &rdz[0], &ht[0], &hidx[0]);
+            if !any_hit {
+                let sky: Rgb16 = sky_color_16(dx16, dy16, dz16);
+                store_unaligned(&cr[0], sky.r);
+                store_unaligned(&cg[0], sky.g);
+                store_unaligned(&cb[0], sky.b);
+            } else {
+                shade_packet16_rt(s, pcache, cam.px, cam.py, cam.pz, &rdx[0], &rdy[0], &rdz[0], &ht[0], &hidx[0], &cr[0], &cg[0], &cb[0]);
+            }
+
+            var ar4_a: [f32; 4]; var ag4_a: [f32; 4]; var ab4_a: [f32; 4];
+            ar4_a[0] = (cr[0] + cr[1] + cr[2] + cr[3]) * 0.25;
+            ar4_a[1] = (cr[4] + cr[5] + cr[6] + cr[7]) * 0.25;
+            ar4_a[2] = (cr[8] + cr[9] + cr[10] + cr[11]) * 0.25;
+            ar4_a[3] = (cr[12] + cr[13] + cr[14] + cr[15]) * 0.25;
+
+            ag4_a[0] = (cg[0] + cg[1] + cg[2] + cg[3]) * 0.25;
+            ag4_a[1] = (cg[4] + cg[5] + cg[6] + cg[7]) * 0.25;
+            ag4_a[2] = (cg[8] + cg[9] + cg[10] + cg[11]) * 0.25;
+            ag4_a[3] = (cg[12] + cg[13] + cg[14] + cg[15]) * 0.25;
+
+            ab4_a[0] = (cb[0] + cb[1] + cb[2] + cb[3]) * 0.25;
+            ab4_a[1] = (cb[4] + cb[5] + cb[6] + cb[7]) * 0.25;
+            ab4_a[2] = (cb[8] + cb[9] + cb[10] + cb[11]) * 0.25;
+            ab4_a[3] = (cb[12] + cb[13] + cb[14] + cb[15]) * 0.25;
+
+            let ar4: f32x4 = load_unaligned(f32x4, &ar4_a[0]);
+            let ag4: f32x4 = load_unaligned(f32x4, &ag4_a[0]);
+            let ab4: f32x4 = load_unaligned(f32x4, &ab4_a[0]);
+
+            let tr4: u32x4 = cast(sqrt(min(max(ar4 / fma(ar4, tm35_4, one4), zero4), one4)) * c255_4, u32x4);
+            let tg4: u32x4 = cast(sqrt(min(max(ag4 / fma(ag4, tm35_4, one4), zero4), one4)) * c255_4, u32x4);
+            let tb4: u32x4 = cast(sqrt(min(max(ab4 / fma(ab4, tm35_4, one4), zero4), one4)) * c255_4, u32x4);
+
+            // Pack 4 BGRA pixels (0x00RRGGBB) in ONE SIMD vector and store 16 bytes directly!
+            let bgra4: u32x4 = (tr4 << splat(u32x4, 16)) | (tg4 << splat(u32x4, 8)) | tb4;
+            store_unaligned(ptr_add(fb_bgra, row_off + x), bgra4);
+
+            x = x + 4;
+        }
+        y = y + 1;
+    }
+}
+
+// 1xAA ultra-high-FPS mode: 16 horizontal pixels per packet -> writes 16 BGRA pixels in ONE 512-bit store!
+@inline(never)
+@hot
+fn render_rows_cam_1xaa_bgra(
+    s: *const Scene,
+    pcache: *const PrimaryCache,
+    cam: *const Camera,
+    width: u64,
+    height: u64,
+    y_start: u64,
+    y_end: u64,
+    fb_bgra: *u32,
+) -> void {
+    let wf: f32 = cast(width, f32);
+    let hf: f32 = cast(height, f32);
+    let inv_wf: f32 = 1.0 / wf;
+    let inv_hf: f32 = 1.0 / hf;
+    let aspect_fov: f32 = cam.aspect_fov;
+    let fov_scale: f32 = cam.fov;
+    let u_step: f32 = inv_wf * 2.0 * aspect_fov;
+
+    let rx16: f32x16 = splat(f32x16, cam.rx);
+    let ry16: f32x16 = splat(f32x16, cam.ry);
+    let rz16: f32x16 = splat(f32x16, cam.rz);
+    let zero16: f32x16 = splat(f32x16, 0.0);
+    let one16: f32x16  = splat(f32x16, 1.0);
+    let tm35_16: f32x16 = splat(f32x16, 0.35);
+    let c255_16: f32x16 = splat(f32x16, 255.0);
+    let u_step16: f32x16 = splat(f32x16, u_step);
+    let afov16: f32x16   = splat(f32x16, aspect_fov);
+
+    var x_offs_arr: [f32; 16];
+    var k: u64 = 0;
+    loop {
+        if k >= 16 { break; }
+        x_offs_arr[k] = cast(k, f32) + 0.5;
+        k = k + 1;
+    }
+    let x_offs16: f32x16 = load_unaligned(f32x16, &x_offs_arr[0]);
+
+    var rdx: [f32; 16]; var rdy: [f32; 16]; var rdz: [f32; 16];
+    var ht: [f32; 16]; var hidx: [i32; 16];
+    var cr: [f32; 16]; var cg: [f32; 16]; var cb: [f32; 16];
+
+    var y: u64 = y_start;
+    loop {
+        if @unlikely(y >= y_end) { break; }
+        let row_off: u64 = y * width;
+        let yf: f32 = cast(y, f32);
+        let v0: f32 = (1.0 - (yf + 0.5) * inv_hf * 2.0) * fov_scale;
+
+        let bx16: f32x16 = splat(f32x16, fma(v0, cam.ux, cam.fx));
+        let by16: f32x16 = splat(f32x16, fma(v0, cam.uy, cam.fy));
+        let bz16: f32x16 = splat(f32x16, fma(v0, cam.uz, cam.fz));
+
+        var x: u64 = 0;
+        loop {
+            if @unlikely(x >= width) { break; }
+
+            let u16: f32x16 = fma(splat(f32x16, cast(x, f32)) + x_offs16, u_step16, -afov16);
+            let raw_x: f32x16 = fma(u16, rx16, bx16);
+            let raw_y: f32x16 = fma(u16, ry16, by16);
+            let raw_z: f32x16 = fma(u16, rz16, bz16);
+            let il16: f32x16  = one16 / sqrt(fma(raw_x, raw_x, fma(raw_y, raw_y, raw_z * raw_z)));
+            let dx16: f32x16  = raw_x * il16;
+            let dy16: f32x16  = raw_y * il16;
+            let dz16: f32x16  = raw_z * il16;
+            store_unaligned(&rdx[0], dx16);
+            store_unaligned(&rdy[0], dy16);
+            store_unaligned(&rdz[0], dz16);
+
+            let any_hit: bool = trace_primary_packet16(pcache, cam.py, &rdx[0], &rdy[0], &rdz[0], &ht[0], &hidx[0]);
+            var rr: f32x16 = zero16;
+            var gg: f32x16 = zero16;
+            var bb: f32x16 = zero16;
+            if !any_hit {
+                let sky: Rgb16 = sky_color_16(dx16, dy16, dz16);
+                rr = sky.r; gg = sky.g; bb = sky.b;
+            } else {
+                shade_packet16_rt(s, pcache, cam.px, cam.py, cam.pz, &rdx[0], &rdy[0], &rdz[0], &ht[0], &hidx[0], &cr[0], &cg[0], &cb[0]);
+                rr = load_unaligned(f32x16, &cr[0]);
+                gg = load_unaligned(f32x16, &cg[0]);
+                bb = load_unaligned(f32x16, &cb[0]);
+            }
+
+            let tr16: u32x16 = cast(sqrt(min(max(rr / fma(rr, tm35_16, one16), zero16), one16)) * c255_16, u32x16);
+            let tg16: u32x16 = cast(sqrt(min(max(gg / fma(gg, tm35_16, one16), zero16), one16)) * c255_16, u32x16);
+            let tb16: u32x16 = cast(sqrt(min(max(bb / fma(bb, tm35_16, one16), zero16), one16)) * c255_16, u32x16);
+            let bgra16: u32x16 = (tr16 << splat(u32x16, 16)) | (tg16 << splat(u32x16, 8)) | tb16;
+            store_unaligned(ptr_add(fb_bgra, row_off + x), bgra16);
+
+            x = x + 16;
+        }
+        y = y + 1;
+    }
+}
+
+fn realtime_worker_run(job: *RealtimeJob) -> void {
+    loop {
+        let y0: u64 = atomic_add(&job.counter.next_row, job.strip_rows, relaxed);
+        if y0 >= job.height { break; }
+        let y1: u64 = min(y0 + job.strip_rows, job.height);
+        if job.aa_mode == 1 {
+            render_rows_cam_1xaa_bgra(job.scene, job.pcache, job.cam, job.width, job.height, y0, y1, job.fb_bgra);
+        } else {
+            render_rows_cam_4xaa_bgra(job.scene, job.pcache, job.cam, job.width, job.height, y0, y1, job.fb_bgra);
+        }
+    }
+}

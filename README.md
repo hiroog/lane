@@ -71,8 +71,9 @@ Linux / WSL2 / macOS に加え、**ネイティブ Windows（`bin\lane.cmd` / `p
 ```powershell
 # ネイティブ Windows（通常の PowerShell からそのまま実行可能・vcvarsall 不要）
 bin\lane.cmd run examples\vm_demo\main.lane
-bin\lane.cmd run examples\raytracer\main_win.lane   # 100% Lane 3D レイトレーサー（Win32 並列）
-python -m unittest discover -s tests -v             # 全 20 テスト PASS
+bin\lane.cmd run examples\raytracer\main_win.lane                           # 100% Lane 3D レイトレーサー（Win32 並列・130 FPS）
+bin\lane.cmd run examples\raytracer\realtime_win.lane -l user32 -l gdi32   # 100% Lane リアルタイム 3D ウィンドウ（操作可能！）
+python -m unittest discover -s tests -v                                     # 全 20 テスト PASS
 ```
 
 ```bash
