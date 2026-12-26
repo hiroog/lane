@@ -1,0 +1,60 @@
+// 100% Pure-Lane 3D Raytracer Entry Point (renders 1280x720 4xAA PPM image & reports FPS)
+import "scene.lane";
+import "render.lane";
+
+struct Timespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+extern "C" fn clock_gettime(clk_id: i32, tp: *Timespec) -> i32;
+extern "C" fn fopen(path: *const u8, mode: *const u8) -> *u8;
+extern "C" fn fprintf(stream: *u8, fmt: *const u8, ...) -> i32;
+extern "C" fn fwrite(ptr: *const u8, size: u64, nmemb: u64, stream: *u8) -> u64;
+extern "C" fn fclose(stream: *u8) -> i32;
+extern "C" fn printf(fmt: *const u8, ...) -> i32;
+
+fn now_ms() -> f64 {
+    var ts: Timespec = Timespec { tv_sec: 0, tv_nsec: 0 };
+    clock_gettime(1, &ts); // CLOCK_MONOTONIC = 1
+    return cast(ts.tv_sec, f64) * 1000.0 + cast(ts.tv_nsec, f64) * 1.0e-6;
+}
+
+fn main() -> i32 {
+    let width: u64 = 1280;
+    let height: u64 = 720;
+    let fb_size: u64 = width * height * 3;
+
+    var scene: Scene = scene_create();
+    let fb: *u8 = aligned_alloc(64, fb_size);
+
+    // Best of 3 runs (matches ref_c.c benchmark methodology)
+    var best_ms: f64 = 1.0e30;
+    var r: i32 = 0;
+    loop {
+        if r >= 3 { break; }
+        let t0: f64 = now_ms();
+        render_frame(&scene, width, height, fb);
+        let dt_ms: f64 = now_ms() - t0;
+        if dt_ms < best_ms {
+            best_ms = dt_ms;
+        }
+        r = r + 1;
+    }
+    let fps: f64 = 1000.0 / best_ms;
+
+    printf("Lane (100%% Lane AVX2): %llux%llu (4xAA, 64 spheres, 4 bounces) -> %.2f ms (%.2f FPS)\n",
+           width, height, best_ms, fps);
+
+    // Write binary PPM (P6)
+    let fp: *u8 = fopen("examples/raytracer/render_lane.ppm", "wb");
+    if cast(fp, uptr) != 0 {
+        fprintf(fp, "P6\n%llu %llu\n255\n", width, height);
+        fwrite(fb, 1, fb_size, fp);
+        fclose(fp);
+    }
+
+    free(fb);
+    scene_destroy(&scene);
+    return 0;
+}

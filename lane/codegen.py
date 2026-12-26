@@ -187,8 +187,10 @@ class CodeGen:
             self.intrinsics[key] = decl
 
     def _format_extern_decl(self, sig: FnSig) -> str:
-        params = ", ".join(self._llvm_param_type(ty) for _, ty in sig.params)
-        return f"declare {self._llvm_val_type(sig.ret)} @{sig.name}({params})"
+        params = [self._llvm_param_type(ty) for _, ty in sig.params]
+        if sig.is_variadic:
+            params.append("...")
+        return f"declare {self._llvm_val_type(sig.ret)} @{sig.name}({', '.join(params)})"
 
     def _llvm_val_type(self, ty: LaneType) -> str:
         return ty.llvm_ir()
@@ -1064,15 +1066,30 @@ class CodeGen:
         sig = self.checked.fn_sigs[name]
         cc_str = "fastcc " if sig.cc == "fast" else ""
         arg_parts = []
-        for (_, pty), arg in zip(sig.params, expr.args):
+        for idx, arg in enumerate(expr.args):
             assert isinstance(arg, Expr)
             val = self._gen_expr(arg)
+            if idx < len(sig.params):
+                pty = sig.params[idx][1]
+            else:
+                pty = self.checked.expr_types[id(arg)]
+                # C varargs default promotion: f32 -> f64
+                if isinstance(pty, FloatType) and pty.bits == 32:
+                    prom = self._fresh_reg("vafp")
+                    self._emit(f"{prom} = fpext float {val} to double")
+                    val = prom
+                    pty = FloatType(64)
             arg_parts.append(f"{self._llvm_val_type(pty)} {val}")
+        if sig.is_variadic:
+            fixed_tys = [self._llvm_val_type(pty) for _, pty in sig.params] + ["..."]
+            fn_sig_ir = f"{self._llvm_val_type(sig.ret)} ({', '.join(fixed_tys)})"
+        else:
+            fn_sig_ir = self._llvm_val_type(sig.ret)
         if isinstance(sig.ret, VoidType):
-            self._emit(f"call {cc_str}void @{sig.name}({', '.join(arg_parts)})")
+            self._emit(f"call {cc_str}{fn_sig_ir} @{sig.name}({', '.join(arg_parts)})")
             return ""
         res = self._fresh_reg("call")
-        self._emit(f"{res} = call {cc_str}{self._llvm_val_type(sig.ret)} @{sig.name}({', '.join(arg_parts)})")
+        self._emit(f"{res} = call {cc_str}{fn_sig_ir} @{sig.name}({', '.join(arg_parts)})")
         return res
 
     def _gen_cast(self, val: str, src: LaneType, dst: LaneType) -> str:

@@ -1,0 +1,288 @@
+// AI-Tuned 3D Raytracer Shading & Framebuffer Renderer (100% Lane)
+import "scene.lane";
+import "intersect.lane";
+
+struct Rgb {
+    r: f32,
+    g: f32,
+    b: f32,
+}
+
+@inline(always)
+fn floor_i32(x: f32) -> i32 {
+    let ix: i32 = cast(x, i32);
+    return select(x < cast(ix, f32), ix - 1, ix);
+}
+
+@inline(always)
+fn clamp01(x: f32) -> f32 {
+    return min(max(x, 0.0), 1.0);
+}
+
+@inline(always)
+fn sky_color(dy: f32, lx: f32, ly: f32, lz: f32, dx: f32, dz: f32) -> Rgb {
+    let t: f32 = clamp01(dy * 0.5 + 0.5);
+    let inv_t: f32 = 1.0 - t;
+    var r: f32 = inv_t * 0.92 + t * 0.14;
+    var g: f32 = inv_t * 0.78 + t * 0.34;
+    var b: f32 = inv_t * 0.68 + t * 0.78;
+
+    let sun_dot: f32 = max(dx * lx + dy * ly + dz * lz, 0.0);
+    let s2: f32 = sun_dot * sun_dot;
+    let s4: f32 = s2 * s2;
+    let s16: f32 = s4 * s4 * s4 * s4;
+    let glow: f32 = s16 * s16 * 1.4;
+    r = r + glow * 1.0;
+    g = g + glow * 0.85;
+    b = b + glow * 0.55;
+    return Rgb { r: r, g: g, b: b };
+}
+
+@inline(never)
+@hot
+@cc(fast)
+fn shade_from_primary_hit(
+    s: *const Scene,
+    init_ox: f32, init_oy: f32, init_oz: f32,
+    init_dx: f32, init_dy: f32, init_dz: f32,
+    first_t: f32, first_idx: i32,
+) -> Rgb {
+    let lx: f32 = 0.53452248;
+    let ly: f32 = 0.74833148;
+    let lz: f32 = 0.39554664;
+
+    if first_idx == -2 {
+        return sky_color(init_dy, lx, ly, lz, init_dx, init_dz);
+    }
+
+    var ox: f32 = init_ox;
+    var oy: f32 = init_oy;
+    var oz: f32 = init_oz;
+    var dx: f32 = init_dx;
+    var dy: f32 = init_dy;
+    var dz: f32 = init_dz;
+
+    var cur_t: f32 = first_t;
+    var cur_idx: i32 = first_idx;
+
+    var acc_r: f32 = 0.0;
+    var acc_g: f32 = 0.0;
+    var acc_b: f32 = 0.0;
+    var att_r: f32 = 1.0;
+    var att_g: f32 = 1.0;
+    var att_b: f32 = 1.0;
+
+    var bounce: i32 = 0;
+    loop {
+        if bounce >= 4 { break; }
+
+        if bounce > 0 {
+            var hit: HitInfo = HitInfo { t: 0.0, idx: -2 };
+            trace_closest(s, ox, oy, oz, dx, dy, dz, &hit);
+            cur_t = hit.t;
+            cur_idx = hit.idx;
+            if cur_idx == -2 {
+                let sky: Rgb = sky_color(dy, lx, ly, lz, dx, dz);
+                acc_r = fma(att_r, sky.r, acc_r);
+                acc_g = fma(att_g, sky.g, acc_g);
+                acc_b = fma(att_b, sky.b, acc_b);
+                break;
+            }
+        }
+
+        let px: f32 = fma(dx, cur_t, ox);
+        let py: f32 = fma(dy, cur_t, oy);
+        let pz: f32 = fma(dz, cur_t, oz);
+
+        var nx: f32 = 0.0;
+        var ny: f32 = 1.0;
+        var nz: f32 = 0.0;
+        var base_r: f32 = 0.8;
+        var base_g: f32 = 0.8;
+        var base_b: f32 = 0.8;
+        var refl: f32 = 0.25;
+
+        if cur_idx == -1 {
+            let cx: i32 = floor_i32(px * 0.65);
+            let cz: i32 = floor_i32(pz * 0.65);
+            let is_light: bool = ((cx ^ cz) & 1) == 0;
+            base_r = select(is_light, 0.86, 0.16);
+            base_g = select(is_light, 0.84, 0.19);
+            base_b = select(is_light, 0.80, 0.24);
+            refl = select(is_light, 0.22, 0.32);
+        } else {
+            let id: u64 = cast(cur_idx, u64);
+            let gx: f32 = px - s.sx[id];
+            let gy: f32 = py - s.sy[id];
+            let gz: f32 = pz - s.sz[id];
+            let inv_len: f32 = 1.0 / sqrt(fma(gx, gx, fma(gy, gy, gz * gz)));
+            nx = gx * inv_len;
+            ny = gy * inv_len;
+            nz = gz * inv_len;
+            base_r = s.mr[id];
+            base_g = s.mg[id];
+            base_b = s.mb[id];
+            refl = s.mrefl[id];
+        }
+
+        let sox: f32 = fma(nx, 0.002, px);
+        let soy: f32 = fma(ny, 0.002, py);
+        let soz: f32 = fma(nz, 0.002, pz);
+        let in_shadow: bool = trace_shadow_any(s, sox, soy, soz, lx, ly, lz);
+
+        let ndotl: f32 = max(fma(nx, lx, fma(ny, ly, nz * lz)), 0.0);
+        let diff: f32 = select(in_shadow, 0.0, ndotl);
+
+        let hemi: f32 = 0.5 * ny + 0.5;
+        let amb_r: f32 = 0.14 * hemi + 0.06;
+        let amb_g: f32 = 0.18 * hemi + 0.06;
+        let amb_b: f32 = 0.26 * hemi + 0.07;
+
+        var lit_r: f32 = base_r * (amb_r + diff * 1.15);
+        var lit_g: f32 = base_g * (amb_g + diff * 1.08);
+        var lit_b: f32 = base_b * (amb_b + diff * 0.96);
+
+        if !in_shadow && ndotl > 0.0 {
+            let hx: f32 = lx - dx;
+            let hy: f32 = ly - dy;
+            let hz: f32 = lz - dz;
+            let hinv: f32 = 1.0 / sqrt(fma(hx, hx, fma(hy, hy, hz * hz)));
+            let ndoth: f32 = max(fma(nx, hx * hinv, fma(ny, hy * hinv, nz * hz * hinv)), 0.0);
+            let p2: f32 = ndoth * ndoth;
+            let p4: f32 = p2 * p2;
+            let p8: f32 = p4 * p4;
+            let p32: f32 = p8 * p8 * p8 * p8;
+            let spec: f32 = p32 * (0.35 + refl * 0.85);
+            lit_r = lit_r + spec;
+            lit_g = lit_g + spec * 0.96;
+            lit_b = lit_b + spec * 0.90;
+        }
+
+        let fog: f32 = clamp01(1.0 - cur_t * 0.011);
+        let fog_inv: f32 = 1.0 - fog;
+        let sky_fog: Rgb = sky_color(max(dy, 0.05), lx, ly, lz, dx, dz);
+        lit_r = fma(lit_r, fog, sky_fog.r * fog_inv);
+        lit_g = fma(lit_g, fog, sky_fog.g * fog_inv);
+        lit_b = fma(lit_b, fog, sky_fog.b * fog_inv);
+
+        let ndotv: f32 = clamp01(-(dx * nx + dy * ny + dz * nz));
+        let om: f32 = 1.0 - ndotv;
+        let fresnel: f32 = refl + (1.0 - refl) * (om * om * om * om) * 0.45;
+        let eff_refl: f32 = fresnel * fog;
+        let keep: f32 = 1.0 - eff_refl;
+
+        acc_r = fma(att_r * keep, lit_r, acc_r);
+        acc_g = fma(att_g * keep, lit_g, acc_g);
+        acc_b = fma(att_b * keep, lit_b, acc_b);
+
+        if eff_refl < 0.03 { break; }
+
+        att_r = att_r * eff_refl * (0.35 + 0.65 * base_r);
+        att_g = att_g * eff_refl * (0.35 + 0.65 * base_g);
+        att_b = att_b * eff_refl * (0.35 + 0.65 * base_b);
+
+        let ddotn: f32 = fma(dx, nx, fma(dy, ny, dz * nz));
+        let two_dn: f32 = 2.0 * ddotn;
+        dx = dx - two_dn * nx;
+        dy = dy - two_dn * ny;
+        dz = dz - two_dn * nz;
+        ox = sox;
+        oy = soy;
+        oz = soz;
+
+        bounce = bounce + 1;
+    }
+
+    return Rgb { r: acc_r, g: acc_g, b: acc_b };
+}
+
+@inline(never)
+@hot
+fn render_frame(
+    s: *const Scene,
+    width: u64,
+    height: u64,
+    fb: *u8,
+) -> void {
+    let cam_x: f32 = 0.0;
+    let cam_y: f32 = 3.2;
+    let cam_z: f32 = -9.2;
+
+    let fwd_y: f32 = -0.2325711;
+    let fwd_z: f32 =  0.9725794;
+    let up_y: f32 =   0.9725794;
+    let up_z: f32 =   0.2325711;
+
+    // Precompute cam_co & cam_c ONCE per frame for all 3.68M primary rays!
+    var pcache: PrimaryCache;
+    primary_cache_build(s, cam_x, cam_y, cam_z, &pcache);
+
+    let wf: f32 = cast(width, f32);
+    let hf: f32 = cast(height, f32);
+    let inv_wf: f32 = 1.0 / wf;
+    let inv_hf: f32 = 1.0 / hf;
+    let aspect_fov: f32 = (wf * inv_hf) * 0.62;
+    let fov_scale: f32 = 0.62;
+
+    var rdx: [f32; 4];
+    var rdy: [f32; 4];
+    var rdz: [f32; 4];
+    var hits: [HitInfo; 4];
+
+    var y: u64 = 0;
+    loop {
+        if @unlikely(y >= height) { break; }
+        let row_off: u64 = y * width * 3;
+        let yf: f32 = cast(y, f32);
+        let v0: f32 = (1.0 - (yf + 0.25) * inv_hf * 2.0) * fov_scale;
+        let v1: f32 = (1.0 - (yf + 0.75) * inv_hf * 2.0) * fov_scale;
+        let dy0_raw: f32 = fma(v0, up_y, fwd_y);
+        let dz0_raw: f32 = fma(v0, up_z, fwd_z);
+        let dy1_raw: f32 = fma(v1, up_y, fwd_y);
+        let dz1_raw: f32 = fma(v1, up_z, fwd_z);
+        let yz0_sq: f32 = fma(dy0_raw, dy0_raw, dz0_raw * dz0_raw);
+        let yz1_sq: f32 = fma(dy1_raw, dy1_raw, dz1_raw * dz1_raw);
+
+        var x: u64 = 0;
+        loop {
+            if @unlikely(x >= width) { break; }
+            let xf: f32 = cast(x, f32);
+            let u0: f32 = ((xf + 0.25) * inv_wf * 2.0 - 1.0) * aspect_fov;
+            let u1: f32 = ((xf + 0.75) * inv_wf * 2.0 - 1.0) * aspect_fov;
+
+            // Compute 4 normalized primary rays for this 2x2 AA pixel using f32x4 SIMD!
+            let il0: f32 = 1.0 / sqrt(fma(u0, u0, yz0_sq));
+            let il1: f32 = 1.0 / sqrt(fma(u1, u1, yz0_sq));
+            let il2: f32 = 1.0 / sqrt(fma(u0, u0, yz1_sq));
+            let il3: f32 = 1.0 / sqrt(fma(u1, u1, yz1_sq));
+
+            rdx[0] = u0 * il0; rdy[0] = dy0_raw * il0; rdz[0] = dz0_raw * il0;
+            rdx[1] = u1 * il1; rdy[1] = dy0_raw * il1; rdz[1] = dz0_raw * il1;
+            rdx[2] = u0 * il2; rdy[2] = dy1_raw * il2; rdz[2] = dz1_raw * il2;
+            rdx[3] = u1 * il3; rdy[3] = dy1_raw * il3; rdz[3] = dz1_raw * il3;
+
+            // Trace all 4 AA primary rays in a single 4-ray SIMD packet!
+            trace_primary_packet4(&pcache, cam_y, &rdx[0], &rdy[0], &rdz[0], &hits[0]);
+
+            let c0: Rgb = shade_from_primary_hit(s, cam_x, cam_y, cam_z, rdx[0], rdy[0], rdz[0], hits[0].t, hits[0].idx);
+            let c1: Rgb = shade_from_primary_hit(s, cam_x, cam_y, cam_z, rdx[1], rdy[1], rdz[1], hits[1].t, hits[1].idx);
+            let c2: Rgb = shade_from_primary_hit(s, cam_x, cam_y, cam_z, rdx[2], rdy[2], rdz[2], hits[2].t, hits[2].idx);
+            let c3: Rgb = shade_from_primary_hit(s, cam_x, cam_y, cam_z, rdx[3], rdy[3], rdz[3], hits[3].t, hits[3].idx);
+
+            let ar: f32 = (c0.r + c1.r + c2.r + c3.r) * 0.25;
+            let ag: f32 = (c0.g + c1.g + c2.g + c3.g) * 0.25;
+            let ab: f32 = (c0.b + c1.b + c2.b + c3.b) * 0.25;
+            let tr: f32 = sqrt(clamp01(ar / (1.0 + ar * 0.35)));
+            let tg: f32 = sqrt(clamp01(ag / (1.0 + ag * 0.35)));
+            let tb: f32 = sqrt(clamp01(ab / (1.0 + ab * 0.35)));
+
+            let pidx: u64 = row_off + x * 3;
+            fb[pidx]     = cast(tr * 255.0, u8);
+            fb[pidx + 1] = cast(tg * 255.0, u8);
+            fb[pidx + 2] = cast(tb * 255.0, u8);
+
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+}

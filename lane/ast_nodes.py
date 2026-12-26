@@ -102,6 +102,7 @@ class ExternFnDecl:
     params: list[Param]
     ret_type: TypeNode
     span: Span
+    is_variadic: bool = False
 
 
 @dataclass

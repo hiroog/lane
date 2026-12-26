@@ -82,6 +82,7 @@ class FnSig:
     cc: str = "c"
     inline_mode: Optional[str] = None  # "always" | "never" | None
     hotness: Optional[str] = None  # "hot" | "cold" | None
+    is_variadic: bool = False
 
 
 @dataclass
@@ -215,7 +216,14 @@ class Checker:
                 raise TypeError_(f"duplicate function '{ex.name}'", ex.span)
             params = tuple((p.name, self._resolve_type(p.type_node)) for p in ex.params)
             ret = self._resolve_type(ex.ret_type)
-            self.fn_sigs[ex.name] = FnSig(name=ex.name, params=params, ret=ret, is_extern=True, cc="c")
+            self.fn_sigs[ex.name] = FnSig(
+                name=ex.name,
+                params=params,
+                ret=ret,
+                is_extern=True,
+                cc="c",
+                is_variadic=ex.is_variadic,
+            )
 
         for fn in self.program.fns:
             if fn.name in self.fn_sigs:
@@ -848,18 +856,28 @@ class Checker:
         sig = self.fn_sigs.get(name)
         if sig is None:
             raise TypeError_(f"undefined function '{name}'", expr.span)
-        if len(expr.args) != len(sig.params):
+        if sig.is_variadic:
+            if len(expr.args) < len(sig.params):
+                raise TypeError_(
+                    f"variadic function '{name}' expects at least {len(sig.params)} arguments, got {len(expr.args)}",
+                    expr.span,
+                )
+        elif len(expr.args) != len(sig.params):
             raise TypeError_(
                 f"function '{name}' expects {len(sig.params)} arguments, got {len(expr.args)}",
                 expr.span,
             )
-        for (_, pty), arg in zip(sig.params, expr.args):
+        for idx, arg in enumerate(expr.args):
             if not isinstance(arg, Expr):
                 raise TypeError_("unexpected type argument in function call", expr.span)
-            aty = self._check_expr(arg, expected=pty)
-            if not self._types_compatible_for_assign(pty, aty):
-                raise TypeError_(
-                    f"argument type mismatch in call to '{name}': expected {pty.pretty()}, got {aty.pretty()}",
-                    arg.span,
-                )
+            if idx < len(sig.params):
+                pty = sig.params[idx][1]
+                aty = self._check_expr(arg, expected=pty)
+                if not self._types_compatible_for_assign(pty, aty):
+                    raise TypeError_(
+                        f"argument type mismatch in call to '{name}': expected {pty.pretty()}, got {aty.pretty()}",
+                        arg.span,
+                    )
+            else:
+                self._check_expr(arg)
         return sig.ret

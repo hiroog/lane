@@ -202,6 +202,14 @@ def tokenize(source: str) -> list[Token]:
             tokens.append(Token(kind, word, start_span))
             continue
 
+        # Three-char ellipsis (...)
+        if i + 2 < n and source[i : i + 3] == "...":
+            advance()
+            advance()
+            advance()
+            tokens.append(Token("ELLIPSIS", "...", start_span))
+            continue
+
         # Two-char operators
         if i + 1 < n:
             pair = source[i : i + 2]

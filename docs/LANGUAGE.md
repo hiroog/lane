@@ -11,7 +11,7 @@
 ```text
 import "math.lane";                                 // 相対パスで読み込み（重複排除・循環検出あり）
 struct align(64) Particle { x: f32, y: f32, z: f32 }
-extern "C" fn printf(fmt: *const u8, v: i32) -> i32;
+extern "C" fn printf(fmt: *const u8, ...) -> i32;   // C 可変長引数 (`...`) 対応
 
 @inline(never)
 @hot

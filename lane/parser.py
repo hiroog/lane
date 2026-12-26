@@ -188,7 +188,7 @@ class Parser:
         abi_tok = self.expect("STRING", 'ABI string (e.g. "C")')
         self.expect("FN")
         name_tok = self.expect("IDENT", "function name")
-        params = self.parse_params()
+        params, is_variadic = self.parse_params(allow_variadic=True)
         self.expect("ARROW", "'->'")
         ret_type = self.parse_type()
         self.expect("SEMI", "';'")
@@ -198,12 +198,13 @@ class Parser:
             params=params,
             ret_type=ret_type,
             span=ex_tok.span,
+            is_variadic=is_variadic,
         )
 
     def parse_fn(self, attrs: list[Attr]) -> FnDecl:
         fn_tok = self.expect("FN")
         name_tok = self.expect("IDENT", "function name")
-        params = self.parse_params()
+        params, _ = self.parse_params(allow_variadic=False)
         self.expect("ARROW", "'->'")
         ret_type = self.parse_type()
         body = self.parse_block()
@@ -216,10 +217,14 @@ class Parser:
             span=fn_tok.span,
         )
 
-    def parse_params(self) -> list[Param]:
+    def parse_params(self, allow_variadic: bool = False) -> tuple[list[Param], bool]:
         self.expect("LPAREN")
         params: list[Param] = []
+        is_variadic = False
         while self.cur().kind != "RPAREN":
+            if allow_variadic and self.match("ELLIPSIS"):
+                is_variadic = True
+                break
             p_tok = self.expect("IDENT", "parameter name")
             self.expect("COLON")
             pty = self.parse_type()
@@ -227,7 +232,7 @@ class Parser:
             if not self.match("COMMA"):
                 break
         self.expect("RPAREN")
-        return params
+        return params, is_variadic
 
     # --- Types ---
 

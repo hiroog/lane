@@ -476,6 +476,20 @@ class LaneCompilerTests(unittest.TestCase):
         res = self._compile_and_run(src)
         self.assertEqual(res.stdout.strip(), "3 3")
 
+    def test_v03_variadic_extern_printf(self) -> None:
+        src = """
+        extern "C" fn printf(fmt: *const u8, ...) -> i32;
+        fn main() -> i32 {
+            let a: f32 = 1.5;
+            let b: f64 = 2.25;
+            let n: i32 = 7;
+            printf("%.2f %.2f %d\\n", a, b, n);
+            return 0;
+        }
+        """
+        res = self._compile_and_run(src)
+        self.assertEqual(res.stdout.strip(), "1.50 2.25 7")
+
 
 if __name__ == "__main__":
     unittest.main()

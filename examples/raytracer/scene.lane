@@ -1,0 +1,116 @@
+// 3D Scene Data Structures (SoA layout for AVX2 f32x8 intersection) & Procedural Builder
+
+extern "C" fn aligned_alloc(alignment: u64, size: u64) -> *u8;
+extern "C" fn free(ptr: *u8) -> void;
+extern "C" fn sinf(x: f32) -> f32;
+extern "C" fn cosf(x: f32) -> f32;
+
+struct align(64) Scene {
+    // SoA sphere geometry (32-byte aligned arrays)
+    sx: *f32,
+    sy: *f32,
+    sz: *f32,
+    sr2: *f32,
+    // Material properties (SoA)
+    mr: *f32,
+    mg: *f32,
+    mb: *f32,
+    mrefl: *f32,
+    count: u64,
+}
+
+@inline(always)
+fn set_sphere(
+    s: *Scene, idx: u64,
+    x: f32, y: f32, z: f32, r: f32,
+    cr: f32, cg: f32, cb: f32, refl: f32,
+) -> void {
+    s.sx[idx] = x;
+    s.sy[idx] = y;
+    s.sz[idx] = z;
+    s.sr2[idx] = r * r;
+    s.mr[idx] = cr;
+    s.mg[idx] = cg;
+    s.mb[idx] = cb;
+    s.mrefl[idx] = refl;
+}
+
+fn scene_create() -> Scene {
+    // 64 spheres (exact multiple of 8 for pure AVX2 f32x8 loop with no scalar tail)
+    let count: u64 = 64;
+    let bytes: u64 = count * 4;
+    var s: Scene = Scene {
+        sx: cast(aligned_alloc(64, bytes), *f32),
+        sy: cast(aligned_alloc(64, bytes), *f32),
+        sz: cast(aligned_alloc(64, bytes), *f32),
+        sr2: cast(aligned_alloc(64, bytes), *f32),
+        mr: cast(aligned_alloc(64, bytes), *f32),
+        mg: cast(aligned_alloc(64, bytes), *f32),
+        mb: cast(aligned_alloc(64, bytes), *f32),
+        mrefl: cast(aligned_alloc(64, bytes), *f32),
+        count: count,
+    };
+
+    // 4 hero spheres in the center
+    // 0: Large chrome mirror centerpiece
+    set_sphere(&s, 0,  0.0,  1.6,  0.0, 1.6,  0.95, 0.96, 0.99, 0.85);
+    // 1: Warm coral-red glossy sphere (left)
+    set_sphere(&s, 1, -3.2,  1.15, 0.8, 1.15, 0.95, 0.24, 0.22, 0.35);
+    // 2: Electric cyan-blue metallic sphere (right)
+    set_sphere(&s, 2,  3.1,  1.15, 0.6, 1.15, 0.16, 0.65, 0.98, 0.55);
+    // 3: Golden-amber sphere (back right)
+    set_sphere(&s, 3,  1.6,  0.85, -2.6, 0.85, 0.98, 0.76, 0.18, 0.65);
+
+    // 4..23: Inner ring of 20 colorful orbs
+    var k: u64 = 0;
+    loop {
+        if k >= 20 { break; }
+        let angle: f32 = cast(k, f32) * 0.314159265;
+        let rad_ring: f32 = 5.4;
+        let x: f32 = cosf(angle) * rad_ring;
+        let z: f32 = sinf(angle) * rad_ring;
+        let r: f32 = 0.42 + 0.12 * sinf(angle * 3.0);
+        let y: f32 = r;
+
+        let cr: f32 = 0.5 + 0.45 * sinf(angle + 0.0);
+        let cg: f32 = 0.5 + 0.45 * sinf(angle + 2.094);
+        let cb: f32 = 0.5 + 0.45 * sinf(angle + 4.188);
+        let refl: f32 = select((k & 1) == 0, 0.50, 0.18);
+        set_sphere(&s, 4 + k, x, y, z, r, cr, cg, cb, refl);
+        k = k + 1;
+    }
+
+    // 24..63: Outer spiral of 40 floating & resting spheres
+    k = 0;
+    loop {
+        if k >= 40 { break; }
+        let kf: f32 = cast(k, f32);
+        let angle: f32 = kf * 0.47;
+        let dist: f32 = 7.2 + kf * 0.28;
+        let x: f32 = cosf(angle) * dist;
+        let z: f32 = sinf(angle) * dist - 1.5;
+        let r: f32 = 0.35 + 0.25 * abs(sinf(kf * 0.73));
+        let float_h: f32 = select((k & 3) == 0, 1.3 + 0.7 * sinf(kf), 0.0);
+        let y: f32 = r + float_h;
+
+        let cr: f32 = 0.45 + 0.50 * cosf(kf * 0.41);
+        let cg: f32 = 0.45 + 0.50 * sinf(kf * 0.63 + 1.0);
+        let cb: f32 = 0.45 + 0.50 * cosf(kf * 0.87 + 2.0);
+        let refl: f32 = select((k & 3) == 0, 0.72, 0.22);
+        set_sphere(&s, 24 + k, x, y, z, r, cr, cg, cb, refl);
+        k = k + 1;
+    }
+
+    return s;
+}
+
+fn scene_destroy(s: *Scene) -> void {
+    free(cast(s.sx, *u8));
+    free(cast(s.sy, *u8));
+    free(cast(s.sz, *u8));
+    free(cast(s.sr2, *u8));
+    free(cast(s.mr, *u8));
+    free(cast(s.mg, *u8));
+    free(cast(s.mb, *u8));
+    free(cast(s.mrefl, *u8));
+}
