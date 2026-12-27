@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from .ast_nodes import ExternFnDecl, FnDecl, Program, Span, StructDecl, UnionDecl
+from .ast_nodes import ConstDecl, ExternFnDecl, FnDecl, Program, Span, StructDecl, UnionDecl
 from .parser import parse_source
 
 
@@ -22,6 +22,7 @@ def load_program_from_file(entry_path: Path) -> Program:
     visiting: list[Path] = []
     merged_structs: list[StructDecl] = []
     merged_unions: list[UnionDecl] = []
+    merged_consts: list[ConstDecl] = []
     merged_externs: list[ExternFnDecl] = []
     seen_extern_names: set[str] = set()
     merged_fns: list[FnDecl] = []
@@ -49,6 +50,7 @@ def load_program_from_file(entry_path: Path) -> Program:
 
         merged_structs.extend(prog.structs)
         merged_unions.extend(prog.unions)
+        merged_consts.extend(prog.consts)
         for ex in prog.extern_fns:
             if ex.name not in seen_extern_names:
                 seen_extern_names.add(ex.name)
@@ -60,6 +62,7 @@ def load_program_from_file(entry_path: Path) -> Program:
         imports=[],
         structs=merged_structs,
         unions=merged_unions,
+        consts=merged_consts,
         extern_fns=merged_externs,
         fns=merged_fns,
     )

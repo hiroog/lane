@@ -1,4 +1,4 @@
-# Lane v0.5 言語リファレンス
+# Lane v0.6 言語リファレンス
 
 人間とAIエージェントの双方が短時間で正確に Lane コードを書けるようにまとめた仕様リファレンスです。
 
@@ -6,12 +6,14 @@
 
 ## 1. モジュールとトップレベル宣言
 
-トップレベルには以下の5種類のみを記述します（ヘッダファイル・プリプロセッサなし）。
+トップレベルには以下の6種類のみを記述します（ヘッダファイル・プリプロセッサなし）。
 
 ```text
 import "math.lane";                                 // 相対パスで読み込み（重複排除・循環検出あり）
 struct align(64) Particle { x: f32, y: f32, z: f32 }
 union FloatBits { f: f32, u: u32 }
+const MASK_LOW: u32 = 0b1111_0000 & 0xFF;           // ゼロコスト定数（スカラー・ベクトル・読み取り専用配列）
+const WEIGHTS: [f32; 4] = [1.0, 2.0, 3.0, 4.0];
 extern "C" fn printf(fmt: *const u8, ...) -> i32;   // C 可変長引数 (`...`) 対応
 
 @inline(never)
@@ -66,12 +68,16 @@ fn step(p: *Particle, dt: f32) -> void { ... }
 
 ## 3. 変数・演算・制御構文
 
-### 3.1 束縛と代入
+### 3.1 束縛・リテラル・代入
 ```text
-let x: f32 = 1.0;        // 不変束縛（再代入不可）
-var i: u64 = 0;          // 可変変数
-var buf: [f32; 8];       // 未初期化スタック変数
-i = i + 1;
+let x: f32 = 1.0;                      // 不変束縛（再代入不可）
+var i: u64 = 0;                        // 可変変数
+var buf: [f32; 8];                     // 未初期化スタック変数
+let p: *const u8 = null;               // ヌルポインタリテラル（文脈のポインタ型に適合）
+let mask: u32 = 0xFF00_00FF | 0b1010;  // 16進 (0x)・2進 (0b)・桁区切り (_)
+let w: [f32; 4] = [0.25, 0.5, 0.75, 1.0];    // 配列リテラル
+let v: u32x4 = [1, 2, 4, 8];                 // SIMD ベクトルリテラル（定数なら 1 命令ロード）
+i += 1;                                // 複合代入 (+=, -=, *=, /=, %=, &=, |=, ^=, <<=, >>=)
 ```
 
 ### 3.2 演算子と整数オーバーフロー
@@ -83,14 +89,18 @@ i = i + 1;
 - **整数の `+`, `-`, `*` は2の補数ラップに完全定義**（UB なし）。オーバーフローしない前提をコンパイラへ明示したい場合は `add_nsw(a, b)` / `sub_nsw(a, b)` / `mul_nsw(a, b)` を使います。
 
 ### 3.3 制御構文（最小セット）
-`for` や `while` などの糖衣構文は持ちません。
+`loop` と `while` はいずれもデフォルトで Faithful Lowering メタデータ（自動展開/自動ベクトル化 OFF）が付与されます。
 
 ```text
-// loop / break / continue
+// loop / while / break / continue
 loop {
     if @unlikely(i >= n) { break; }
     if cond { continue; }
-    i = i + 1;
+    i += 1;
+}
+
+while @likely i < n {
+    i += 1;
 }
 
 // if / else（分岐ヒント @likely / @unlikely 対応）
@@ -122,7 +132,7 @@ musttail return table[next_op](ip, table, acc);
 | `@inline(always)` / `@inline(never)` | インライン展開を明示強制・禁止 |
 | `@hot` / `@cold` | 命令キャッシュ配置の最適化（`.text.hot` / `.text.unlikely`） |
 | `@cc(c)` / `@cc(fast)` | 呼び出し規約の指定（デフォルトは `c`） |
-| `@fastmath` | 関数単位で高速浮動小数点最適化（LLVM `fast`・`vrsqrt14ps`/`vrcp14ps`・再結合・単一 `vminps`/`vmaxps`）を明示許可（デフォルトは厳密 IEEE-754） |
+| `@fastmath` / `@fastmath(approx)` | 関数単位で高速浮動小数点最適化を明示許可（`@fastmath` は NR 1回精度の `vrsqrt14ps`/`vrcp14ps`、`@fastmath(approx)` は 1 命令ハードウェア近似）。デフォルトは厳密 IEEE-754 |
 
 ---
 
@@ -132,6 +142,9 @@ musttail return table[next_op](ip, table, acc);
 - `splat(VecType, scalar) -> VecType` — スカラーを全レーンにブロードキャスト
 - `fma(a, b, c)` — ハードウェア積和演算 `a * b + c`（`f32`, `f64`, `f32x4`, `f32x8`, `f32x16`, `f64x2`, `f64x4`, `f64x8`）
 - `sqrt(x)` / `abs(x)` / `min(a, b)` / `max(a, b)` — スカラー・SIMD 両対応
+- `rsqrt_approx(x)` / `rcp_approx(x)`（v0.6） — 1 命令の高速ハードウェア近似逆平方根・逆数（AVX-512 `vrsqrt14ps`/`vrcp14ps`、AVX2 `vrsqrtps`/`vrcpps`、ARM64 `frsqrte`/`frecpe`、Wasm フォールバックへポータブル低下）
+- `hsum(vec)` / `hmin(vec)` / `hmax(vec)`（v0.6） — SIMD ベクトルの水平リダクション（`@llvm.vector.reduce.*`）
+- `extract(vec_or_mask, idx)` / `insert(vec_or_mask, idx, val)`（v0.6） — SIMD レーン抽出・挿入
 - `select(cond_or_mask, a, b)` — `bool` なら分岐レス条件選択（`cmov`）、`maskN` ならレーン単位ブレンド（`vblendvps`）
 - `any(maskN) -> bool` / `all(maskN) -> bool` — マスクの横方向リダクション（`vptest` 等）
 - `bitmask(maskN) -> u32 | u64` — マスクを整数ビット列へ変換（`mask2..mask32` は `u32`、`mask64` は `u64`、`vmovmskps` / `kmovw`）

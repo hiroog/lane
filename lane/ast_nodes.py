@@ -114,10 +114,19 @@ class ExternFnDecl:
 
 
 @dataclass
+class ConstDecl:
+    name: str
+    type_node: TypeNode
+    init: Expr
+    span: Span
+
+
+@dataclass
 class Program:
     imports: list[ImportDecl] = field(default_factory=list)
     structs: list[StructDecl] = field(default_factory=list)
     unions: list[UnionDecl] = field(default_factory=list)
+    consts: list[ConstDecl] = field(default_factory=list)
     extern_fns: list[ExternFnDecl] = field(default_factory=list)
     fns: list[FnDecl] = field(default_factory=list)
 
@@ -150,6 +159,13 @@ class AssignStmt(Stmt):
 
 
 @dataclass
+class CompoundAssignStmt(Stmt):
+    target: Expr
+    op: str  # "+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>"
+    value: Expr
+
+
+@dataclass
 class IfStmt(Stmt):
     cond: Expr
     branch_hint: Optional[str]  # "likely", "unlikely", or None
@@ -172,6 +188,13 @@ class SwitchStmt(Stmt):
 
 @dataclass
 class LoopStmt(Stmt):
+    body: BlockStmt
+
+
+@dataclass
+class WhileStmt(Stmt):
+    cond: Expr
+    branch_hint: Optional[str]
     body: BlockStmt
 
 
@@ -222,6 +245,16 @@ class BoolLitExpr(Expr):
 @dataclass
 class StrLitExpr(Expr):
     value: str
+
+
+@dataclass
+class NullLitExpr(Expr):
+    pass
+
+
+@dataclass
+class ArrayLitExpr(Expr):
+    elements: list[Expr]
 
 
 @dataclass

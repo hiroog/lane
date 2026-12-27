@@ -61,7 +61,7 @@ fn nbody_accel_range_32x2(
             let dy00: f32x16 = jy0 - iy0;
             let dz00: f32x16 = jz0 - iz0;
             let r2_00: f32x16 = fma(dx00, dx00, fma(dy00, dy00, fma(dz00, dz00, eps2_16)));
-            let ir00: f32x16 = one16 / sqrt(r2_00);
+            let ir00: f32x16 = rsqrt_approx(r2_00);
             let s00: f32x16  = (ir00 * ir00) * (ir00 * jm0);
             ax0 = fma(dx00, s00, ax0);
             ay0 = fma(dy00, s00, ay0);
@@ -71,7 +71,7 @@ fn nbody_accel_range_32x2(
             let dy10: f32x16 = jy0 - iy1;
             let dz10: f32x16 = jz0 - iz1;
             let r2_10: f32x16 = fma(dx10, dx10, fma(dy10, dy10, fma(dz10, dz10, eps2_16)));
-            let ir10: f32x16 = one16 / sqrt(r2_10);
+            let ir10: f32x16 = rsqrt_approx(r2_10);
             let s10: f32x16  = (ir10 * ir10) * (ir10 * jm0);
             ax1 = fma(dx10, s10, ax1);
             ay1 = fma(dy10, s10, ay1);
@@ -87,7 +87,7 @@ fn nbody_accel_range_32x2(
             let dy01: f32x16 = jy1 - iy0;
             let dz01: f32x16 = jz1 - iz0;
             let r2_01: f32x16 = fma(dx01, dx01, fma(dy01, dy01, fma(dz01, dz01, eps2_16)));
-            let ir01: f32x16 = one16 / sqrt(r2_01);
+            let ir01: f32x16 = rsqrt_approx(r2_01);
             let s01: f32x16  = (ir01 * ir01) * (ir01 * jm1);
             ax0 = fma(dx01, s01, ax0);
             ay0 = fma(dy01, s01, ay0);
@@ -97,7 +97,7 @@ fn nbody_accel_range_32x2(
             let dy11: f32x16 = jy1 - iy1;
             let dz11: f32x16 = jz1 - iz1;
             let r2_11: f32x16 = fma(dx11, dx11, fma(dy11, dy11, fma(dz11, dz11, eps2_16)));
-            let ir11: f32x16 = one16 / sqrt(r2_11);
+            let ir11: f32x16 = rsqrt_approx(r2_11);
             let s11: f32x16  = (ir11 * ir11) * (ir11 * jm1);
             ax1 = fma(dx11, s11, ax1);
             ay1 = fma(dy11, s11, ay1);

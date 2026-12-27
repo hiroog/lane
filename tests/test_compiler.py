@@ -1184,6 +1184,180 @@ int main(void) {
             self.assertTrue(res["ok"])
             self.assertIn("dot=300.0", res["bench_stdout"])
 
+    def test_v06_consts_literals_null_while_and_compound_assign(self) -> None:
+        src = """
+const MASK_LOW: u32 = 0b1111_0000 & 0xFF;
+const SCALE: f32 = 2.0 + 0.5;
+const WEIGHTS: [f32; 4] = [1.0, 2.0, 3.0, 4.0];
+const BITS4: u32x4 = [0x1, 0x2, 0x4, 0x8];
+const NULL_PTR: *const u8 = null;
+
+fn ptr_is_null(p: *const u8) -> bool {
+    return p == null;
+}
+
+fn main() -> i32 {
+    if MASK_LOW != 240 { return 1; }
+    if !ptr_is_null(NULL_PTR) { return 2; }
+    if !ptr_is_null(null) { return 3; }
+
+    var acc: f32 = 0.0;
+    var i: u64 = 0;
+    while @likely i < 4 {
+        acc += WEIGHTS[i] * SCALE;
+        i += 1;
+    }
+    // (1+2+3+4) * 2.5 = 25.0
+    if abs(acc - 25.0) > 1.0e-5 { return 4; }
+
+    // Array & vector literals + compound bitwise/shift ops
+    var arr: [u32; 4] = [10, 20, 30, 40];
+    var idx: u64 = 0;
+    arr[idx] += 5;      // 15
+    arr[1] -= 3;        // 17
+    arr[2] *= 2;        // 60
+    arr[3] >>= 2;       // 10
+    if arr[0] != 15 || arr[1] != 17 || arr[2] != 60 || arr[3] != 10 { return 5; }
+
+    var v: u32x4 = BITS4;
+    v |= [0b10000, 0b10000, 0b10000, 0b10000];
+    if hsum(v) != (17 + 18 + 20 + 24) { return 6; }
+
+    // Taking const pointer to const array works
+    let wp: *const f32 = &WEIGHTS[0];
+    if abs(wp[3] - 4.0) > 1.0e-5 { return 7; }
+    return 0;
+}
+"""
+        _, ir, _ = compile_source(src)
+        # Verify while loop emits Faithful Lowering loop metadata
+        self.assertIn("!llvm.loop !1", ir)
+        self.assertIn("@.const.WEIGHTS = private unnamed_addr constant [4 x float]", ir)
+
+        with tempfile.TemporaryDirectory() as td:
+            src_path = Path(td) / "v06_core.lane"
+            src_path.write_text(src, encoding="utf-8")
+            proc = self._run_lane("run", str(src_path))
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
+    def test_v06_const_mutation_rejected(self) -> None:
+        src = """
+const X: i32 = 42;
+fn main() -> i32 {
+    X = 10;
+    return 0;
+}
+"""
+        with self.assertRaises(TypeError_):
+            compile_source(src)
+
+    def test_v06_simd_reductions_extract_insert_and_rsqrt_approx(self) -> None:
+        src = """
+@inline(never)
+fn approx_rsqrt16(inp: *const f32, out: *f32) -> void {
+    let v: f32x16 = load_unaligned(f32x16, inp);
+    store_unaligned(out, rsqrt_approx(v));
+}
+
+@inline(never)
+fn approx_rcp16(inp: *const f32, out: *f32) -> void {
+    let v: f32x16 = load_unaligned(f32x16, inp);
+    store_unaligned(out, rcp_approx(v));
+}
+
+@inline(never)
+fn test_red_ext_ins() -> i32 {
+    var vf: f32x4 = [3.0, -1.5, 7.25, 2.0];
+    if abs(hsum(vf) - 10.75) > 1.0e-5 { return 1; }
+    if abs(hmin(vf) - (-1.5)) > 1.0e-5 { return 2; }
+    if abs(hmax(vf) - 7.25) > 1.0e-5 { return 3; }
+
+    vf = insert(vf, 1, 10.0);
+    if abs(extract(vf, 1) - 10.0) > 1.0e-5 { return 4; }
+    if abs(hmax(vf) - 10.0) > 1.0e-5 { return 5; }
+
+    let vi: i32x4 = [-5, 12, -20, 8];
+    if hsum(vi) != -5 { return 6; }
+    if hmin(vi) != -20 { return 7; }
+    if hmax(vi) != 12 { return 8; }
+
+    let m: mask4 = vi > splat(i32x4, 0);
+    if extract(m, 0) || !extract(m, 1) || extract(m, 2) || !extract(m, 3) { return 9; }
+    let m2: mask4 = insert(m, 0, true);
+    if !extract(m2, 0) { return 10; }
+    return 0;
+}
+
+fn main() -> i32 {
+    let rc: i32 = test_red_ext_ins();
+    if rc != 0 { return rc; }
+
+    var inp: [f32; 16];
+    var out_rsq: [f32; 16];
+    var out_rcp: [f32; 16];
+    var i: u64 = 0;
+    while i < 16 {
+        inp[i] = cast(i + 1, f32) * 4.0;
+        i += 1;
+    }
+    approx_rsqrt16(&inp[0], &out_rsq[0]);
+    approx_rcp16(&inp[0], &out_rcp[0]);
+
+    i = 0;
+    while i < 16 {
+        let exact_rsq: f32 = 1.0 / sqrt(inp[i]);
+        let exact_rcp: f32 = 1.0 / inp[i];
+        // 12-14 bit hardware approximation error is well under 1e-3
+        if abs(out_rsq[i] - exact_rsq) > 1.0e-3 { return 20; }
+        if abs(out_rcp[i] - exact_rcp) > 1.0e-3 { return 21; }
+        i += 1;
+    }
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            src_path = Path(td) / "v06_simd.lane"
+            asm_x86 = Path(td) / "v06_x86.s"
+            asm_arm = Path(td) / "v06_arm.s"
+            src_path.write_text(src, encoding="utf-8")
+
+            # 1. End-to-end execution
+            proc = self._run_lane("run", str(src_path))
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
+            # 2. Verify single-instruction vrsqrt14ps & vrcp14ps (NO NR steps!) on AVX-512
+            rep_x86 = self._run_lane(
+                "build",
+                str(src_path),
+                "--emit-asm",
+                "--march=znver4",
+                "-o",
+                str(asm_x86),
+                "--report=json",
+                check=True,
+            )
+            x86_text = asm_x86.read_text(encoding="utf-8")
+            self.assertIn("vrsqrt14ps", x86_text)
+            self.assertIn("vrcp14ps", x86_text)
+            rx = json.loads(rep_x86.stdout)
+            rsq_fn = [f for f in rx["functions"] if f["name"] == "approx_rsqrt16"][0]
+            # Single load + vrsqrt14ps + store + vzeroupper + ret = <= 6 instructions (proves NO Newton-Raphson!)
+            self.assertLessEqual(rsq_fn["codegen"]["instruction_count"], 6)
+
+            # 3. Verify portable ARM64 NEON lowering (frsqrte / frecpe)
+            self._run_lane(
+                "build",
+                str(src_path),
+                "--emit-asm",
+                "--target=aarch64-unknown-linux-gnu",
+                "-o",
+                str(asm_arm),
+                check=True,
+            )
+            arm_text = asm_arm.read_text(encoding="utf-8")
+            self.assertIn("frsqrte", arm_text)
+            self.assertIn("frecpe", arm_text)
+
 
 if __name__ == "__main__":
     unittest.main()

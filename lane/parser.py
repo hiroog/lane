@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Optional
 
 from .ast_nodes import (
+    ArrayLitExpr,
     ArrayTypeNode,
     AssignStmt,
     Attr,
@@ -13,6 +14,8 @@ from .ast_nodes import (
     BoolLitExpr,
     BreakStmt,
     CallExpr,
+    CompoundAssignStmt,
+    ConstDecl,
     ContinueStmt,
     Expr,
     ExprStmt,
@@ -30,6 +33,7 @@ from .ast_nodes import (
     IntLitExpr,
     LoopStmt,
     NamedTypeNode,
+    NullLitExpr,
     Param,
     Program,
     PtrTypeNode,
@@ -45,6 +49,7 @@ from .ast_nodes import (
     UnaryExpr,
     UnionDecl,
     VarDeclStmt,
+    WhileStmt,
 )
 from .lexer import Token, tokenize
 
@@ -65,6 +70,19 @@ TYPE_ARG_BUILTINS: dict[str, set[int]] = {
     "sizeof": {0},
     "alignof": {0},
     "offsetof": {0},
+}
+
+COMPOUND_ASSIGN_OPS: dict[str, str] = {
+    "PLUS_ASSIGN": "+",
+    "MINUS_ASSIGN": "-",
+    "STAR_ASSIGN": "*",
+    "SLASH_ASSIGN": "/",
+    "PERCENT_ASSIGN": "%",
+    "AMP_ASSIGN": "&",
+    "PIPE_ASSIGN": "|",
+    "CARET_ASSIGN": "^",
+    "SHL_ASSIGN": "<<",
+    "SHR_ASSIGN": ">>",
 }
 
 PRECEDENCE: dict[str, int] = {
@@ -138,6 +156,10 @@ class Parser:
                 if attrs:
                     raise ParseError("attributes are not allowed before union", attrs[0].span)
                 prog.unions.append(self.parse_union())
+            elif tok.kind == "CONST":
+                if attrs:
+                    raise ParseError("attributes are not allowed before const", attrs[0].span)
+                prog.consts.append(self.parse_const_decl())
             elif tok.kind == "EXTERN":
                 if attrs:
                     raise ParseError("attributes are not allowed before extern fn", attrs[0].span)
@@ -208,6 +230,16 @@ class Parser:
                 break
         self.expect("RBRACE")
         return UnionDecl(name=name_tok.value, align=explicit_align, fields=fields, span=un_tok.span)
+
+    def parse_const_decl(self) -> ConstDecl:
+        c_tok = self.expect("CONST")
+        name_tok = self.expect("IDENT", "const name")
+        self.expect("COLON")
+        ty = self.parse_type()
+        self.expect("ASSIGN", "'='")
+        init = self.parse_expr()
+        self.expect("SEMI", "';'")
+        return ConstDecl(name=name_tok.value, type_node=ty, init=init, span=c_tok.span)
 
     def parse_extern_fn(self) -> ExternFnDecl:
         ex_tok = self.expect("EXTERN")
@@ -315,6 +347,8 @@ class Parser:
             return self.parse_switch()
         if tok.kind == "LOOP":
             return self.parse_loop()
+        if tok.kind == "WHILE":
+            return self.parse_while()
         if tok.kind == "BREAK":
             self.advance()
             self.expect("SEMI")
@@ -344,6 +378,16 @@ class Parser:
             rhs = self.parse_expr()
             self.expect("SEMI")
             return AssignStmt(span=tok.span, target=expr, value=rhs)
+        if self.cur().kind in COMPOUND_ASSIGN_OPS:
+            op_tok = self.advance()
+            rhs = self.parse_expr()
+            self.expect("SEMI")
+            return CompoundAssignStmt(
+                span=op_tok.span,
+                target=expr,
+                op=COMPOUND_ASSIGN_OPS[op_tok.kind],
+                value=rhs,
+            )
         self.expect("SEMI")
         return ExprStmt(span=tok.span, expr=expr)
 
@@ -390,6 +434,19 @@ class Parser:
         lp = self.expect("LOOP")
         body = self.parse_block()
         return LoopStmt(span=lp.span, body=body)
+
+    def parse_while(self) -> WhileStmt:
+        wh = self.expect("WHILE")
+        hint: Optional[str] = None
+        if self.cur().kind == "AT":
+            self.advance()
+            h_tok = self.expect("IDENT", "branch hint (likely or unlikely)")
+            if h_tok.value not in ("likely", "unlikely"):
+                raise ParseError(f"unknown branch hint @{h_tok.value}", h_tok.span)
+            hint = h_tok.value
+        cond = self.parse_expr(allow_struct_lit=False)
+        body = self.parse_block()
+        return WhileStmt(span=wh.span, cond=cond, branch_hint=hint, body=body)
 
     def parse_switch(self) -> SwitchStmt:
         sw = self.expect("SWITCH")
@@ -483,6 +540,18 @@ class Parser:
         if tok.kind == "STRING":
             self.advance()
             return StrLitExpr(span=tok.span, value=tok.value)
+        if tok.kind == "NULL":
+            self.advance()
+            return NullLitExpr(span=tok.span)
+        if tok.kind == "LBRACKET":
+            self.advance()
+            elems: list[Expr] = []
+            while self.cur().kind != "RBRACKET":
+                elems.append(self.parse_expr())
+                if not self.match("COMMA"):
+                    break
+            self.expect("RBRACKET")
+            return ArrayLitExpr(span=tok.span, elements=elems)
         if tok.kind == "LPAREN":
             self.advance()
             inner = self.parse_expr()

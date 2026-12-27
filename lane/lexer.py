@@ -31,12 +31,20 @@ KEYWORDS = {
     "case",
     "default",
     "loop",
+    "while",
     "break",
     "continue",
     "return",
     "musttail",
     "true",
     "false",
+    "null",
+}
+
+THREE_CHAR_OPS = {
+    "...": "ELLIPSIS",
+    "<<=": "SHL_ASSIGN",
+    ">>=": "SHR_ASSIGN",
 }
 
 TWO_CHAR_OPS = {
@@ -49,6 +57,14 @@ TWO_CHAR_OPS = {
     "||": "OROR",
     "<<": "SHL",
     ">>": "SHR",
+    "+=": "PLUS_ASSIGN",
+    "-=": "MINUS_ASSIGN",
+    "*=": "STAR_ASSIGN",
+    "/=": "SLASH_ASSIGN",
+    "%=": "PERCENT_ASSIGN",
+    "&=": "AMP_ASSIGN",
+    "|=": "PIPE_ASSIGN",
+    "^=": "CARET_ASSIGN",
 }
 
 SINGLE_CHAR_TOKENS = {
@@ -155,17 +171,35 @@ def tokenize(source: str) -> list[Token]:
             tokens.append(Token("STRING", "".join(chars), start_span))
             continue
 
-        # Numbers (hex, int, float)
+        # Numbers (hex, binary, int, float)
         if ch.isdigit():
             buf: list[str] = []
             is_float = False
             if ch == "0" and i + 1 < n and source[i + 1] in ("x", "X"):
                 buf.append(advance())
                 buf.append(advance())
+                digits = 0
                 while i < n and (source[i] in "0123456789abcdefABCDEF_"):
                     c = advance()
                     if c != "_":
                         buf.append(c)
+                        digits += 1
+                if digits == 0:
+                    raise LexError("invalid hexadecimal literal", start_span)
+                tokens.append(Token("INT", "".join(buf), start_span))
+                continue
+
+            if ch == "0" and i + 1 < n and source[i + 1] in ("b", "B"):
+                buf.append(advance())
+                buf.append(advance())
+                digits = 0
+                while i < n and (source[i] in "01_"):
+                    c = advance()
+                    if c != "_":
+                        buf.append(c)
+                        digits += 1
+                if digits == 0:
+                    raise LexError("invalid binary literal", start_span)
                 tokens.append(Token("INT", "".join(buf), start_span))
                 continue
 
@@ -203,13 +237,15 @@ def tokenize(source: str) -> list[Token]:
             tokens.append(Token(kind, word, start_span))
             continue
 
-        # Three-char ellipsis (...)
-        if i + 2 < n and source[i : i + 3] == "...":
-            advance()
-            advance()
-            advance()
-            tokens.append(Token("ELLIPSIS", "...", start_span))
-            continue
+        # Three-char operators (..., <<=, >>=)
+        if i + 2 < n:
+            tri = source[i : i + 3]
+            if tri in THREE_CHAR_OPS:
+                advance()
+                advance()
+                advance()
+                tokens.append(Token(THREE_CHAR_OPS[tri], tri, start_span))
+                continue
 
         # Two-char operators
         if i + 1 < n:
