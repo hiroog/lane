@@ -1,6 +1,6 @@
 # Lane
 
-**Lane** は、**「AIがコードを書いて直接最適化する」ことを前提に設計された、Cライク・CPU非依存の性能特化プログラミング言語**です（現在 v0.6 プロトタイプ）。
+**Lane** は、**「AIがコードを書いて直接最適化する」ことを前提に設計された、Cライク・CPU非依存の性能特化プログラミング言語**です（現在 v0.7 プロトタイプ）。
 
 > **基本思想**: コンパイラの自動最適化よりも、今後のAIの能力向上のほうが速い。
 > コンパイラが複雑な解析や勝手な変形（自動ベクトル化・自動展開・UB前提の最適化）でAIの意図を邪魔するのではなく、**言語仕様を極限までシンプルかつ明示的にし、コンパイラは「忠実な変換器＋AI向けフィードバック器」に徹する**。
@@ -106,7 +106,7 @@ bin\lane.cmd run examples\galaxy_sim\realtime_win.lane -l user32 -l gdi32       
 bin\lane.cmd run examples\pathtracer\realtime_win.lane -l user32 -l gdi32       # リアルタイム・パストレーサー（GI/色移り/集光/デノイザ・53.6 FPS）
 bin\lane.cmd run examples\fluid_sim\realtime_win.lane -l user32 -l gdi32        # リアルタイム粒子流体シミュレータ（20,480粒子・メタボール液体・270 FPS）
 python tools\lane_eval.py examples\bvh_raytracer\realtime_win.lane -l user32 -l gdi32 --top 8 --max-spills bvh16_trace_shadow=0 -- --bench
-python -m unittest discover -s tests -v                                         # 全 28 テスト PASS（v0.6 / ARM64 / Wasm / lane_eval 含む）
+python -m unittest discover -s tests -v                                         # 全 31 テスト PASS（v0.7 診断/alias v2/ループ解析・ARM64/Wasm 含む）
 ```
 
 ```bash
@@ -154,7 +154,7 @@ fn integrate_x(px: *f32, vx: *const f32, count: u64, dt: f32) -> void {
 ## ドキュメント・ディレクトリ構成
 
 - [DESIGN.md](DESIGN.md) — 設計思想・決定事項・ロードマップメモ
-- [docs/LANGUAGE.md](docs/LANGUAGE.md) — **Lane v0.6 言語リファレンス**（`const`・`union`・`0x`/`0b`/`null`・配列/SIMDリテラル・`hsum`/`hmin`/`hmax`/`extract`/`insert`・`rsqrt_approx`/`rcp_approx`・`compress_store`・`@fastmath`・Atomic/Fence・CLI・JSONレポート仕様）
+- [docs/LANGUAGE.md](docs/LANGUAGE.md) — **Lane v0.7 言語リファレンス**（`const`・`union`・`0x`/`0b`/`null`・配列/SIMDリテラル・`hsum`/`hmin`/`hmax`/`extract`/`insert`・`rsqrt_approx`/`rcp_approx`・`compress_store`・`@fastmath`・Atomic/Fence・リッチ診断/`--error-format=json`・`--check-alias` v2・ループ単位 JSON レポート仕様）
 - `lane/` — コンパイラ本体（Python フロントエンド → LLVM IR → `clang` ネイティブ化・x86_64 / ARM64 / Wasm 対応）
 - `bin/lane` — CLI エントリポイント
 - `tools/lane_eval.py` — AI 最適化ループ用のクロスプラットフォーム評価ハーネス（Windows/POSIX対応・Pure-Lane & Cハーネス両対応・ベースライン差分比較・PPM/スピル回帰ガード・アセンブリ表示・JSONL実験ログ）

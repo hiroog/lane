@@ -178,22 +178,30 @@ musttail return table[next_op](ip, table, acc);
 
 ---
 
-## 6. CLI と AIフィードバックレポート（`--report=json`）
+## 6. CLI・リッチ診断・`--check-alias` v2・AIフィードバックレポート（v0.7）
 
 ```bash
-lane check <file.lane> [--report=json] [--check-alias] [--target=TRIPLE]
+lane check <file.lane> [--report=json] [--check-alias] [--target=TRIPLE] [--error-format=text|json]
 lane build <file.lane> [-o OUT] [--emit-ir | --emit-asm | --emit-obj]
                        [--opt=O0|O1|O2|O3] [--march=native] [--target=TRIPLE]
                        [--allow-backend-loop-opt] [--check-alias]
+                       [--error-format=text|json]
                        [--report=json | --report-file=PATH]
-lane run   <file.lane> [--check-alias] [args...]
+lane run   <file.lane> [--check-alias] [--error-format=text|json] [args...]
 ```
 
-`--report=json` は以下の構造化メトリクスを出力します：
-- `timings_ms`: `parse_ms`, `check_ms`, `codegen_ms`, `backend_ms`
-- `structs[]`: `size_bytes`, `align_bytes`, `total_padding_bytes`, `tail_padding_bytes`, 各フィールドの `offset` / `padding_before`
-- `unions[]`: `size_bytes`, `align_bytes`, 各フィールドの `offset`（`0`） / `size_bytes`
-- `functions[]`: `fastmath`, および `codegen`:
-  - `instruction_count`, `simd_instruction_count`, `simd_ratio`, `fma_instruction_count`
-  - `branch_count`, `call_count`, `stack_frame_bytes`, `register_spills_and_reloads`
-  - `assembly`: 関数単位の生成アセンブリ全文
+- **マルチファイル・キャレット診断 & `--error-format=json`（v0.7）**：
+  - `import` 先を含む全ファイルで、ファイルパス・行/列・該当ソース行・`^` キャレット・Lane 固有の修正ヒント（暗黙変換 → `cast`、C 型名 → Lane 型名など）を表示します。
+  - `--error-format=json` で AI ツール向けの構造化エラー JSON を出力します。
+- **`--check-alias` v2（間接構造体ポインタエイリアス検査・v0.7）**：
+  - 引数ポインタ同士の直接重なりに加え、関数および呼び出し先で実際にアクセスされる構造体ポインタフィールド（最大2段 `p.f` / `p.f.g`）を NULL ガード付きで他引数と照合し、`-O2` のみで踏みがちな間接 `noalias` 違反を偽陽性ゼロで即座に検出します。
+- **`--report=json`（ループ単位メトリクス & レジスタ圧・v0.7）**：
+  - `timings_ms`: `parse_ms`, `check_ms`, `codegen_ms`, `backend_ms`
+  - `structs[]`: `size_bytes`, `align_bytes`, `total_padding_bytes`, `tail_padding_bytes`, 各フィールドの `offset` / `padding_before`
+  - `unions[]`: `size_bytes`, `align_bytes`, 各フィールドの `offset`（`0`） / `size_bytes`
+  - `functions[]`: `fastmath`, および `codegen`:
+    - `instruction_count`, `simd_instruction_count`, `simd_ratio`, `fma_instruction_count`, `mem_instruction_count`
+    - `branch_count`, `call_count`, `stack_frame_bytes`, `register_spills_and_reloads`
+    - **ループ単位解析（v0.7）**: `loop_count`, `loop_spills_and_reloads`, `innermost_loop_spills`, `loops[]`（各ループの `header`, `depth`, 命令数, FMA/MEM数, スピル数）
+    - **レジスタ圧 & 命令ミックス（v0.7）**: `registers`（`zmm`, `ymm`, `xmm`, `k_mask` / ARM64 `vec`）, `instruction_mix`（`fma`, `simd_alu`, `mem`, `branch`, `call`, `other`）
+    - `assembly`: 関数単位の生成アセンブリ全文

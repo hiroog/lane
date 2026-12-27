@@ -17,6 +17,7 @@ from typing import Sequence
 
 from .checker import Checker, TypeError_
 from .codegen import CodeGen, host_target_triple
+from .diagnostics import format_diagnostic_json, format_diagnostic_text
 from .lexer import LexError
 from .loader import ImportError_, load_program_from_file
 from .parser import ParseError, parse_source
@@ -35,7 +36,7 @@ def compile_source(
     target_triple: str | None = None,
 ) -> tuple[object, str, dict[str, float]]:
     t0 = time.perf_counter()
-    prog = parse_source(source)
+    prog = parse_source(source, filename=source_path)
     t1 = time.perf_counter()
     checked = Checker(prog).check()
     t2 = time.perf_counter()
@@ -59,9 +60,10 @@ def compile_file(
     faithful_loops: bool = True,
     check_alias: bool = False,
     target_triple: str | None = None,
+    sources_out: dict[str, str] | None = None,
 ) -> tuple[object, str, dict[str, float]]:
     t0 = time.perf_counter()
-    prog = load_program_from_file(src_path)
+    prog = load_program_from_file(src_path, sources_out=sources_out)
     t1 = time.perf_counter()
     checked = Checker(prog).check()
     t2 = time.perf_counter()
@@ -200,13 +202,14 @@ def invoke_clang(
     return round((t1 - t0) * 1000, 3)
 
 
-def cmd_check(args: argparse.Namespace) -> int:
+def cmd_check(args: argparse.Namespace, sources: dict[str, str]) -> int:
     src_path = Path(args.input)
     checked, ir, timings = compile_file(
         src_path,
         faithful_loops=not args.allow_backend_loop_opt,
         check_alias=args.check_alias,
         target_triple=args.target,
+        sources_out=sources,
     )
     if args.report == "json":
         rep = build_report(checked, str(src_path), timings_ms=timings, backend_info={"mode": "check"})
@@ -216,7 +219,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_build(args: argparse.Namespace) -> int:
+def cmd_build(args: argparse.Namespace, sources: dict[str, str]) -> int:
     src_path = Path(args.input)
     faithful = not args.allow_backend_loop_opt
     checked, ir, timings = compile_file(
@@ -224,6 +227,7 @@ def cmd_build(args: argparse.Namespace) -> int:
         faithful_loops=faithful,
         check_alias=args.check_alias,
         target_triple=args.target,
+        sources_out=sources,
     )
 
     if args.emit_ir:
@@ -281,7 +285,7 @@ def cmd_build(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_run(args: argparse.Namespace) -> int:
+def cmd_run(args: argparse.Namespace, sources: dict[str, str]) -> int:
     src_path = Path(args.input)
     faithful = not args.allow_backend_loop_opt
     checked, ir, timings = compile_file(
@@ -289,6 +293,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         faithful_loops=faithful,
         check_alias=args.check_alias,
         target_triple=args.target,
+        sources_out=sources,
     )
     with tempfile.TemporaryDirectory() as td:
         exe_name = "lane_out.exe" if platform.system() == "Windows" else "lane_out"
@@ -309,7 +314,7 @@ def _emit_report(rep: dict, report_file: str | None) -> None:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="lane", description="Lane v0.1 — AI-native performance language compiler")
+    p = argparse.ArgumentParser(prog="lane", description="Lane v0.7 — AI-native performance language compiler")
     sub = p.add_subparsers(dest="command", required=True)
 
     def add_common(sp: argparse.ArgumentParser) -> None:
@@ -325,7 +330,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         sp.add_argument(
             "--check-alias",
             action="store_true",
-            help="Instrument functions with runtime overlap checks for default-noalias pointer parameters",
+            help="Instrument functions with runtime overlap checks for default-noalias pointer parameters (including accessed struct pointer fields)",
+        )
+        sp.add_argument(
+            "--error-format",
+            default="text",
+            choices=["text", "json"],
+            help="Diagnostic output format on compile error (default: text)",
         )
 
     sp_check = sub.add_parser("check", help="Parse and typecheck a .lane file")
@@ -356,10 +367,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    sources: dict[str, str] = {}
     try:
-        return args.func(args)
+        return args.func(args, sources)
     except (LexError, ParseError, ImportError_, TypeError_, CompileError) as e:
-        print(f"error: {e}", file=sys.stderr)
+        if getattr(args, "error_format", "text") == "json":
+            print(format_diagnostic_json(e, sources), file=sys.stderr)
+        else:
+            print(format_diagnostic_text(e, sources), file=sys.stderr)
         return 1
 
 

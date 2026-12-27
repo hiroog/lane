@@ -592,6 +592,6 @@ class Parser:
         raise ParseError(f"unexpected token {tok.kind} ({tok.value!r}) in expression", tok.span)
 
 
-def parse_source(source: str) -> Program:
-    tokens = tokenize(source)
+def parse_source(source: str, filename: str = "") -> Program:
+    tokens = tokenize(source, filename=filename)
     return Parser(tokens).parse_program()

@@ -10,8 +10,11 @@ from typing import Optional
 class Span:
     line: int
     col: int
+    file: str = ""
 
     def __str__(self) -> str:
+        if self.file:
+            return f"{self.file}:{self.line}:{self.col}"
         return f"{self.line}:{self.col}"
 
 

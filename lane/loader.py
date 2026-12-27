@@ -16,7 +16,10 @@ class ImportError_(Exception):
         self.span = span
 
 
-def load_program_from_file(entry_path: Path) -> Program:
+def load_program_from_file(
+    entry_path: Path,
+    sources_out: dict[str, str] | None = None,
+) -> Program:
     """Recursively load entry_path and all transitively imported .lane modules."""
     visited: set[Path] = set()
     visiting: list[Path] = []
@@ -26,6 +29,12 @@ def load_program_from_file(entry_path: Path) -> Program:
     merged_externs: list[ExternFnDecl] = []
     seen_extern_names: set[str] = set()
     merged_fns: list[FnDecl] = []
+
+    def display_path(p: Path) -> str:
+        try:
+            return str(p.resolve().relative_to(Path.cwd().resolve()))
+        except ValueError:
+            return str(p)
 
     def visit(path: Path, import_span: Span | None = None) -> None:
         resolved = path.resolve()
@@ -38,11 +47,15 @@ def load_program_from_file(entry_path: Path) -> Program:
             raise ImportError_(f"imported file not found: {path}", import_span)
 
         visiting.append(resolved)
+        disp = display_path(resolved)
         source = resolved.read_text(encoding="utf-8")
-        prog = parse_source(source)
+        if sources_out is not None:
+            sources_out[disp] = source
+            sources_out[str(resolved)] = source
+        prog = parse_source(source, filename=disp)
 
         for imp in prog.imports:
-            target = (resolved.parent / imp.path)
+            target = resolved.parent / imp.path
             visit(target, imp.span)
 
         visiting.pop()

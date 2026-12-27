@@ -102,7 +102,7 @@ class Token:
     span: Span
 
 
-def tokenize(source: str) -> list[Token]:
+def tokenize(source: str, filename: str = "") -> list[Token]:
     tokens: list[Token] = []
     i = 0
     n = len(source)
@@ -136,7 +136,7 @@ def tokenize(source: str) -> list[Token]:
 
         # Block comment
         if ch == "/" and i + 1 < n and source[i + 1] == "*":
-            start_span = Span(line, col)
+            start_span = Span(line, col, filename)
             advance()
             advance()
             while i + 1 < n and not (source[i] == "*" and source[i + 1] == "/"):
@@ -147,7 +147,7 @@ def tokenize(source: str) -> list[Token]:
             advance()
             continue
 
-        start_span = Span(line, col)
+        start_span = Span(line, col, filename)
 
         # String literal
         if ch == '"':
@@ -161,7 +161,7 @@ def tokenize(source: str) -> list[Token]:
                     esc = advance()
                     esc_map = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\", '"': '"', "0": "\0"}
                     if esc not in esc_map:
-                        raise LexError(f"unknown escape \\{esc}", Span(line, col))
+                        raise LexError(f"unknown escape \\{esc}", Span(line, col, filename))
                     chars.append(esc_map[esc])
                 else:
                     chars.append(c)
@@ -264,5 +264,5 @@ def tokenize(source: str) -> list[Token]:
 
         raise LexError(f"unexpected character {ch!r}", start_span)
 
-    tokens.append(Token("EOF", "", Span(line, col)))
+    tokens.append(Token("EOF", "", Span(line, col, filename)))
     return tokens

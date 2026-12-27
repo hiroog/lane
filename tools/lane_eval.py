@@ -160,6 +160,7 @@ def evaluate(
     expect_substrings: list[str] | None = None,
     verify_ppms: list[str] | None = None,
     max_spills: list[str] | None = None,
+    max_loop_spills: list[str] | None = None,
     metric_regexes: list[str] | None = None,
     asm_funcs: list[str] | None = None,
 ) -> dict[str, Any]:
@@ -252,6 +253,7 @@ def evaluate(
 
         for fn in report.get("functions", []):
             cg = fn.get("codegen") or {}
+            regs = cg.get("registers") or {}
             entry = {
                 "name": fn["name"],
                 "fastmath": bool(fn.get("fastmath", False)),
@@ -259,10 +261,17 @@ def evaluate(
                 "simd": cg.get("simd_instruction_count", 0),
                 "simd_ratio": cg.get("simd_ratio", 0.0),
                 "fma": cg.get("fma_instruction_count", 0),
+                "mem": cg.get("mem_instruction_count", 0),
                 "branches": cg.get("branch_count", 0),
                 "calls": cg.get("call_count", 0),
                 "stack_bytes": cg.get("stack_frame_bytes", 0),
                 "spills": cg.get("register_spills_and_reloads", 0),
+                "loop_count": cg.get("loop_count", 0),
+                "loop_spills": cg.get("loop_spills_and_reloads", 0),
+                "inner_loop_spills": cg.get("innermost_loop_spills", 0),
+                "zmm": regs.get("zmm", 0),
+                "ymm": regs.get("ymm", 0),
+                "loops": cg.get("loops", []),
             }
             fn_summary.append(entry)
             fn_map[fn["name"]] = entry
@@ -306,6 +315,24 @@ def evaluate(
                 actual = fn_info["spills"]
                 ok_sp = actual <= limit
                 verify_checks.append({"kind": "max_spills", "fn": fn_name, "actual": actual, "limit": limit, "ok": ok_sp})
+                if not ok_sp:
+                    verify_ok = False
+
+        for spec in max_loop_spills or []:
+            if "=" not in spec:
+                verify_checks.append({"kind": "max_loop_spills", "spec": spec, "ok": False, "error": "expected fn=N"})
+                verify_ok = False
+                continue
+            fn_name, limit_s = spec.split("=", 1)
+            limit = int(limit_s)
+            fn_info = fn_map.get(fn_name.strip())
+            if fn_info is None:
+                verify_checks.append({"kind": "max_loop_spills", "fn": fn_name, "ok": False, "error": "function not found"})
+                verify_ok = False
+            else:
+                actual = fn_info["inner_loop_spills"]
+                ok_sp = actual <= limit
+                verify_checks.append({"kind": "max_loop_spills", "fn": fn_name, "actual": actual, "limit": limit, "ok": ok_sp})
                 if not ok_sp:
                     verify_ok = False
 
@@ -420,6 +447,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--expect", action="append", default=[], help="Require substring in stdout (repeatable)")
     ap.add_argument("--verify-ppm", action="append", default=[], help="Verify PPM output: out.ppm:ref.ppm:max_mean_diff")
     ap.add_argument("--max-spills", action="append", default=[], help="Require spills <= N: fn_name=N (repeatable)")
+    ap.add_argument("--max-loop-spills", action="append", default=[], help="Require innermost loop spills <= N: fn_name=N (repeatable)")
     ap.add_argument("--metric-regex", action="append", default=[], help="Custom numeric metric: name=regex (repeatable)")
     ap.add_argument("--fn", action="append", default=[], help="Only display listed function(s) in report table")
     ap.add_argument("--top", type=int, default=0, help="Show only top N functions sorted by instruction count")
@@ -453,6 +481,7 @@ def main(argv: list[str] | None = None) -> int:
         expect_substrings=args.expect,
         verify_ppms=args.verify_ppm,
         max_spills=args.max_spills,
+        max_loop_spills=args.max_loop_spills,
         metric_regexes=args.metric_regex,
         asm_funcs=args.asm,
     )
@@ -495,9 +524,12 @@ def main(argv: list[str] | None = None) -> int:
     print("\n=== Lane Compiler Metrics (--report=json) ===")
     for f in fns:
         fm_tag = " [FM]" if f["fastmath"] else ""
+        loop_tag = f" (inloop={f['inner_loop_spills']})" if f.get("loop_count", 0) > 0 else ""
+        vec_tag = f" | zmm={f['zmm']:2d}" if f.get("zmm", 0) > 0 else (f" | ymm={f['ymm']:2d}" if f.get("ymm", 0) > 0 else "")
         print(
             f"  {f['name'] + fm_tag:34s} | inst={f['inst']:4d} | simd={f['simd']:3d} ({f['simd_ratio']*100:4.1f}%) "
-            f"| fma={f['fma']:2d} | br={f['branches']:2d} | stack={f['stack_bytes']:4d}B | spills={f['spills']:3d}"
+            f"| fma={f['fma']:2d} | br={f['branches']:2d} | stack={f['stack_bytes']:4d}B "
+            f"| spills={f['spills']:3d}{loop_tag}{vec_tag}"
         )
 
     # Verification results
@@ -520,6 +552,11 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"  [{status}] max_spills: {chk['error']}")
                 else:
                     print(f"  [{status}] max_spills({chk['fn']}): {chk['actual']} <= {chk['limit']}")
+            elif chk["kind"] == "max_loop_spills":
+                if "error" in chk:
+                    print(f"  [{status}] max_loop_spills: {chk['error']}")
+                else:
+                    print(f"  [{status}] max_loop_spills({chk['fn']}): {chk['actual']} <= {chk['limit']}")
 
     # Baseline diff
     if "diff" in res:

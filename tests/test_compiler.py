@@ -1358,6 +1358,234 @@ fn main() -> i32 {
             self.assertIn("frsqrte", arm_text)
             self.assertIn("frecpe", arm_text)
 
+    def test_v07_rich_caret_diagnostics_multifile_and_json_errors(self) -> None:
+        helper_src = """
+fn bad_math(x: f32) -> f32 {
+    let y: i32 = 5;
+    return x + y;
+}
+"""
+        main_src = """
+import "helper.lane";
+fn main() -> i32 {
+    return cast(bad_math(1.0), i32);
+}
+"""
+        c_hint_src = """
+fn main() -> i32 {
+    let x: float = 1.0;
+    return cast(x, i32);
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            (td_path / "helper.lane").write_text(helper_src, encoding="utf-8")
+            main_path = td_path / "main.lane"
+            main_path.write_text(main_src, encoding="utf-8")
+
+            # 1. Text caret diagnostic pinpoints imported file + line + source snippet + hint
+            p_txt = self._run_lane("check", str(main_path))
+            self.assertNotEqual(p_txt.returncode, 0)
+            self.assertIn("error[type]:", p_txt.stderr)
+            self.assertIn("helper.lane:4:", p_txt.stderr)
+            self.assertIn("return x + y;", p_txt.stderr)
+            self.assertIn("^", p_txt.stderr)
+            self.assertIn("= hint:", p_txt.stderr)
+
+            # 2. Structured JSON diagnostic for AI tooling
+            p_json = self._run_lane("check", "--error-format=json", str(main_path))
+            self.assertNotEqual(p_json.returncode, 0)
+            payload = json.loads(p_json.stderr)
+            self.assertFalse(payload["ok"])
+            err = payload["error"]
+            self.assertEqual(err["kind"], "type")
+            self.assertIn("helper.lane", err["file"])
+            self.assertEqual(err["line"], 4)
+            self.assertIn("return x + y;", err["source_line"])
+            self.assertIsNotNone(err["hint"])
+
+            # 3. C-type hint suggests Lane 'f32' for 'float'
+            ch_path = td_path / "c_hint.lane"
+            ch_path.write_text(c_hint_src, encoding="utf-8")
+            p_ch = self._run_lane("check", str(ch_path))
+            self.assertNotEqual(p_ch.returncode, 0)
+            self.assertIn("use 'f32' instead of 'float'", p_ch.stderr)
+
+    def test_v07_check_alias_v2_indirect_struct_pointer_fields(self) -> None:
+        # 1. Indirect depth-1 & depth-2 struct-pointer aliasing caught when transitively accessed
+        bad_src = """
+struct Counter { val: u64 }
+struct Job { counter: *Counter, phase: u32 }
+struct Task { job: *Job, unused: *Job }
+
+fn worker(j: *Job) -> void {
+    j.phase = 2;
+    j.counter.val += 1;
+}
+
+fn dispatch(t: *Task) -> void {
+    worker(t.job);
+}
+
+// Mirrors real bug: t.job aliases j, and dispatch transitively reads Task.job!
+@inline(never)
+fn bad_overlap(t: *Task, j: *Job) -> void {
+    j.phase = 1;
+    dispatch(t);
+}
+
+fn main() -> i32 {
+    var c: Counter = Counter { val: 0 };
+    var j: Job = Job { counter: &c, phase: 0 };
+    var t: Task = Task { job: &j, unused: &j };
+    bad_overlap(&t, &j);
+    return 0;
+}
+"""
+        # 2. Depth-2 indirect overlap (t.job.counter == c)
+        bad_depth2_src = """
+struct Counter { val: u64 }
+struct Job { counter: *Counter, phase: u32 }
+struct Task { job: *Job }
+
+fn touch(t: *Task, c: *Counter) -> void {
+    c.val += 1;
+    t.job.counter.val += 2;
+}
+
+fn main() -> i32 {
+    var c: Counter = Counter { val: 0 };
+    var j: Job = Job { counter: &c, phase: 0 };
+    var t: Task = Task { job: &j };
+    touch(&t, &c);
+    return 0;
+}
+"""
+        # 3. Safe cases: unused field does NOT false-positive, null pointers don't crash, *alias opts out
+        ok_src = """
+struct Counter { val: u64 }
+struct Job { counter: *Counter, phase: u32 }
+struct Task { job: *Job, unused: *Job }
+
+@inline(never)
+fn touch_only_phase(t: *Task, j: *Job) -> void {
+    // Only touches j.phase; never accesses Task.unused or Task.job -> zero false positive!
+    if t != null {
+        j.phase += 1;
+    }
+}
+
+@inline(never)
+fn explicit_alias_ok(t: *alias Task, j: *alias Job) -> void {
+    if t != null && t.job != null {
+        t.job.phase += 1;
+    }
+    j.phase += 1;
+}
+
+fn main() -> i32 {
+    var c: Counter = Counter { val: 0 };
+    var j: Job = Job { counter: &c, phase: 0 };
+    var t: Task = Task { job: &j, unused: &j };
+    touch_only_phase(&t, &j);
+    touch_only_phase(null, &j);
+    var t_null: Task = Task { job: null, unused: null };
+    explicit_alias_ok(&t_null, &j);
+    explicit_alias_ok(&t, &j);
+    if j.phase != 4 { return 1; }
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            p_bad = td_path / "bad_d1.lane"
+            p_bad.write_text(bad_src, encoding="utf-8")
+            r_bad = self._run_lane("run", "--check-alias", str(p_bad))
+            self.assertNotEqual(r_bad.returncode, 0)
+            combined = r_bad.stdout + r_bad.stderr
+            self.assertIn("indirect noalias 't.job'", combined)
+
+            p_d2 = td_path / "bad_d2.lane"
+            p_d2.write_text(bad_depth2_src, encoding="utf-8")
+            r_d2 = self._run_lane("run", "--check-alias", str(p_d2))
+            self.assertNotEqual(r_d2.returncode, 0)
+            combined2 = r_d2.stdout + r_d2.stderr
+            self.assertIn("indirect noalias 't.job.counter'", combined2)
+
+            p_ok = td_path / "ok_alias.lane"
+            p_ok.write_text(ok_src, encoding="utf-8")
+            r_ok = self._run_lane("run", "--check-alias", str(p_ok))
+            self.assertEqual(r_ok.returncode, 0, msg=r_ok.stdout + r_ok.stderr)
+
+    def test_v07_report_loop_metrics_registers_and_lane_eval_guard(self) -> None:
+        src = """
+@hot
+@fastmath
+@inline(never)
+fn saxpy16(a: f32, x: *const f32, y: *f32, n: u64) -> void {
+    let va: f32x16 = splat(f32x16, a);
+    var i: u64 = 0;
+    while i < n {
+        let vx: f32x16 = load_aligned(f32x16, ptr_add(x, i));
+        let vy: f32x16 = load_aligned(f32x16, ptr_add(y, i));
+        store_aligned(ptr_add(y, i), fma(va, vx, vy));
+        i += 16;
+    }
+}
+
+fn main() -> i32 {
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            src_path = Path(td) / "saxpy16.lane"
+            asm_path = Path(td) / "saxpy16.s"
+            src_path.write_text(src, encoding="utf-8")
+
+            rep_proc = self._run_lane(
+                "build",
+                str(src_path),
+                "--emit-asm",
+                "--march=znver4",
+                "-o",
+                str(asm_path),
+                "--report=json",
+                check=True,
+            )
+            rep = json.loads(rep_proc.stdout)
+            self.assertEqual(rep["compiler"], "lane 0.7.0")
+            fn_m = [f for f in rep["functions"] if f["name"] == "saxpy16"][0]
+            cg = fn_m["codegen"]
+            self.assertGreaterEqual(cg["loop_count"], 1)
+            self.assertEqual(cg["innermost_loop_spills"], 0)
+            self.assertEqual(cg["loop_spills_and_reloads"], 0)
+            self.assertGreaterEqual(cg["registers"]["zmm"], 2)
+            self.assertGreaterEqual(cg["instruction_mix"]["fma"], 1)
+            self.assertGreaterEqual(len(cg["loops"]), 1)
+            self.assertGreaterEqual(cg["loops"][0]["fma_instruction_count"], 1)
+
+            # Verify tools/lane_eval.py --max-loop-spills guard passes cleanly
+            eval_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "tools" / "lane_eval.py"),
+                    str(src_path),
+                    "--no-run",
+                    "--march=znver4",
+                    "--fn",
+                    "saxpy16",
+                    "--max-loop-spills",
+                    "saxpy16=0",
+                ],
+                capture_output=True,
+                text=True,
+                cwd=str(ROOT),
+            )
+            self.assertEqual(eval_proc.returncode, 0, msg=eval_proc.stdout + eval_proc.stderr)
+            self.assertIn("[PASS] max_loop_spills(saxpy16): 0 <= 0", eval_proc.stdout)
+            self.assertIn("inloop=0", eval_proc.stdout)
+            self.assertIn("zmm=", eval_proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
