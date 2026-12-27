@@ -70,15 +70,17 @@ fn sky_color(dx: f32, dy: f32, dz: f32) -> Rgb {
     return Rgb { r: r, g: g, b: b };
 }
 
-// 6-Bounce Physically Inspired Ray Tracer (Glossy Diffuse + Chrome Metal + Crystal Glass Refraction + Emissive)
+// 6-Bounce Physically Inspired Ray Tracer starting from an ALREADY-TRACED primary hit (first_t, first_idx)!
 @inline(never)
 @hot
 @cc(fast)
 @fastmath
-fn trace_and_shade_bvh16(
+fn shade_from_first_hit(
     s: *const BvhScene,
     init_ox: f32, init_oy: f32, init_oz: f32,
     init_dx: f32, init_dy: f32, init_dz: f32,
+    first_t: f32, first_idx: i32,
+    start_bounce: i32,
 ) -> Rgb {
     let lx: f32 = 0.53452248;
     let ly: f32 = 0.68000000;
@@ -98,12 +100,14 @@ fn trace_and_shade_bvh16(
     var att_g: f32 = 1.0;
     var att_b: f32 = 1.0;
 
-    var hit: BvhHit = BvhHit { t: 0.0, idx: -2 };
-    var bounce: i32 = 0;
+    var hit: BvhHit = BvhHit { t: first_t, idx: first_idx };
+    var bounce: i32 = start_bounce;
     loop {
         if bounce >= 6 { break; }
 
-        bvh16_trace_closest(s, ox, oy, oz, dx, dy, dz, &hit);
+        if bounce > start_bounce {
+            bvh16_trace_closest(s, ox, oy, oz, dx, dy, dz, &hit);
+        }
         let cur_idx: i32 = hit.idx;
         let cur_t: f32   = hit.t;
 
@@ -132,14 +136,17 @@ fn trace_and_shade_bvh16(
             let sox: f32 = px;
             let soy: f32 = py + 0.002;
             let soz: f32 = pz;
-            let in_shadow: bool = bvh16_trace_shadow(s, sox, soy, soz);
+            let fog: f32 = clamp01(1.0 - cur_t * 0.0085);
+            var in_shadow: bool = false;
+            if fog > 0.001 {
+                in_shadow = bvh16_trace_shadow(s, sox, soy, soz);
+            }
             let diff: f32 = select(in_shadow, 0.0, ly);
 
             var lit_r: f32 = base_r * (0.20 + diff * 1.15);
             var lit_g: f32 = base_g * (0.22 + diff * 1.08);
             var lit_b: f32 = base_b * (0.29 + diff * 0.96);
 
-            let fog: f32 = clamp01(1.0 - cur_t * 0.0085);
             let fog_inv: f32 = 1.0 - fog;
             let sky_fog: Rgb = sky_color(dx, max(dy, 0.05), dz);
             lit_r = fma(lit_r, fog, sky_fog.r * fog_inv);
@@ -194,85 +201,74 @@ fn trace_and_shade_bvh16(
         let ony: f32 = gy * inv_len;
         let onz: f32 = gz * inv_len;
 
-        // Material 2: Crystal Dielectric Glass (Snell Refraction + Schlick Fresnel + Crisp Specular!)
+        // Material 2: Crystal Dielectric Glass (Analytical O(1) internal chord exit — ZERO BVH traversals inside glass!)
         if mtype == 2 {
-            let ddot_on: f32 = fma(dx, onx, fma(dy, ony, dz * onz));
-            let entering: bool = ddot_on < 0.0;
-            let nx: f32 = select(entering, onx, -onx);
-            let ny: f32 = select(entering, ony, -ony);
-            let nz: f32 = select(entering, onz, -onz);
-            let cos_i: f32 = clamp01(select(entering, -ddot_on, ddot_on));
-            let eta: f32 = select(entering, 1.0 / mparam, mparam);
+            let cos_i: f32 = clamp01(-fma(dx, onx, fma(dy, ony, dz * onz)));
+            let inv_ior: f32 = 1.0 / mparam;
 
-            // Schlick Fresnel reflection probability
+            // Schlick Fresnel on outer crystal surface
             let r0_s: f32 = (1.0 - mparam) / (1.0 + mparam);
             let r0: f32 = r0_s * r0_s;
             let om: f32 = 1.0 - cos_i;
             let om2: f32 = om * om;
             let fresnel: f32 = r0 + (1.0 - r0) * (om2 * om2 * om);
 
-            // Crisp specular glint + subtle sky rim reflection on outer crystal surface
-            if entering {
-                let hx: f32 = lx - dx;
-                let hy: f32 = ly - dy;
-                let hz: f32 = lz - dz;
-                let hinv: f32 = 1.0 / sqrt(fma(hx, hx, fma(hy, hy, hz * hz)));
-                let ndoth: f32 = max(fma(nx, hx * hinv, fma(ny, hy * hinv, nz * hz * hinv)), 0.0);
-                let p2: f32 = ndoth * ndoth;
-                let p4: f32 = p2 * p2;
-                let p8: f32 = p4 * p4;
-                let p32: f32 = p8 * p8 * p8 * p8;
-                let glint: f32 = p32 * p32 * 2.4;
+            // Crisp specular glint + sky rim reflection on entry
+            let hx: f32 = lx - dx;
+            let hy: f32 = ly - dy;
+            let hz: f32 = lz - dz;
+            let hinv: f32 = 1.0 / sqrt(fma(hx, hx, fma(hy, hy, hz * hz)));
+            let ndoth: f32 = max(fma(onx, hx * hinv, fma(ony, hy * hinv, onz * hz * hinv)), 0.0);
+            let p2: f32 = ndoth * ndoth;
+            let p4: f32 = p2 * p2;
+            let p8: f32 = p4 * p4;
+            let p32: f32 = p8 * p8 * p8 * p8;
+            let glint: f32 = p32 * p32 * 2.4;
 
-                // Reflected sky tint weighted by Schlick Fresnel at grazing angles
-                let rdx: f32 = fma(2.0 * cos_i, nx, dx);
-                let rdy: f32 = fma(2.0 * cos_i, ny, dy);
-                let rdz: f32 = fma(2.0 * cos_i, nz, dz);
-                let refl_sky: Rgb = sky_color(rdx, rdy, rdz);
-                acc_r = fma(att_r, fma(refl_sky.r, fresnel * 0.75, glint), acc_r);
-                acc_g = fma(att_g, fma(refl_sky.g, fresnel * 0.75, glint * 0.97), acc_g);
-                acc_b = fma(att_b, fma(refl_sky.b, fresnel * 0.75, glint * 0.94), acc_b);
-            }
+            let rdx: f32 = fma(2.0 * cos_i, onx, dx);
+            let rdy: f32 = fma(2.0 * cos_i, ony, dy);
+            let rdz: f32 = fma(2.0 * cos_i, onz, dz);
+            let refl_sky: Rgb = sky_color(rdx, rdy, rdz);
+            acc_r = fma(att_r, fma(refl_sky.r, fresnel * 0.75, glint), acc_r);
+            acc_g = fma(att_g, fma(refl_sky.g, fresnel * 0.75, glint * 0.97), acc_g);
+            acc_b = fma(att_b, fma(refl_sky.b, fresnel * 0.75, glint * 0.94), acc_b);
 
-            let sin2_t: f32 = eta * eta * max(1.0 - cos_i * cos_i, 0.0);
-            if sin2_t >= 1.0 {
-                // Total Internal Reflection!
-                let two_dn: f32 = 2.0 * fma(dx, nx, fma(dy, ny, dz * nz));
-                dx = fma(-two_dn, nx, dx);
-                dy = fma(-two_dn, ny, dy);
-                dz = fma(-two_dn, nz, dz);
-                ox = fma(nx, 0.002, px);
-                oy = fma(ny, 0.002, py);
-                oz = fma(nz, 0.002, pz);
-            } else {
-                // Snell Refraction through crystal!
-                let cos_t: f32 = sqrt(1.0 - sin2_t);
-                let c_k: f32 = eta * cos_i - cos_t;
-                let ndx: f32 = fma(eta, dx, c_k * nx);
-                let ndy: f32 = fma(eta, dy, c_k * ny);
-                let ndz: f32 = fma(eta, dz, c_k * nz);
-                let ninv: f32 = 1.0 / sqrt(fma(ndx, ndx, fma(ndy, ndy, ndz * ndz)));
-                dx = ndx * ninv;
-                dy = ndy * ninv;
-                dz = ndz * ninv;
-                ox = fma(nx, -0.002, px);
-                oy = fma(ny, -0.002, py);
-                oz = fma(nz, -0.002, pz);
+            // Snell refraction INTO crystal (mparam > 1 => sin2_t < 1 always!)
+            let sin2_t: f32 = inv_ior * inv_ior * max(1.0 - cos_i * cos_i, 0.0);
+            let cos_t: f32 = sqrt(max(1.0 - sin2_t, 0.0));
+            let c_k: f32 = inv_ior * cos_i - cos_t;
+            // Refracted direction is ALREADY unit length!
+            let in_dx: f32 = fma(inv_ior, dx, c_k * onx);
+            let in_dy: f32 = fma(inv_ior, dy, c_k * ony);
+            let in_dz: f32 = fma(inv_ior, dz, c_k * onz);
 
-                // Subtle crystal Beer-Lambert tint on exit + Fresnel transmission energy conservation
-                let trans: f32 = 1.0 - fresnel * 0.45;
-                if !entering {
-                    att_r = att_r * base_r;
-                    att_g = att_g * base_g;
-                    att_b = att_b * base_b;
-                } else {
-                    att_r = att_r * trans;
-                    att_g = att_g * trans;
-                    att_b = att_b * trans;
-                }
-            }
+            // Analytical chord exit through sphere `sid`: t_exit = 2 * R * cos_t (exact!)
+            // Exit outward normal: ex_n = on + 2 * cos_t * in_d (exact unit vector, zero sqrt!)
+            let two_ct: f32 = 2.0 * cos_t;
+            let ex_nx: f32 = fma(two_ct, in_dx, onx);
+            let ex_ny: f32 = fma(two_ct, in_dy, ony);
+            let ex_nz: f32 = fma(two_ct, in_dz, onz);
+            let rad: f32 = s.sr[sid];
+            let ex_px: f32 = fma(rad, ex_nx, s.sx[sid]);
+            let ex_py: f32 = fma(rad, ex_ny, s.sy[sid]);
+            let ex_pz: f32 = fma(rad, ex_nz, s.sz[sid]);
 
-            bounce = bounce + 1;
+            // Refract OUT of crystal back into air!
+            // By sphere symmetry, dot(in_d, ex_n) == cos_t, so sin2_out == sin2_i < 1 (no TIR on symmetric sphere!)
+            let cos_out: f32 = cos_i;
+            let c_out: f32 = mparam * cos_t - cos_out;
+            dx = fma(mparam, in_dx, -c_out * ex_nx);
+            dy = fma(mparam, in_dy, -c_out * ex_ny);
+            dz = fma(mparam, in_dz, -c_out * ex_nz);
+            ox = fma(ex_nx, 0.002, ex_px);
+            oy = fma(ex_ny, 0.002, ex_py);
+            oz = fma(ex_nz, 0.002, ex_pz);
+
+            let trans: f32 = 1.0 - fresnel * 0.45;
+            att_r = att_r * trans * base_r;
+            att_g = att_g * trans * base_g;
+            att_b = att_b * trans * base_b;
+            bounce = bounce + 2;
             continue;
         }
 
@@ -280,9 +276,11 @@ fn trace_and_shade_bvh16(
         let sox: f32 = fma(onx, 0.002, px);
         let soy: f32 = fma(ony, 0.002, py);
         let soz: f32 = fma(onz, 0.002, pz);
-        let in_shadow: bool = bvh16_trace_shadow(s, sox, soy, soz);
-
         let ndotl: f32 = max(fma(onx, lx, fma(ony, ly, onz * lz)), 0.0);
+        var in_shadow: bool = true;
+        if ndotl > 0.0 {
+            in_shadow = bvh16_trace_shadow(s, sox, soy, soz);
+        }
         let diff: f32 = select(in_shadow, 0.0, ndotl);
 
         let hemi: f32 = 0.5 * ony + 0.5;
@@ -347,6 +345,496 @@ fn trace_and_shade_bvh16(
     return Rgb { r: acc_r, g: acc_g, b: acc_b };
 }
 
+// 16-Wide AVX-512 Sky Color + Tonemap + Gamma + BGRA Pack (used for all-sky 4x4 tiles!)
+@inline(always)
+@fastmath
+fn sky_color16_rgb(
+    dx16: f32x16, dy16: f32x16, dz16: f32x16,
+    out_r: *f32, out_g: *f32, out_b: *f32,
+) -> void {
+    let zero16: f32x16 = splat(f32x16, 0.0);
+    let one16: f32x16  = splat(f32x16, 1.0);
+    let t: f32x16      = min(max(fma(dy16, splat(f32x16, 0.65), splat(f32x16, 0.35)), zero16), one16);
+    let inv_t: f32x16  = one16 - t;
+
+    let sun_dot: f32x16 = max(fma(dx16, splat(f32x16, 0.53452248), fma(dy16, splat(f32x16, 0.68000000), dz16 * splat(f32x16, 0.50188740))), zero16);
+    let s2: f32x16  = sun_dot * sun_dot;
+    let s4: f32x16  = s2 * s2;
+    let s8: f32x16  = s4 * s4;
+    let s16: f32x16 = s8 * s8;
+    let halo: f32x16 = s8 * splat(f32x16, 0.35);
+    let sun: f32x16  = s16 * s16 * splat(f32x16, 2.2);
+
+    let r: f32x16 = fma(inv_t, splat(f32x16, 0.96), fma(t, splat(f32x16, 0.08), halo + sun));
+    let g: f32x16 = fma(inv_t, splat(f32x16, 0.66), fma(t, splat(f32x16, 0.18), fma(halo, splat(f32x16, 0.72), sun * splat(f32x16, 0.88))));
+    let b: f32x16 = fma(inv_t, splat(f32x16, 0.56), fma(t, splat(f32x16, 0.48), fma(halo, splat(f32x16, 0.42), sun * splat(f32x16, 0.62))));
+    store_unaligned(out_r, r);
+    store_unaligned(out_g, g);
+    store_unaligned(out_b, b);
+}
+
+@inline(always)
+@fastmath
+fn tonemap_pack16_bgra(r16: f32x16, g16: f32x16, b16: f32x16) -> u32x16 {
+    let zero16: f32x16 = splat(f32x16, 0.0);
+    let one16: f32x16  = splat(f32x16, 1.0);
+    let tm16: f32x16   = splat(f32x16, 0.40);
+    let c255: f32x16   = splat(f32x16, 255.0);
+    let tr: u32x16 = cast(sqrt(min(max(r16 / fma(r16, tm16, one16), zero16), one16)) * c255, u32x16);
+    let tg: u32x16 = cast(sqrt(min(max(g16 / fma(g16, tm16, one16), zero16), one16)) * c255, u32x16);
+    let tb: u32x16 = cast(sqrt(min(max(b16 / fma(b16, tm16, one16), zero16), one16)) * c255, u32x16);
+    return (tr << splat(u32x16, 16)) | (tg << splat(u32x16, 8)) | tb;
+}
+
+@inline(always)
+@fastmath
+fn floor_i32_16(x: f32x16) -> i32x16 {
+    let ix: i32x16 = cast(x, i32x16);
+    return select(x < cast(ix, f32x16), ix - splat(i32x16, 1), ix);
+}
+
+// 16-Wide AVX-512 All-Ground Tile Shader:
+// - 16-ray Parallel Sun Shadow Packet (`bvh16_trace_shadow_packet16`)
+// - 16-wide ZMM Checkerboard + Diffuse + Sky Fog + Fresnel
+// - 16-ray Mirrored Virtual-Camera Ground Reflection Packet (`bvh16_trace_ground_refl_packet16`)
+// - 16-wide ZMM Reflected Sky (only rays reflecting onto a sphere enter scalar bounce>=1!)
+@inline(never)
+@hot
+@cc(fast)
+@fastmath
+fn shade_ground_packet16(
+    s: *const BvhScene,
+    cx: f32, cy: f32, cz: f32,
+    dx_ptr: *const f32, dy_ptr: *const f32, dz_ptr: *const f32,
+    tg_ptr: *const f32,
+    ground_mask: u32,
+    out_r: *f32, out_g: *f32, out_b: *f32,
+) -> void {
+    let dx16: f32x16 = load_unaligned(f32x16, dx_ptr);
+    let dy16: f32x16 = load_unaligned(f32x16, dy_ptr);
+    let dz16: f32x16 = load_unaligned(f32x16, dz_ptr);
+    let tg16: f32x16 = load_unaligned(f32x16, tg_ptr);
+
+    let px16: f32x16 = fma(dx16, tg16, splat(f32x16, cx));
+    let py16: f32x16 = splat(f32x16, 0.002);
+    let pz16: f32x16 = fma(dz16, tg16, splat(f32x16, cz));
+
+    let zero16: f32x16 = splat(f32x16, 0.0);
+    let one16: f32x16  = splat(f32x16, 1.0);
+    let fog16: f32x16  = min(max(fma(tg16, splat(f32x16, -0.0085), one16), zero16), one16);
+
+    var pxa: [f32; 16]; var pya: [f32; 16]; var pza: [f32; 16];
+    store_unaligned(&pxa[0], px16);
+    store_unaligned(&pya[0], py16);
+    store_unaligned(&pza[0], pz16);
+
+    let sh_active: u32 = bitmask(fog16 > splat(f32x16, 0.001)) & ground_mask;
+    let sh_occ: u32 = bvh16_trace_shadow_packet16(s, &pxa[0], &pya[0], &pza[0], sh_active);
+
+    // Convert 16-bit shadow occlusion mask into mask16
+    var bit_a: [u32; 16];
+    bit_a[0] = 1; bit_a[1] = 2; bit_a[2] = 4; bit_a[3] = 8;
+    bit_a[4] = 16; bit_a[5] = 32; bit_a[6] = 64; bit_a[7] = 128;
+    bit_a[8] = 256; bit_a[9] = 512; bit_a[10] = 1024; bit_a[11] = 2048;
+    bit_a[12] = 4096; bit_a[13] = 8192; bit_a[14] = 16384; bit_a[15] = 32768;
+    let bits16: u32x16 = load_unaligned(u32x16, &bit_a[0]);
+    let in_sh16: mask16 = (splat(u32x16, sh_occ) & bits16) != splat(u32x16, 0);
+
+    // 16-wide checkerboard pattern
+    let cx16: i32x16 = floor_i32_16(px16 * splat(f32x16, 0.55));
+    let cz16: i32x16 = floor_i32_16(pz16 * splat(f32x16, 0.55));
+    let is_light: mask16 = ((cx16 ^ cz16) & splat(i32x16, 1)) == splat(i32x16, 0);
+    let base_r: f32x16 = select(is_light, splat(f32x16, 0.78), splat(f32x16, 0.11));
+    let base_g: f32x16 = select(is_light, splat(f32x16, 0.79), splat(f32x16, 0.13));
+    let base_b: f32x16 = select(is_light, splat(f32x16, 0.82), splat(f32x16, 0.18));
+    let refl: f32x16   = select(is_light, splat(f32x16, 0.24), splat(f32x16, 0.42));
+
+    let diff: f32x16 = select(in_sh16, zero16, splat(f32x16, 0.68000000));
+    var lit_r: f32x16 = base_r * fma(diff, splat(f32x16, 1.15), splat(f32x16, 0.20));
+    var lit_g: f32x16 = base_g * fma(diff, splat(f32x16, 1.08), splat(f32x16, 0.22));
+    var lit_b: f32x16 = base_b * fma(diff, splat(f32x16, 0.96), splat(f32x16, 0.29));
+
+    // Sky fog
+    var sfr: [f32; 16]; var sfg: [f32; 16]; var sfb: [f32; 16];
+    sky_color16_rgb(dx16, max(dy16, splat(f32x16, 0.05)), dz16, &sfr[0], &sfg[0], &sfb[0]);
+    let fog_inv: f32x16 = one16 - fog16;
+    lit_r = fma(lit_r, fog16, load_unaligned(f32x16, &sfr[0]) * fog_inv);
+    lit_g = fma(lit_g, fog16, load_unaligned(f32x16, &sfg[0]) * fog_inv);
+    lit_b = fma(lit_b, fog16, load_unaligned(f32x16, &sfb[0]) * fog_inv);
+
+    // Fresnel & ground direct contribution
+    let ndotv: f32x16 = min(max(-dy16, zero16), one16);
+    let om: f32x16    = one16 - ndotv;
+    let om2: f32x16   = om * om;
+    let fresnel: f32x16 = fma((one16 - refl) * (om2 * om2), splat(f32x16, 0.48), refl);
+    let eff_refl: f32x16 = fresnel * fog16;
+    let keep: f32x16 = one16 - eff_refl;
+
+    var acc_r: f32x16 = keep * lit_r;
+    var acc_g: f32x16 = keep * lit_g;
+    var acc_b: f32x16 = keep * lit_b;
+
+    let att_r: f32x16 = eff_refl * fma(base_r, splat(f32x16, 0.55), splat(f32x16, 0.45));
+    let att_g: f32x16 = eff_refl * fma(base_g, splat(f32x16, 0.55), splat(f32x16, 0.45));
+    let att_b: f32x16 = eff_refl * fma(base_b, splat(f32x16, 0.55), splat(f32x16, 0.45));
+
+    let refl_m: mask16 = (eff_refl >= splat(f32x16, 0.04)) & (max(att_r, max(att_g, att_b)) >= splat(f32x16, 0.03));
+    let refl_active: u32 = bitmask(refl_m) & ground_mask;
+    if refl_active != 0 {
+        var rpkt: PacketHit16;
+        let r_hits: u32 = bvh16_trace_ground_refl_packet16(
+            s, cx, cy, cz, dx_ptr, dy_ptr, dz_ptr, tg_ptr, refl_active, &rpkt,
+        );
+        // Any active reflection hitting SKY gets 16-wide ZMM sky color!
+        let r_sky_bits: u32 = refl_active & ~r_hits;
+        if r_sky_bits != 0 {
+            var rsr: [f32; 16]; var rsg: [f32; 16]; var rsb: [f32; 16];
+            sky_color16_rgb(dx16, -dy16, dz16, &rsr[0], &rsg[0], &rsb[0]);
+            let r_sky_m: mask16 = (splat(u32x16, r_sky_bits) & bits16) != splat(u32x16, 0);
+            acc_r = select(r_sky_m, fma(att_r, load_unaligned(f32x16, &rsr[0]), acc_r), acc_r);
+            acc_g = select(r_sky_m, fma(att_g, load_unaligned(f32x16, &rsg[0]), acc_g), acc_g);
+            acc_b = select(r_sky_m, fma(att_b, load_unaligned(f32x16, &rsb[0]), acc_b), acc_b);
+        }
+
+        if ground_mask == 65535 {
+            store_unaligned(out_r, acc_r);
+            store_unaligned(out_g, acc_g);
+            store_unaligned(out_b, acc_b);
+        } else {
+            let gm: mask16 = (splat(u32x16, ground_mask) & bits16) != splat(u32x16, 0);
+            store_unaligned(out_r, select(gm, acc_r, load_unaligned(f32x16, out_r)));
+            store_unaligned(out_g, select(gm, acc_g, load_unaligned(f32x16, out_g)));
+            store_unaligned(out_b, select(gm, acc_b, load_unaligned(f32x16, out_b)));
+        }
+
+        // Only reflected rays that actually hit a SPHERE enter scalar bounce>=1 shading!
+        var r_sph: u32 = refl_active & r_hits;
+        if r_sph != 0 {
+            var atr: [f32; 16]; var atg: [f32; 16]; var atb: [f32; 16];
+            store_unaligned(&atr[0], att_r);
+            store_unaligned(&atg[0], att_g);
+            store_unaligned(&atb[0], att_b);
+            loop {
+                let k: u64 = cast(ctz(r_sph), u64);
+                r_sph = r_sph & (r_sph - 1);
+                let col: Rgb = shade_from_first_hit(
+                    s, pxa[k], 0.002, pza[k],
+                    dx_ptr[k], -dy_ptr[k], dz_ptr[k],
+                    rpkt.t[k], rpkt.idx[k], 1,
+                );
+                out_r[k] = fma(atr[k], col.r, out_r[k]);
+                out_g[k] = fma(atg[k], col.g, out_g[k]);
+                out_b[k] = fma(atb[k], col.b, out_b[k]);
+                if r_sph == 0 { break; }
+            }
+        }
+        return;
+    }
+
+    if ground_mask == 65535 {
+        store_unaligned(out_r, acc_r);
+        store_unaligned(out_g, acc_g);
+        store_unaligned(out_b, acc_b);
+    } else {
+        let gm: mask16 = (splat(u32x16, ground_mask) & bits16) != splat(u32x16, 0);
+        store_unaligned(out_r, select(gm, acc_r, load_unaligned(f32x16, out_r)));
+        store_unaligned(out_g, select(gm, acc_g, load_unaligned(f32x16, out_g)));
+        store_unaligned(out_b, select(gm, acc_b, load_unaligned(f32x16, out_b)));
+    }
+}
+
+// 16-Wide AVX-512 Same-Sphere Tile Shader (Crystal Glass, Chrome Mirror, Glossy Diffuse, Emissive Neon!)
+// Uses 16-ray Parallel Shadow Packet (`bvh16_trace_shadow_packet16`) and
+// 16-ray Coherent General Secondary/Refraction Packet (`bvh16_trace_packet16_general`)!
+@inline(never)
+@hot
+@cc(fast)
+@fastmath
+fn shade_same_sphere_packet16(
+    s: *const BvhScene,
+    cx: f32, cy: f32, cz: f32,
+    dx_ptr: *const f32, dy_ptr: *const f32, dz_ptr: *const f32,
+    t_ptr: *const f32,
+    sid: u64,
+    out_r: *f32, out_g: *f32, out_b: *f32,
+) -> void {
+    let mtype: u8 = s.mtype[sid];
+    let base_r_s: f32 = s.mr[sid];
+    let base_g_s: f32 = s.mg[sid];
+    let base_b_s: f32 = s.mb[sid];
+    let mparam_s: f32 = s.mparam[sid];
+
+    // Material 3: Radiant Emissive Neon Orb — 3 splats, ZERO rays!
+    if mtype == 3 {
+        store_unaligned(out_r, splat(f32x16, base_r_s * mparam_s));
+        store_unaligned(out_g, splat(f32x16, base_g_s * mparam_s));
+        store_unaligned(out_b, splat(f32x16, base_b_s * mparam_s));
+        return;
+    }
+
+    let dx16: f32x16 = load_unaligned(f32x16, dx_ptr);
+    let dy16: f32x16 = load_unaligned(f32x16, dy_ptr);
+    let dz16: f32x16 = load_unaligned(f32x16, dz_ptr);
+    let t16: f32x16  = load_unaligned(f32x16, t_ptr);
+
+    let px16: f32x16 = fma(dx16, t16, splat(f32x16, cx));
+    let py16: f32x16 = fma(dy16, t16, splat(f32x16, cy));
+    let pz16: f32x16 = fma(dz16, t16, splat(f32x16, cz));
+
+    let gx16: f32x16 = px16 - splat(f32x16, s.sx[sid]);
+    let gy16: f32x16 = py16 - splat(f32x16, s.sy[sid]);
+    let gz16: f32x16 = pz16 - splat(f32x16, s.sz[sid]);
+    let one16: f32x16  = splat(f32x16, 1.0);
+    let zero16: f32x16 = splat(f32x16, 0.0);
+    let inv_len16: f32x16 = one16 / sqrt(fma(gx16, gx16, fma(gy16, gy16, gz16 * gz16)));
+    let onx16: f32x16 = gx16 * inv_len16;
+    let ony16: f32x16 = gy16 * inv_len16;
+    let onz16: f32x16 = gz16 * inv_len16;
+
+    let lx16: f32x16 = splat(f32x16, 0.53452248);
+    let ly16: f32x16 = splat(f32x16, 0.68000000);
+    let lz16: f32x16 = splat(f32x16, 0.50188740);
+
+    var bit_a: [u32; 16];
+    bit_a[0] = 1; bit_a[1] = 2; bit_a[2] = 4; bit_a[3] = 8;
+    bit_a[4] = 16; bit_a[5] = 32; bit_a[6] = 64; bit_a[7] = 128;
+    bit_a[8] = 256; bit_a[9] = 512; bit_a[10] = 1024; bit_a[11] = 2048;
+    bit_a[12] = 4096; bit_a[13] = 8192; bit_a[14] = 16384; bit_a[15] = 32768;
+    let bits16: u32x16 = load_unaligned(u32x16, &bit_a[0]);
+
+    // --- Material 2: Crystal Dielectric Glass (16-Wide Analytical Chord Exit + Coherent Packet!) ---
+    if mtype == 2 {
+        let cos_i: f32x16 = min(max(-fma(dx16, onx16, fma(dy16, ony16, dz16 * onz16)), zero16), one16);
+        let mparam16: f32x16 = splat(f32x16, mparam_s);
+        let inv_ior16: f32x16 = splat(f32x16, 1.0 / mparam_s);
+
+        let r0_s: f32 = (1.0 - mparam_s) / (1.0 + mparam_s);
+        let r0: f32x16 = splat(f32x16, r0_s * r0_s);
+        let om: f32x16 = one16 - cos_i;
+        let om2: f32x16 = om * om;
+        let fresnel: f32x16 = fma(one16 - r0, om2 * om2 * om, r0);
+
+        // Glint + Fresnel sky rim
+        let hx: f32x16 = lx16 - dx16;
+        let hy: f32x16 = ly16 - dy16;
+        let hz: f32x16 = lz16 - dz16;
+        let hinv: f32x16 = one16 / sqrt(fma(hx, hx, fma(hy, hy, hz * hz)));
+        let ndoth: f32x16 = max(fma(onx16, hx * hinv, fma(ony16, hy * hinv, onz16 * hz * hinv)), zero16);
+        let p2: f32x16 = ndoth * ndoth;
+        let p4: f32x16 = p2 * p2;
+        let p8: f32x16 = p4 * p4;
+        let p32: f32x16 = p8 * p8 * p8 * p8;
+        let glint: f32x16 = p32 * p32 * splat(f32x16, 2.4);
+
+        let two_ci: f32x16 = cos_i + cos_i;
+        var rsr: [f32; 16]; var rsg: [f32; 16]; var rsb: [f32; 16];
+        sky_color16_rgb(fma(two_ci, onx16, dx16), fma(two_ci, ony16, dy16), fma(two_ci, onz16, dz16), &rsr[0], &rsg[0], &rsb[0]);
+        let fw: f32x16 = fresnel * splat(f32x16, 0.75);
+        var acc_r: f32x16 = fma(load_unaligned(f32x16, &rsr[0]), fw, glint);
+        var acc_g: f32x16 = fma(load_unaligned(f32x16, &rsg[0]), fw, glint * splat(f32x16, 0.97));
+        var acc_b: f32x16 = fma(load_unaligned(f32x16, &rsb[0]), fw, glint * splat(f32x16, 0.94));
+
+        // 16-wide Analytical Snell Entry + Chord Exit + Snell Exit!
+        let sin2_t: f32x16 = (inv_ior16 * inv_ior16) * max(fma(-cos_i, cos_i, one16), zero16);
+        let cos_t: f32x16  = sqrt(max(one16 - sin2_t, zero16));
+        let c_k: f32x16    = fma(inv_ior16, cos_i, -cos_t);
+        let in_dx: f32x16  = fma(inv_ior16, dx16, c_k * onx16);
+        let in_dy: f32x16  = fma(inv_ior16, dy16, c_k * ony16);
+        let in_dz: f32x16  = fma(inv_ior16, dz16, c_k * onz16);
+
+        let two_ct: f32x16 = cos_t + cos_t;
+        let ex_nx: f32x16  = fma(two_ct, in_dx, onx16);
+        let ex_ny: f32x16  = fma(two_ct, in_dy, ony16);
+        let ex_nz: f32x16  = fma(two_ct, in_dz, onz16);
+        let rad16: f32x16  = splat(f32x16, s.sr[sid] + 0.002);
+        let ex_ox: f32x16  = fma(rad16, ex_nx, splat(f32x16, s.sx[sid]));
+        let ex_oy: f32x16  = fma(rad16, ex_ny, splat(f32x16, s.sy[sid]));
+        let ex_oz: f32x16  = fma(rad16, ex_nz, splat(f32x16, s.sz[sid]));
+
+        let c_out: f32x16  = fma(mparam16, cos_t, -cos_i);
+        let out_dx: f32x16 = fma(mparam16, in_dx, -c_out * ex_nx);
+        let out_dy: f32x16 = fma(mparam16, in_dy, -c_out * ex_ny);
+        let out_dz: f32x16 = fma(mparam16, in_dz, -c_out * ex_nz);
+
+        let trans: f32x16 = fma(fresnel, splat(f32x16, -0.45), one16);
+        let att_r: f32x16 = trans * splat(f32x16, base_r_s);
+        let att_g: f32x16 = trans * splat(f32x16, base_g_s);
+        let att_b: f32x16 = trans * splat(f32x16, base_b_s);
+
+        var eox: [f32; 16]; var eoy: [f32; 16]; var eoz: [f32; 16];
+        var edx: [f32; 16]; var edy: [f32; 16]; var edz: [f32; 16];
+        store_unaligned(&eox[0], ex_ox); store_unaligned(&eoy[0], ex_oy); store_unaligned(&eoz[0], ex_oz);
+        store_unaligned(&edx[0], out_dx); store_unaligned(&edy[0], out_dy); store_unaligned(&edz[0], out_dz);
+
+        var rpkt: PacketHit16;
+        let r_hits: u32 = bvh16_trace_packet16_general(
+            s, &eox[0], &eoy[0], &eoz[0], &edx[0], &edy[0], &edz[0], &rpkt,
+        );
+
+        let r_sky_bits: u32 = ~r_hits & 65535;
+        if r_sky_bits != 0 {
+            var sr_a: [f32; 16]; var sg_a: [f32; 16]; var sb_a: [f32; 16];
+            sky_color16_rgb(out_dx, out_dy, out_dz, &sr_a[0], &sg_a[0], &sb_a[0]);
+            let r_sky_m: mask16 = (splat(u32x16, r_sky_bits) & bits16) != splat(u32x16, 0);
+            acc_r = select(r_sky_m, fma(att_r, load_unaligned(f32x16, &sr_a[0]), acc_r), acc_r);
+            acc_g = select(r_sky_m, fma(att_g, load_unaligned(f32x16, &sg_a[0]), acc_g), acc_g);
+            acc_b = select(r_sky_m, fma(att_b, load_unaligned(f32x16, &sb_a[0]), acc_b), acc_b);
+        }
+
+        store_unaligned(out_r, acc_r);
+        store_unaligned(out_g, acc_g);
+        store_unaligned(out_b, acc_b);
+
+        var hm: u32 = r_hits;
+        if hm != 0 {
+            var atr: [f32; 16]; var atg: [f32; 16]; var atb: [f32; 16];
+            store_unaligned(&atr[0], att_r);
+            store_unaligned(&atg[0], att_g);
+            store_unaligned(&atb[0], att_b);
+            loop {
+                let k: u64 = cast(ctz(hm), u64);
+                hm = hm & (hm - 1);
+                let col: Rgb = shade_from_first_hit(
+                    s, eox[k], eoy[k], eoz[k],
+                    edx[k], edy[k], edz[k],
+                    rpkt.t[k], rpkt.idx[k], 2,
+                );
+                out_r[k] = fma(atr[k], col.r, out_r[k]);
+                out_g[k] = fma(atg[k], col.g, out_g[k]);
+                out_b[k] = fma(atb[k], col.b, out_b[k]);
+                if hm == 0 { break; }
+            }
+        }
+        return;
+    }
+
+    // --- Material 0 (Glossy Diffuse) & Material 1 (Chrome / Metallic Mirror) ---
+    let sox16: f32x16 = fma(onx16, splat(f32x16, 0.002), px16);
+    let soy16: f32x16 = fma(ony16, splat(f32x16, 0.002), py16);
+    let soz16: f32x16 = fma(onz16, splat(f32x16, 0.002), pz16);
+    var soxa: [f32; 16]; var soya: [f32; 16]; var soza: [f32; 16];
+    store_unaligned(&soxa[0], sox16);
+    store_unaligned(&soya[0], soy16);
+    store_unaligned(&soza[0], soz16);
+
+    let ndotl: f32x16 = max(fma(onx16, lx16, fma(ony16, ly16, onz16 * lz16)), zero16);
+    let lit_m: mask16 = ndotl > zero16;
+    let sh_active: u32 = bitmask(lit_m);
+    let sh_occ: u32 = bvh16_trace_shadow_packet16(s, &soxa[0], &soya[0], &soza[0], sh_active);
+    let unlit_m: mask16 = !lit_m | ((splat(u32x16, sh_occ) & bits16) != splat(u32x16, 0));
+    let diff: f32x16 = select(unlit_m, zero16, ndotl);
+
+    let hemi: f32x16 = fma(ony16, splat(f32x16, 0.5), splat(f32x16, 0.5));
+    let base_r: f32x16 = splat(f32x16, base_r_s);
+    let base_g: f32x16 = splat(f32x16, base_g_s);
+    let base_b: f32x16 = splat(f32x16, base_b_s);
+    var lit_r: f32x16 = base_r * fma(diff, splat(f32x16, 1.15), fma(hemi, splat(f32x16, 0.14), splat(f32x16, 0.06)));
+    var lit_g: f32x16 = base_g * fma(diff, splat(f32x16, 1.08), fma(hemi, splat(f32x16, 0.17), splat(f32x16, 0.06)));
+    var lit_b: f32x16 = base_b * fma(diff, splat(f32x16, 0.96), fma(hemi, splat(f32x16, 0.25), splat(f32x16, 0.08)));
+
+    // Specular on lit lanes
+    if any(!unlit_m) {
+        let hx: f32x16 = lx16 - dx16;
+        let hy: f32x16 = ly16 - dy16;
+        let hz: f32x16 = lz16 - dz16;
+        let hinv: f32x16 = one16 / sqrt(fma(hx, hx, fma(hy, hy, hz * hz)));
+        let ndoth: f32x16 = max(fma(onx16, hx * hinv, fma(ony16, hy * hinv, onz16 * hz * hinv)), zero16);
+        let p2: f32x16 = ndoth * ndoth;
+        let p4: f32x16 = p2 * p2;
+        let p8: f32x16 = p4 * p4;
+        let p32: f32x16 = p8 * p8 * p8 * p8;
+        let spec: f32x16 = select(unlit_m, zero16, p32 * splat(f32x16, 0.40 + mparam_s * 1.10));
+        lit_r = lit_r + spec;
+        lit_g = fma(spec, splat(f32x16, 0.96), lit_g);
+        lit_b = fma(spec, splat(f32x16, 0.90), lit_b);
+    }
+
+    let fog: f32x16 = min(max(fma(t16, splat(f32x16, -0.0085), one16), zero16), one16);
+    var sfr: [f32; 16]; var sfg: [f32; 16]; var sfb: [f32; 16];
+    sky_color16_rgb(dx16, max(dy16, splat(f32x16, 0.05)), dz16, &sfr[0], &sfg[0], &sfb[0]);
+    let fog_inv: f32x16 = one16 - fog;
+    lit_r = fma(lit_r, fog, load_unaligned(f32x16, &sfr[0]) * fog_inv);
+    lit_g = fma(lit_g, fog, load_unaligned(f32x16, &sfg[0]) * fog_inv);
+    lit_b = fma(lit_b, fog, load_unaligned(f32x16, &sfb[0]) * fog_inv);
+
+    let ddotn: f32x16 = fma(dx16, onx16, fma(dy16, ony16, dz16 * onz16));
+    let ndotv: f32x16 = min(max(-ddotn, zero16), one16);
+    let om: f32x16 = one16 - ndotv;
+    let om2: f32x16 = om * om;
+    let mparam16: f32x16 = splat(f32x16, mparam_s);
+    let fresnel: f32x16 = fma((one16 - mparam16) * (om2 * om2), splat(f32x16, 0.45), mparam16);
+    let eff_refl: f32x16 = fresnel * fog;
+    let keep: f32x16 = one16 - eff_refl;
+
+    var acc_r: f32x16 = keep * lit_r;
+    var acc_g: f32x16 = keep * lit_g;
+    var acc_b: f32x16 = keep * lit_b;
+
+    let tint_s: f32 = select(mtype == 1, 0.78, 0.50);
+    let bw_s: f32 = 1.0 - tint_s;
+    let att_r: f32x16 = eff_refl * splat(f32x16, fma(base_r_s, tint_s, bw_s));
+    let att_g: f32x16 = eff_refl * splat(f32x16, fma(base_g_s, tint_s, bw_s));
+    let att_b: f32x16 = eff_refl * splat(f32x16, fma(base_b_s, tint_s, bw_s));
+
+    let refl_m: mask16 = (eff_refl >= splat(f32x16, 0.04)) & (max(att_r, max(att_g, att_b)) >= splat(f32x16, 0.03));
+    let refl_active: u32 = bitmask(refl_m);
+    if refl_active != 0 {
+        let two_dn: f32x16 = ddotn + ddotn;
+        let rdx16: f32x16 = fma(-two_dn, onx16, dx16);
+        let rdy16: f32x16 = fma(-two_dn, ony16, dy16);
+        let rdz16: f32x16 = fma(-two_dn, onz16, dz16);
+        var rdxa: [f32; 16]; var rdya: [f32; 16]; var rdza: [f32; 16];
+        store_unaligned(&rdxa[0], rdx16);
+        store_unaligned(&rdya[0], rdy16);
+        store_unaligned(&rdza[0], rdz16);
+
+        var rpkt: PacketHit16;
+        let r_hits: u32 = bvh16_trace_packet16_general(
+            s, &soxa[0], &soya[0], &soza[0], &rdxa[0], &rdya[0], &rdza[0], &rpkt,
+        );
+
+        let r_sky_bits: u32 = refl_active & ~r_hits;
+        if r_sky_bits != 0 {
+            var rsr: [f32; 16]; var rsg: [f32; 16]; var rsb: [f32; 16];
+            sky_color16_rgb(rdx16, rdy16, rdz16, &rsr[0], &rsg[0], &rsb[0]);
+            let r_sky_m: mask16 = (splat(u32x16, r_sky_bits) & bits16) != splat(u32x16, 0);
+            acc_r = select(r_sky_m, fma(att_r, load_unaligned(f32x16, &rsr[0]), acc_r), acc_r);
+            acc_g = select(r_sky_m, fma(att_g, load_unaligned(f32x16, &rsg[0]), acc_g), acc_g);
+            acc_b = select(r_sky_m, fma(att_b, load_unaligned(f32x16, &rsb[0]), acc_b), acc_b);
+        }
+
+        store_unaligned(out_r, acc_r);
+        store_unaligned(out_g, acc_g);
+        store_unaligned(out_b, acc_b);
+
+        var r_hit_act: u32 = refl_active & r_hits;
+        if r_hit_act != 0 {
+            var atr: [f32; 16]; var atg: [f32; 16]; var atb: [f32; 16];
+            store_unaligned(&atr[0], att_r);
+            store_unaligned(&atg[0], att_g);
+            store_unaligned(&atb[0], att_b);
+            loop {
+                let k: u64 = cast(ctz(r_hit_act), u64);
+                r_hit_act = r_hit_act & (r_hit_act - 1);
+                let col: Rgb = shade_from_first_hit(
+                    s, soxa[k], soya[k], soza[k],
+                    rdxa[k], rdya[k], rdza[k],
+                    rpkt.t[k], rpkt.idx[k], 1,
+                );
+                out_r[k] = fma(atr[k], col.r, out_r[k]);
+                out_g[k] = fma(atg[k], col.g, out_g[k]);
+                out_b[k] = fma(atb[k], col.b, out_b[k]);
+                if r_hit_act == 0 { break; }
+            }
+        }
+        return;
+    }
+
+    store_unaligned(out_r, acc_r);
+    store_unaligned(out_g, acc_g);
+    store_unaligned(out_b, acc_b);
+}
+
 @inline(never)
 @hot
 @fastmath
@@ -366,66 +854,132 @@ fn bvh_render_rows_1xaa_bgra(
     let aspect_fov: f32 = cam.aspect_fov;
     let fov_scale: f32 = cam.fov;
     let u_step: f32 = inv_wf * 2.0 * aspect_fov;
+    let v_step: f32 = -inv_hf * 2.0 * fov_scale;
 
-    let rx4: f32x4 = splat(f32x4, cam.rx);
-    let ry4: f32x4 = splat(f32x4, cam.ry);
-    let rz4: f32x4 = splat(f32x4, cam.rz);
-    let zero4: f32x4 = splat(f32x4, 0.0);
-    let one4: f32x4  = splat(f32x4, 1.0);
-    let tm35_4: f32x4 = splat(f32x4, 0.40);
-    let c255_4: f32x4 = splat(f32x4, 255.0);
-    let u_step4: f32x4 = splat(f32x4, u_step);
-    let afov4: f32x4   = splat(f32x4, aspect_fov);
+    let rx16: f32x16 = splat(f32x16, cam.rx);
+    let ry16: f32x16 = splat(f32x16, cam.ry);
+    let rz16: f32x16 = splat(f32x16, cam.rz);
+    let ux16: f32x16 = splat(f32x16, cam.ux);
+    let uy16: f32x16 = splat(f32x16, cam.uy);
+    let uz16: f32x16 = splat(f32x16, cam.uz);
+    let fx16: f32x16 = splat(f32x16, cam.fx);
+    let fy16: f32x16 = splat(f32x16, cam.fy);
+    let fz16: f32x16 = splat(f32x16, cam.fz);
+    let one16: f32x16   = splat(f32x16, 1.0);
+    let u_step16: f32x16 = splat(f32x16, u_step);
+    let afov16: f32x16   = splat(f32x16, aspect_fov);
 
-    var xo_a: [f32; 4];
-    xo_a[0] = 0.5; xo_a[1] = 1.5; xo_a[2] = 2.5; xo_a[3] = 3.5;
-    let xo4: f32x4 = load_unaligned(f32x4, &xo_a[0]);
+    // 4x4 tile sub-offsets in 16-lane ZMM order (4 rows x 4 cols)
+    var xo_a: [f32; 16];
+    var yo_a: [f32; 16];
+    var r_i: u64 = 0;
+    loop {
+        if r_i >= 4 { break; }
+        let yf_off: f32 = cast(r_i, f32) + 0.5;
+        xo_a[r_i * 4 + 0] = 0.5; yo_a[r_i * 4 + 0] = yf_off;
+        xo_a[r_i * 4 + 1] = 1.5; yo_a[r_i * 4 + 1] = yf_off;
+        xo_a[r_i * 4 + 2] = 2.5; yo_a[r_i * 4 + 2] = yf_off;
+        xo_a[r_i * 4 + 3] = 3.5; yo_a[r_i * 4 + 3] = yf_off;
+        r_i = r_i + 1;
+    }
+    let xo16: f32x16 = load_unaligned(f32x16, &xo_a[0]);
+    let yo16: f32x16 = load_unaligned(f32x16, &yo_a[0]);
 
-    var dxa: [f32; 4]; var dya: [f32; 4]; var dza: [f32; 4];
-    var cra: [f32; 4]; var cga: [f32; 4]; var cba: [f32; 4];
+    var dxa: [f32; 16]; var dya: [f32; 16]; var dza: [f32; 16];
+    var cra: [f32; 16]; var cga: [f32; 16]; var cba: [f32; 16];
+    var bgra_a: [u32; 16];
+    var pkt: PacketHit16;
 
     var y: u64 = y_start;
     loop {
         if @unlikely(y >= y_end) { break; }
-        let row_off: u64 = y * width;
-        let v0: f32 = (1.0 - (cast(y, f32) + 0.5) * inv_hf * 2.0) * fov_scale;
-        let bx4: f32x4 = splat(f32x4, fma(v0, cam.ux, cam.fx));
-        let by4: f32x4 = splat(f32x4, fma(v0, cam.uy, cam.fy));
-        let bz4: f32x4 = splat(f32x4, fma(v0, cam.uz, cam.fz));
+        let v16: f32x16 = fma(splat(f32x16, cast(y, f32)) + yo16, splat(f32x16, v_step), splat(f32x16, fov_scale));
+        let bx16: f32x16 = fma(v16, ux16, fx16);
+        let by16: f32x16 = fma(v16, uy16, fy16);
+        let bz16: f32x16 = fma(v16, uz16, fz16);
 
         var x: u64 = 0;
         loop {
             if @unlikely(x >= width) { break; }
 
-            let u4: f32x4 = fma(splat(f32x4, cast(x, f32)) + xo4, u_step4, -afov4);
-            let raw_x: f32x4 = fma(u4, rx4, bx4);
-            let raw_y: f32x4 = fma(u4, ry4, by4);
-            let raw_z: f32x4 = fma(u4, rz4, bz4);
-            let il4: f32x4   = one4 / sqrt(fma(raw_x, raw_x, fma(raw_y, raw_y, raw_z * raw_z)));
-            store_unaligned(&dxa[0], raw_x * il4);
-            store_unaligned(&dya[0], raw_y * il4);
-            store_unaligned(&dza[0], raw_z * il4);
+            // Generate ALL 16 primary rays for this 4x4 tile in ONE 512-bit ZMM pass!
+            let u16: f32x16 = fma(splat(f32x16, cast(x, f32)) + xo16, u_step16, -afov16);
+            let raw_x: f32x16 = fma(u16, rx16, bx16);
+            let raw_y: f32x16 = fma(u16, ry16, by16);
+            let raw_z: f32x16 = fma(u16, rz16, bz16);
+            let il16: f32x16  = one16 / sqrt(fma(raw_x, raw_x, fma(raw_y, raw_y, raw_z * raw_z)));
+            let dx16: f32x16  = raw_x * il16;
+            let dy16: f32x16  = raw_y * il16;
+            let dz16: f32x16  = raw_z * il16;
+            store_unaligned(&dxa[0], dx16);
+            store_unaligned(&dya[0], dy16);
+            store_unaligned(&dza[0], dz16);
 
-            var k: u64 = 0;
-            loop {
-                if k >= 4 { break; }
-                let col: Rgb = trace_and_shade_bvh16(s, cam.px, cam.py, cam.pz, dxa[k], dya[k], dza[k]);
-                cra[k] = col.r; cga[k] = col.g; cba[k] = col.b;
-                k = k + 1;
+            let hit_mask: u32 = bvh16_trace_primary_packet16(
+                s, cam.px, cam.py, cam.pz, &dxa[0], &dya[0], &dza[0], &pkt,
+            );
+
+            let idx16: i32x16 = load_aligned(i32x16, &pkt.idx[0]);
+            let first_id: i32 = pkt.idx[0];
+            if hit_mask == 0 {
+                // Ultra-fast 16-wide ZMM all-sky tile!
+                sky_color16_rgb(dx16, dy16, dz16, &cra[0], &cga[0], &cba[0]);
+            } else if all(idx16 == splat(i32x16, first_id)) {
+                if first_id == -1 {
+                    // Ultra-fast 16-wide ZMM all-ground tile!
+                    shade_ground_packet16(
+                        s, cam.px, cam.py, cam.pz, &dxa[0], &dya[0], &dza[0], &pkt.t[0],
+                        65535, &cra[0], &cga[0], &cba[0],
+                    );
+                } else {
+                    // Ultra-fast 16-wide ZMM same-sphere tile (Glass, Chrome, Glossy, Neon)!
+                    shade_same_sphere_packet16(
+                        s, cam.px, cam.py, cam.pz, &dxa[0], &dya[0], &dza[0], &pkt.t[0],
+                        cast(first_id, u64), &cra[0], &cga[0], &cba[0],
+                    );
+                }
+            } else {
+                // Mixed tile: 16-wide sky fill + packet ground shading (if >=4 ground rays) + scalar only for remaining spheres!
+                if hit_mask != 65535 {
+                    sky_color16_rgb(dx16, dy16, dz16, &cra[0], &cga[0], &cba[0]);
+                }
+                let g_mask: u32 = bitmask(idx16 == splat(i32x16, -1));
+                var hm: u32 = hit_mask;
+                if popcnt(g_mask) >= 4 {
+                    shade_ground_packet16(
+                        s, cam.px, cam.py, cam.pz, &dxa[0], &dya[0], &dza[0], &pkt.t[0],
+                        g_mask, &cra[0], &cga[0], &cba[0],
+                    );
+                    hm = hm & ~g_mask;
+                }
+                loop {
+                    if hm == 0 { break; }
+                    let k: u64 = cast(ctz(hm), u64);
+                    hm = hm & (hm - 1);
+                    let col: Rgb = shade_from_first_hit(
+                        s, cam.px, cam.py, cam.pz,
+                        dxa[k], dya[k], dza[k],
+                        pkt.t[k], pkt.idx[k], 0,
+                    );
+                    cra[k] = col.r; cga[k] = col.g; cba[k] = col.b;
+                }
             }
 
-            let ar4: f32x4 = load_unaligned(f32x4, &cra[0]);
-            let ag4: f32x4 = load_unaligned(f32x4, &cga[0]);
-            let ab4: f32x4 = load_unaligned(f32x4, &cba[0]);
-            let tr4: u32x4 = cast(sqrt(min(max(ar4 / fma(ar4, tm35_4, one4), zero4), one4)) * c255_4, u32x4);
-            let tg4: u32x4 = cast(sqrt(min(max(ag4 / fma(ag4, tm35_4, one4), zero4), one4)) * c255_4, u32x4);
-            let tb4: u32x4 = cast(sqrt(min(max(ab4 / fma(ab4, tm35_4, one4), zero4), one4)) * c255_4, u32x4);
-            let bgra4: u32x4 = (tr4 << splat(u32x4, 16)) | (tg4 << splat(u32x4, 8)) | tb4;
-            store_unaligned(ptr_add(fb_bgra, row_off + x), bgra4);
+            let bgra16: u32x16 = tonemap_pack16_bgra(
+                load_unaligned(f32x16, &cra[0]),
+                load_unaligned(f32x16, &cga[0]),
+                load_unaligned(f32x16, &cba[0]),
+            );
+            store_unaligned(&bgra_a[0], bgra16);
+
+            store_unaligned(ptr_add(fb_bgra, (y + 0) * width + x), load_unaligned(u32x4, &bgra_a[0]));
+            store_unaligned(ptr_add(fb_bgra, (y + 1) * width + x), load_unaligned(u32x4, &bgra_a[4]));
+            store_unaligned(ptr_add(fb_bgra, (y + 2) * width + x), load_unaligned(u32x4, &bgra_a[8]));
+            store_unaligned(ptr_add(fb_bgra, (y + 3) * width + x), load_unaligned(u32x4, &bgra_a[12]));
 
             x = x + 4;
         }
-        y = y + 1;
+        y = y + 4;
     }
 }
 
@@ -448,68 +1002,145 @@ fn bvh_render_rows_4xaa_bgra(
     let aspect_fov: f32 = cam.aspect_fov;
     let fov_scale: f32 = cam.fov;
     let u_step: f32 = inv_wf * 2.0 * aspect_fov;
+    let v_step: f32 = -inv_hf * 2.0 * fov_scale;
 
-    let rx4: f32x4 = splat(f32x4, cam.rx);
-    let ry4: f32x4 = splat(f32x4, cam.ry);
-    let rz4: f32x4 = splat(f32x4, cam.rz);
-    let one4: f32x4 = splat(f32x4, 1.0);
-    let u_step4: f32x4 = splat(f32x4, u_step);
-    let afov4: f32x4   = splat(f32x4, aspect_fov);
+    let rx16: f32x16 = splat(f32x16, cam.rx);
+    let ry16: f32x16 = splat(f32x16, cam.ry);
+    let rz16: f32x16 = splat(f32x16, cam.rz);
+    let ux16: f32x16 = splat(f32x16, cam.ux);
+    let uy16: f32x16 = splat(f32x16, cam.uy);
+    let uz16: f32x16 = splat(f32x16, cam.uz);
+    let fx16: f32x16 = splat(f32x16, cam.fx);
+    let fy16: f32x16 = splat(f32x16, cam.fy);
+    let fz16: f32x16 = splat(f32x16, cam.fz);
+    let one16: f32x16    = splat(f32x16, 1.0);
+    let u_step16: f32x16 = splat(f32x16, u_step);
+    let afov16: f32x16   = splat(f32x16, aspect_fov);
 
-    var xo_a: [f32; 4];
-    xo_a[0] = 0.25; xo_a[1] = 0.75; xo_a[2] = 0.25; xo_a[3] = 0.75;
-    let xo4: f32x4 = load_unaligned(f32x4, &xo_a[0]);
+    // 2x2 pixel block x (2x2 AA) = 16 rays grouped by pixel:
+    //   [0..3]=px(x,y), [4..7]=px(x+1,y), [8..11]=px(x,y+1), [12..15]=px(x+1,y+1)
+    var xo_a: [f32; 16];
+    var yo_a: [f32; 16];
+    xo_a[0]  = 0.25; yo_a[0]  = 0.25; xo_a[1]  = 0.75; yo_a[1]  = 0.25;
+    xo_a[2]  = 0.25; yo_a[2]  = 0.75; xo_a[3]  = 0.75; yo_a[3]  = 0.75;
+    xo_a[4]  = 1.25; yo_a[4]  = 0.25; xo_a[5]  = 1.75; yo_a[5]  = 0.25;
+    xo_a[6]  = 1.25; yo_a[6]  = 0.75; xo_a[7]  = 1.75; yo_a[7]  = 0.75;
+    xo_a[8]  = 0.25; yo_a[8]  = 1.25; xo_a[9]  = 0.75; yo_a[9]  = 1.25;
+    xo_a[10] = 0.25; yo_a[10] = 1.75; xo_a[11] = 0.75; yo_a[11] = 1.75;
+    xo_a[12] = 1.25; yo_a[12] = 1.25; xo_a[13] = 1.75; yo_a[13] = 1.25;
+    xo_a[14] = 1.25; yo_a[14] = 1.75; xo_a[15] = 1.75; yo_a[15] = 1.75;
+    let xo16: f32x16 = load_unaligned(f32x16, &xo_a[0]);
+    let yo16: f32x16 = load_unaligned(f32x16, &yo_a[0]);
 
-    var dxa: [f32; 4]; var dya: [f32; 4]; var dza: [f32; 4];
+    var dxa: [f32; 16]; var dya: [f32; 16]; var dza: [f32; 16];
+    var cra: [f32; 16]; var cga: [f32; 16]; var cba: [f32; 16];
+    var pkt: PacketHit16;
 
     var y: u64 = y_start;
     loop {
         if @unlikely(y >= y_end) { break; }
-        let row_off: u64 = y * width;
-        let yf: f32 = cast(y, f32);
-        let v0: f32 = (1.0 - (yf + 0.25) * inv_hf * 2.0) * fov_scale;
-        let v1: f32 = (1.0 - (yf + 0.75) * inv_hf * 2.0) * fov_scale;
-
-        var bx_a: [f32; 4]; var by_a: [f32; 4]; var bz_a: [f32; 4];
-        bx_a[0] = fma(v0, cam.ux, cam.fx); bx_a[1] = bx_a[0];
-        bx_a[2] = fma(v1, cam.ux, cam.fx); bx_a[3] = bx_a[2];
-        by_a[0] = fma(v0, cam.uy, cam.fy); by_a[1] = by_a[0];
-        by_a[2] = fma(v1, cam.uy, cam.fy); by_a[3] = by_a[2];
-        bz_a[0] = fma(v0, cam.uz, cam.fz); bz_a[1] = bz_a[0];
-        bz_a[2] = fma(v1, cam.uz, cam.fz); bz_a[3] = bz_a[2];
-        let bx4: f32x4 = load_unaligned(f32x4, &bx_a[0]);
-        let by4: f32x4 = load_unaligned(f32x4, &by_a[0]);
-        let bz4: f32x4 = load_unaligned(f32x4, &bz_a[0]);
+        let v16: f32x16 = fma(splat(f32x16, cast(y, f32)) + yo16, splat(f32x16, v_step), splat(f32x16, fov_scale));
+        let bx16: f32x16 = fma(v16, ux16, fx16);
+        let by16: f32x16 = fma(v16, uy16, fy16);
+        let bz16: f32x16 = fma(v16, uz16, fz16);
 
         var x: u64 = 0;
         loop {
             if @unlikely(x >= width) { break; }
 
-            let u4: f32x4 = fma(splat(f32x4, cast(x, f32)) + xo4, u_step4, -afov4);
-            let raw_x: f32x4 = fma(u4, rx4, bx4);
-            let raw_y: f32x4 = fma(u4, ry4, by4);
-            let raw_z: f32x4 = fma(u4, rz4, bz4);
-            let il4: f32x4   = one4 / sqrt(fma(raw_x, raw_x, fma(raw_y, raw_y, raw_z * raw_z)));
-            store_unaligned(&dxa[0], raw_x * il4);
-            store_unaligned(&dya[0], raw_y * il4);
-            store_unaligned(&dza[0], raw_z * il4);
+            let u16: f32x16 = fma(splat(f32x16, cast(x, f32)) + xo16, u_step16, -afov16);
+            let raw_x: f32x16 = fma(u16, rx16, bx16);
+            let raw_y: f32x16 = fma(u16, ry16, by16);
+            let raw_z: f32x16 = fma(u16, rz16, bz16);
+            let il16: f32x16  = one16 / sqrt(fma(raw_x, raw_x, fma(raw_y, raw_y, raw_z * raw_z)));
+            let dx16: f32x16  = raw_x * il16;
+            let dy16: f32x16  = raw_y * il16;
+            let dz16: f32x16  = raw_z * il16;
+            store_unaligned(&dxa[0], dx16);
+            store_unaligned(&dya[0], dy16);
+            store_unaligned(&dza[0], dz16);
 
-            let c0: Rgb = trace_and_shade_bvh16(s, cam.px, cam.py, cam.pz, dxa[0], dya[0], dza[0]);
-            let c1: Rgb = trace_and_shade_bvh16(s, cam.px, cam.py, cam.pz, dxa[1], dya[1], dza[1]);
-            let c2: Rgb = trace_and_shade_bvh16(s, cam.px, cam.py, cam.pz, dxa[2], dya[2], dza[2]);
-            let c3: Rgb = trace_and_shade_bvh16(s, cam.px, cam.py, cam.pz, dxa[3], dya[3], dza[3]);
+            let hit_mask: u32 = bvh16_trace_primary_packet16(
+                s, cam.px, cam.py, cam.pz, &dxa[0], &dya[0], &dza[0], &pkt,
+            );
 
-            let ar: f32 = (c0.r + c1.r + c2.r + c3.r) * 0.25;
-            let ag: f32 = (c0.g + c1.g + c2.g + c3.g) * 0.25;
-            let ab: f32 = (c0.b + c1.b + c2.b + c3.b) * 0.25;
-            let tr: u32 = cast(sqrt(clamp01(ar / (1.0 + ar * 0.40))) * 255.0, u32);
-            let tg: u32 = cast(sqrt(clamp01(ag / (1.0 + ag * 0.40))) * 255.0, u32);
-            let tb: u32 = cast(sqrt(clamp01(ab / (1.0 + ab * 0.40))) * 255.0, u32);
-            fb_bgra[row_off + x] = (tr << 16) | (tg << 8) | tb;
+            let idx16: i32x16 = load_aligned(i32x16, &pkt.idx[0]);
+            let first_id: i32 = pkt.idx[0];
+            if hit_mask == 0 {
+                sky_color16_rgb(dx16, dy16, dz16, &cra[0], &cga[0], &cba[0]);
+            } else if all(idx16 == splat(i32x16, first_id)) {
+                if first_id == -1 {
+                    shade_ground_packet16(
+                        s, cam.px, cam.py, cam.pz, &dxa[0], &dya[0], &dza[0], &pkt.t[0],
+                        65535, &cra[0], &cga[0], &cba[0],
+                    );
+                } else {
+                    shade_same_sphere_packet16(
+                        s, cam.px, cam.py, cam.pz, &dxa[0], &dya[0], &dza[0], &pkt.t[0],
+                        cast(first_id, u64), &cra[0], &cga[0], &cba[0],
+                    );
+                }
+            } else {
+                if hit_mask != 65535 {
+                    sky_color16_rgb(dx16, dy16, dz16, &cra[0], &cga[0], &cba[0]);
+                }
+                let g_mask: u32 = bitmask(idx16 == splat(i32x16, -1));
+                var hm: u32 = hit_mask;
+                if popcnt(g_mask) >= 4 {
+                    shade_ground_packet16(
+                        s, cam.px, cam.py, cam.pz, &dxa[0], &dya[0], &dza[0], &pkt.t[0],
+                        g_mask, &cra[0], &cga[0], &cba[0],
+                    );
+                    hm = hm & ~g_mask;
+                }
+                loop {
+                    if hm == 0 { break; }
+                    let k: u64 = cast(ctz(hm), u64);
+                    hm = hm & (hm - 1);
+                    let col: Rgb = shade_from_first_hit(
+                        s, cam.px, cam.py, cam.pz,
+                        dxa[k], dya[k], dza[k],
+                        pkt.t[k], pkt.idx[k], 0,
+                    );
+                    cra[k] = col.r; cga[k] = col.g; cba[k] = col.b;
+                }
+            }
 
-            x = x + 1;
+            // Average 4 sub-samples per pixel for the 2x2 block + SIMD f32x4 tonemap/gamma/BGRA pack!
+            var ar_a: [f32; 4]; var ag_a: [f32; 4]; var ab_a: [f32; 4];
+            ar_a[0] = (cra[0]  + cra[1]  + cra[2]  + cra[3])  * 0.25;
+            ar_a[1] = (cra[4]  + cra[5]  + cra[6]  + cra[7])  * 0.25;
+            ar_a[2] = (cra[8]  + cra[9]  + cra[10] + cra[11]) * 0.25;
+            ar_a[3] = (cra[12] + cra[13] + cra[14] + cra[15]) * 0.25;
+            ag_a[0] = (cga[0]  + cga[1]  + cga[2]  + cga[3])  * 0.25;
+            ag_a[1] = (cga[4]  + cga[5]  + cga[6]  + cga[7])  * 0.25;
+            ag_a[2] = (cga[8]  + cga[9]  + cga[10] + cga[11]) * 0.25;
+            ag_a[3] = (cga[12] + cga[13] + cga[14] + cga[15]) * 0.25;
+            ab_a[0] = (cba[0]  + cba[1]  + cba[2]  + cba[3])  * 0.25;
+            ab_a[1] = (cba[4]  + cba[5]  + cba[6]  + cba[7])  * 0.25;
+            ab_a[2] = (cba[8]  + cba[9]  + cba[10] + cba[11]) * 0.25;
+            ab_a[3] = (cba[12] + cba[13] + cba[14] + cba[15]) * 0.25;
+
+            let ar4: f32x4 = load_unaligned(f32x4, &ar_a[0]);
+            let ag4: f32x4 = load_unaligned(f32x4, &ag_a[0]);
+            let ab4: f32x4 = load_unaligned(f32x4, &ab_a[0]);
+            let z4: f32x4  = splat(f32x4, 0.0);
+            let o4: f32x4  = splat(f32x4, 1.0);
+            let tm4: f32x4 = splat(f32x4, 0.40);
+            let c4: f32x4  = splat(f32x4, 255.0);
+            let tr4: u32x4 = cast(sqrt(min(max(ar4 / fma(ar4, tm4, o4), z4), o4)) * c4, u32x4);
+            let tg4: u32x4 = cast(sqrt(min(max(ag4 / fma(ag4, tm4, o4), z4), o4)) * c4, u32x4);
+            let tb4: u32x4 = cast(sqrt(min(max(ab4 / fma(ab4, tm4, o4), z4), o4)) * c4, u32x4);
+            var px4: [u32; 4];
+            store_unaligned(&px4[0], (tr4 << splat(u32x4, 16)) | (tg4 << splat(u32x4, 8)) | tb4);
+            fb_bgra[y * width + x]           = px4[0];
+            fb_bgra[y * width + x + 1]       = px4[1];
+            fb_bgra[(y + 1) * width + x]     = px4[2];
+            fb_bgra[(y + 1) * width + x + 1] = px4[3];
+
+            x = x + 2;
         }
-        y = y + 1;
+        y = y + 2;
     }
 }
 

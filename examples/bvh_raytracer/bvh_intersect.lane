@@ -9,26 +9,23 @@ struct align(16) BvhHit {
     idx: i32, // -2 = sky, -1 = ground plane, >=0 = sphere index in sorted SoA
 }
 
-// 16-wide AABB slab test: returns 16-bit hit mask + writes entry distances tmin[0..15]
+// 16-wide AABB slab test using pre-computed ray direction signs (eliminates 6 ZMM min/max swaps!)
 @inline(always)
 @fastmath
-fn aabb16_intersect(
+fn aabb16_intersect_signed(
     box16: *const Aabb16,
     inv_dx: f32x16, inv_dy: f32x16, inv_dz: f32x16,
     neg_ox_inv: f32x16, neg_oy_inv: f32x16, neg_oz_inv: f32x16,
+    neg_x: bool, neg_y: bool, neg_z: bool,
     t_min_v: f32x16, best_t_v: f32x16,
     out_tmin: *f32,
 ) -> u32 {
-    let tx0: f32x16 = fma(load_aligned(f32x16, &box16.min_x[0]), inv_dx, neg_ox_inv);
-    let tx1: f32x16 = fma(load_aligned(f32x16, &box16.max_x[0]), inv_dx, neg_ox_inv);
-    let ty0: f32x16 = fma(load_aligned(f32x16, &box16.min_y[0]), inv_dy, neg_oy_inv);
-    let ty1: f32x16 = fma(load_aligned(f32x16, &box16.max_y[0]), inv_dy, neg_oy_inv);
-    let tz0: f32x16 = fma(load_aligned(f32x16, &box16.min_z[0]), inv_dz, neg_oz_inv);
-    let tz1: f32x16 = fma(load_aligned(f32x16, &box16.max_z[0]), inv_dz, neg_oz_inv);
-
-    let tmin_x: f32x16 = min(tx0, tx1); let tmax_x: f32x16 = max(tx0, tx1);
-    let tmin_y: f32x16 = min(ty0, ty1); let tmax_y: f32x16 = max(ty0, ty1);
-    let tmin_z: f32x16 = min(tz0, tz1); let tmax_z: f32x16 = max(tz0, tz1);
+    let tmin_x: f32x16 = fma(load_aligned(f32x16, select(neg_x, &box16.max_x[0], &box16.min_x[0])), inv_dx, neg_ox_inv);
+    let tmax_x: f32x16 = fma(load_aligned(f32x16, select(neg_x, &box16.min_x[0], &box16.max_x[0])), inv_dx, neg_ox_inv);
+    let tmin_y: f32x16 = fma(load_aligned(f32x16, select(neg_y, &box16.max_y[0], &box16.min_y[0])), inv_dy, neg_oy_inv);
+    let tmax_y: f32x16 = fma(load_aligned(f32x16, select(neg_y, &box16.min_y[0], &box16.max_y[0])), inv_dy, neg_oy_inv);
+    let tmin_z: f32x16 = fma(load_aligned(f32x16, select(neg_z, &box16.max_z[0], &box16.min_z[0])), inv_dz, neg_oz_inv);
+    let tmax_z: f32x16 = fma(load_aligned(f32x16, select(neg_z, &box16.min_z[0], &box16.max_z[0])), inv_dz, neg_oz_inv);
 
     let tmin: f32x16 = max(max(tmin_x, tmin_y), max(tmin_z, t_min_v));
     let tmax: f32x16 = min(min(tmax_x, tmax_y), min(tmax_z, best_t_v));
@@ -36,14 +33,15 @@ fn aabb16_intersect(
     return bitmask(tmin <= tmax);
 }
 
-// 16-wide AABB slab test for shadow rays (no tmin array needed)
+// 16-wide AABB slab test for ALL-POSITIVE sun direction (inv_d > 0 -> min_x is ALWAYS near, max_x is ALWAYS far!)
+// Eliminates 6 ZMM min/max swaps + tmax clamp -> ~2x fewer instructions per AABB16 test!
 @inline(always)
 @fastmath
-fn aabb16_intersect_any(
+fn aabb16_intersect_sun(
     box16: *const Aabb16,
     inv_dx: f32x16, inv_dy: f32x16, inv_dz: f32x16,
     neg_ox_inv: f32x16, neg_oy_inv: f32x16, neg_oz_inv: f32x16,
-    t_min_v: f32x16, t_max_v: f32x16,
+    t_min_v: f32x16,
 ) -> u32 {
     let tx0: f32x16 = fma(load_aligned(f32x16, &box16.min_x[0]), inv_dx, neg_ox_inv);
     let tx1: f32x16 = fma(load_aligned(f32x16, &box16.max_x[0]), inv_dx, neg_ox_inv);
@@ -52,12 +50,13 @@ fn aabb16_intersect_any(
     let tz0: f32x16 = fma(load_aligned(f32x16, &box16.min_z[0]), inv_dz, neg_oz_inv);
     let tz1: f32x16 = fma(load_aligned(f32x16, &box16.max_z[0]), inv_dz, neg_oz_inv);
 
-    let tmin: f32x16 = max(max(min(tx0, tx1), min(ty0, ty1)), max(min(tz0, tz1), t_min_v));
-    let tmax: f32x16 = min(min(max(tx0, tx1), max(ty0, ty1)), min(max(tz0, tz1), t_max_v));
+    let tmin: f32x16 = max(max(tx0, ty0), max(tz0, t_min_v));
+    let tmax: f32x16 = min(min(tx1, ty1), tz1);
     return bitmask(tmin <= tmax);
 }
 
 @inline(always)
+@fastmath
 fn safe_inv_dir(d: f32) -> f32 {
     let s: f32 = select(abs(d) < 1.0e-8, select(d < 0.0, -1.0e-8, 1.0e-8), d);
     return 1.0 / s;
@@ -90,6 +89,9 @@ fn bvh16_trace_closest(
     let id_x: f32 = safe_inv_dir(dx);
     let id_y: f32 = safe_inv_dir(dy);
     let id_z: f32 = safe_inv_dir(dz);
+    let neg_x: bool = id_x < 0.0;
+    let neg_y: bool = id_y < 0.0;
+    let neg_z: bool = id_z < 0.0;
 
     let inv_dx: f32x16 = splat(f32x16, id_x);
     let inv_dy: f32x16 = splat(f32x16, id_y);
@@ -109,8 +111,9 @@ fn bvh16_trace_closest(
 
     // Level 0: Test ALL 16 top-level clusters in ONE 512-bit ZMM pass!
     var root_tmin: [f32; 16];
-    var root_mask: u32 = aabb16_intersect(
+    var root_mask: u32 = aabb16_intersect_signed(
         &s.root, inv_dx, inv_dy, inv_dz, nox_i, noy_i, noz_i,
+        neg_x, neg_y, neg_z,
         tmin16, splat(f32x16, best_t), &root_tmin[0],
     );
 
@@ -124,44 +127,44 @@ fn bvh16_trace_closest(
         var ts: [f32; 16];
 
         // Front-to-Back (Nearest-First) cluster traversal!
-        // Immediately shrinks `best_t` on the closest cluster, pruning distant clusters & leaves!
         loop {
-            // Find closest remaining cluster in `root_mask`
-            var scan_r: u32 = root_mask;
-            var best_c: u64 = cast(ctz(scan_r), u64);
+            var best_c: u64 = cast(ctz(root_mask), u64);
             var best_ct: f32 = root_tmin[best_c];
-            scan_r = scan_r & (scan_r - 1);
-            loop {
-                if scan_r == 0 { break; }
-                let cand: u64 = cast(ctz(scan_r), u64);
-                scan_r = scan_r & (scan_r - 1);
-                if root_tmin[cand] < best_ct {
-                    best_ct = root_tmin[cand];
-                    best_c = cand;
+            var scan_r: u32 = root_mask & (root_mask - 1);
+            if scan_r != 0 {
+                loop {
+                    let cand: u64 = cast(ctz(scan_r), u64);
+                    scan_r = scan_r & (scan_r - 1);
+                    if root_tmin[cand] < best_ct {
+                        best_ct = root_tmin[cand];
+                        best_c = cand;
+                    }
+                    if scan_r == 0 { break; }
                 }
             }
             if best_ct >= best_t { break; }
             root_mask = root_mask & ~(cast(1, u32) << cast(best_c, u32));
 
             // Level 1: Test ALL 16 leaves in cluster `best_c` in ONE 512-bit ZMM pass!
-            var leaf_mask: u32 = aabb16_intersect(
+            var leaf_mask: u32 = aabb16_intersect_signed(
                 ptr_add(s.mid, best_c), inv_dx, inv_dy, inv_dz, nox_i, noy_i, noz_i,
+                neg_x, neg_y, neg_z,
                 tmin16, splat(f32x16, best_t), &leaf_tmin[0],
             );
             loop {
                 if leaf_mask == 0 { break; }
-                // Pick closest remaining leaf in `leaf_mask`
-                var scan_l: u32 = leaf_mask;
-                var best_lf: u64 = cast(ctz(scan_l), u64);
+                var best_lf: u64 = cast(ctz(leaf_mask), u64);
                 var best_lt: f32 = leaf_tmin[best_lf];
-                scan_l = scan_l & (scan_l - 1);
-                loop {
-                    if scan_l == 0 { break; }
-                    let cand: u64 = cast(ctz(scan_l), u64);
-                    scan_l = scan_l & (scan_l - 1);
-                    if leaf_tmin[cand] < best_lt {
-                        best_lt = leaf_tmin[cand];
-                        best_lf = cand;
+                var scan_l: u32 = leaf_mask & (leaf_mask - 1);
+                if scan_l != 0 {
+                    loop {
+                        let cand: u64 = cast(ctz(scan_l), u64);
+                        scan_l = scan_l & (scan_l - 1);
+                        if leaf_tmin[cand] < best_lt {
+                            best_lt = leaf_tmin[cand];
+                            best_lf = cand;
+                        }
+                        if scan_l == 0 { break; }
                     }
                 }
                 if best_lt >= best_t { break; }
@@ -178,13 +181,11 @@ fn bvh16_trace_closest(
                 let cv: f32x16 = fma(cox, cox, fma(coy, coy, fma(coz, coz, -r2)));
                 let disc: f32x16 = fma(b, b, -cv);
 
-                // Exact cull supporting both exterior (b > 0) and glass-interior exit (cv < 0) hits!
-                let pos: mask16 = (disc >= zero16) & ((b > zero16) | (cv < zero16));
+                // Exterior hit test (glass-interior exit is solved analytically in O(1)!)
+                let pos: mask16 = (disc >= zero16) & (b > zero16);
                 if @unlikely(any(pos)) {
                     let sq: f32x16 = sqrt(select(pos, disc, zero16));
-                    let t1: f32x16 = b - sq;
-                    let t2: f32x16 = b + sq;
-                    let t: f32x16 = select(t1 > tmin16, t1, t2);
+                    let t: f32x16 = b - sq;
                     let hit_m: mask16 = pos & (t > tmin16) & (t < splat(f32x16, best_t));
                     var hm: u32 = bitmask(hit_m);
                     if hm != 0 {
@@ -211,8 +212,9 @@ fn bvh16_trace_closest(
 }
 
 // Fast SQRT-FREE BVH16 Shadow Occlusion Query for sun direction (0.53452248, 0.68, 0.50188740)!
-@inline(always)
+@inline(never)
 @hot
+@cc(fast)
 @fastmath
 fn bvh16_trace_shadow(
     s: *const BvhScene,
@@ -239,10 +241,9 @@ fn bvh16_trace_shadow(
     let tmin16: f32x16 = splat(f32x16, 0.002);
     let two_tmin16: f32x16   = splat(f32x16, 0.004);
     let neg_tmin2_16: f32x16 = splat(f32x16, -0.000004);
-    let tmax16: f32x16 = splat(f32x16, 1.0e6);
 
-    var root_mask: u32 = aabb16_intersect_any(
-        &s.root, inv_dx, inv_dy, inv_dz, nox_i, noy_i, noz_i, tmin16, tmax16,
+    var root_mask: u32 = aabb16_intersect_sun(
+        &s.root, inv_dx, inv_dy, inv_dz, nox_i, noy_i, noz_i, tmin16,
     );
     if root_mask == 0 { return false; }
 
@@ -255,8 +256,8 @@ fn bvh16_trace_shadow(
         let c: u64 = cast(ctz(root_mask), u64);
         root_mask = root_mask & (root_mask - 1);
 
-        var leaf_mask: u32 = aabb16_intersect_any(
-            ptr_add(s.mid, c), inv_dx, inv_dy, inv_dz, nox_i, noy_i, noz_i, tmin16, tmax16,
+        var leaf_mask: u32 = aabb16_intersect_sun(
+            ptr_add(s.mid, c), inv_dx, inv_dy, inv_dz, nox_i, noy_i, noz_i, tmin16,
         );
         loop {
             if leaf_mask == 0 { break; }
@@ -283,4 +284,999 @@ fn bvh16_trace_shadow(
         if root_mask == 0 { break; }
     }
     return false;
+}
+
+// =========================================================================
+// 16-Ray (4x4 Tile) Packet BVH16 Primary Ray Traversal + Tile Cone Culling
+// =========================================================================
+struct align(64) PacketHit16 {
+    t: [f32; 16],
+    idx: [i32; 16],
+}
+
+// Exact conservative 16-ray packet vs 16-AABB slab test (for same-sign ray packet).
+// Tests ALL 16 rays against ALL 16 boxes in ONE 512-bit ZMM pass!
+@inline(always)
+@fastmath
+fn aabb16_intersect_packet(
+    box16: *const Aabb16,
+    ox16: f32x16, oy16: f32x16, oz16: f32x16,
+    inv_lo_x: f32x16, inv_hi_x: f32x16, neg_x: bool,
+    inv_lo_y: f32x16, inv_hi_y: f32x16, neg_y: bool,
+    inv_lo_z: f32x16, inv_hi_z: f32x16, neg_z: bool,
+    t_min_v: f32x16, max_best_t_v: f32x16,
+    out_tmin: *f32,
+) -> u32 {
+    let bnx: f32x16 = load_aligned(f32x16, select(neg_x, &box16.max_x[0], &box16.min_x[0])) - ox16;
+    let bfx: f32x16 = load_aligned(f32x16, select(neg_x, &box16.min_x[0], &box16.max_x[0])) - ox16;
+    let bny: f32x16 = load_aligned(f32x16, select(neg_y, &box16.max_y[0], &box16.min_y[0])) - oy16;
+    let bfy: f32x16 = load_aligned(f32x16, select(neg_y, &box16.min_y[0], &box16.max_y[0])) - oy16;
+    let bnz: f32x16 = load_aligned(f32x16, select(neg_z, &box16.max_z[0], &box16.min_z[0])) - oz16;
+    let bfz: f32x16 = load_aligned(f32x16, select(neg_z, &box16.min_z[0], &box16.max_z[0])) - oz16;
+
+    let tmin_x: f32x16 = min(bnx * inv_lo_x, bnx * inv_hi_x);
+    let tmax_x: f32x16 = max(bfx * inv_lo_x, bfx * inv_hi_x);
+    let tmin_y: f32x16 = min(bny * inv_lo_y, bny * inv_hi_y);
+    let tmax_y: f32x16 = max(bfy * inv_lo_y, bfy * inv_hi_y);
+    let tmin_z: f32x16 = min(bnz * inv_lo_z, bnz * inv_hi_z);
+    let tmax_z: f32x16 = max(bfz * inv_lo_z, bfz * inv_hi_z);
+
+    let tmin: f32x16 = max(max(tmin_x, tmin_y), max(tmin_z, t_min_v));
+    let tmax: f32x16 = min(min(tmax_x, tmax_y), min(tmax_z, max_best_t_v));
+    store_unaligned(out_tmin, tmin);
+    return bitmask(tmin <= tmax);
+}
+
+struct MinMax {
+    lo: f32,
+    hi: f32,
+}
+
+// Compute exact min and max of 16 floats directly from memory (ZERO extra ZMM stack spills!)
+@inline(always)
+@fastmath
+fn hminmax16_ptr(p: *const f32) -> MinMax {
+    let v0: f32x4 = load_unaligned(f32x4, p);
+    let v1: f32x4 = load_unaligned(f32x4, ptr_add(p, 4));
+    let v2: f32x4 = load_unaligned(f32x4, ptr_add(p, 8));
+    let v3: f32x4 = load_unaligned(f32x4, ptr_add(p, 12));
+    let lo4: f32x4 = min(min(v0, v1), min(v2, v3));
+    let hi4: f32x4 = max(max(v0, v1), max(v2, v3));
+    var a: [f32; 4]; var b: [f32; 4];
+    store_unaligned(&a[0], lo4);
+    store_unaligned(&b[0], hi4);
+    return MinMax {
+        lo: min(min(a[0], a[1]), min(a[2], a[3])),
+        hi: max(max(b[0], b[1]), max(b[2], b[3])),
+    };
+}
+
+@inline(always)
+@fastmath
+fn hmax16(v: f32x16) -> f32 {
+    var tmp: [f32; 16];
+    store_unaligned(&tmp[0], v);
+    let m4: f32x4 = max(
+        max(load_unaligned(f32x4, &tmp[0]), load_unaligned(f32x4, &tmp[4])),
+        max(load_unaligned(f32x4, &tmp[8]), load_unaligned(f32x4, &tmp[12])),
+    );
+    var a4: [f32; 4];
+    store_unaligned(&a4[0], m4);
+    return max(max(a4[0], a4[1]), max(a4[2], a4[3]));
+}
+
+@inline(always)
+@fastmath
+fn hmin16(v: f32x16) -> f32 {
+    var tmp: [f32; 16];
+    store_unaligned(&tmp[0], v);
+    let m4: f32x4 = min(
+        min(load_unaligned(f32x4, &tmp[0]), load_unaligned(f32x4, &tmp[4])),
+        min(load_unaligned(f32x4, &tmp[8]), load_unaligned(f32x4, &tmp[12])),
+    );
+    var a4: [f32; 4];
+    store_unaligned(&a4[0], m4);
+    return min(min(a4[0], a4[1]), min(a4[2], a4[3]));
+}
+
+// Trace 16 coherent primary rays (4x4 tile) sharing camera origin (ox, oy, oz) through BVH16!
+// Returns a 16-bit mask of rays that hit ground or a sphere (0 == ALL 16 RAYS HIT SKY!).
+@inline(never)
+@hot
+@cc(fast)
+@fastmath
+fn bvh16_trace_primary_packet16(
+    s: *const BvhScene,
+    ox: f32, oy: f32, oz: f32,
+    dx_ptr: *const f32, dy_ptr: *const f32, dz_ptr: *const f32,
+    out: *PacketHit16,
+) -> u32 {
+    let mmx: MinMax = hminmax16_ptr(dx_ptr);
+    let mmy: MinMax = hminmax16_ptr(dy_ptr);
+    let mmz: MinMax = hminmax16_ptr(dz_ptr);
+    let dmin_x: f32 = mmx.lo; let dmax_x: f32 = mmx.hi;
+    let dmin_y: f32 = mmy.lo; let dmax_y: f32 = mmy.hi;
+    let dmin_z: f32 = mmz.lo; let dmax_z: f32 = mmz.hi;
+
+    let same_x: bool = (dmin_x > 1.0e-5) || (dmax_x < -1.0e-5);
+    let same_y: bool = (dmin_y > 1.0e-5) || (dmax_y < -1.0e-5);
+    let same_z: bool = (dmin_z > 1.0e-5) || (dmax_z < -1.0e-5);
+
+    // Rare (~1%) axis-straddling tiles: exact scalar fallback
+    if @unlikely(!(same_x && same_y && same_z)) {
+        var any_mask: u32 = 0;
+        var h: BvhHit = BvhHit { t: 0.0, idx: -2 };
+        var k: u64 = 0;
+        loop {
+            if k >= 16 { break; }
+            bvh16_trace_closest(s, ox, oy, oz, dx_ptr[k], dy_ptr[k], dz_ptr[k], &h);
+            out.t[k] = h.t;
+            out.idx[k] = h.idx;
+            if h.idx != -2 {
+                any_mask = any_mask | (cast(1, u32) << cast(k, u32));
+            }
+            k = k + 1;
+        }
+        return any_mask;
+    }
+
+    let dx16: f32x16 = load_unaligned(f32x16, dx_ptr);
+    let dy16: f32x16 = load_unaligned(f32x16, dy_ptr);
+    let dz16: f32x16 = load_unaligned(f32x16, dz_ptr);
+
+    let zero16: f32x16 = splat(f32x16, 0.0);
+    let tmin16: f32x16 = splat(f32x16, 0.001);
+    let inf16: f32x16  = splat(f32x16, 1.0e6);
+
+    // Analytic ground plane y = 0 for all 16 rays in ONE ZMM pass!
+    var best_t16: f32x16 = inf16;
+    var best_idx16: i32x16 = splat(i32x16, -2);
+    var max_best_t: f32 = 1.0e6;
+    if dmax_y < -1.0e-5 {
+        let tg16: f32x16 = splat(f32x16, -oy) / dy16;
+        let g_valid: mask16 = (tg16 > tmin16) & (tg16 < inf16);
+        best_t16 = select(g_valid, tg16, inf16);
+        best_idx16 = select(g_valid, splat(i32x16, -1), splat(i32x16, -2));
+        max_best_t = hmax16(best_t16);
+    }
+
+    let neg_x: bool = dmax_x < 0.0;
+    let neg_y: bool = dmax_y < 0.0;
+    let neg_z: bool = dmax_z < 0.0;
+    let inv_x_a: f32 = 1.0 / dmin_x; let inv_x_b: f32 = 1.0 / dmax_x;
+    let inv_y_a: f32 = 1.0 / dmin_y; let inv_y_b: f32 = 1.0 / dmax_y;
+    let inv_z_a: f32 = 1.0 / dmin_z; let inv_z_b: f32 = 1.0 / dmax_z;
+    let inv_lo_x: f32x16 = splat(f32x16, min(inv_x_a, inv_x_b));
+    let inv_hi_x: f32x16 = splat(f32x16, max(inv_x_a, inv_x_b));
+    let inv_lo_y: f32x16 = splat(f32x16, min(inv_y_a, inv_y_b));
+    let inv_hi_y: f32x16 = splat(f32x16, max(inv_y_a, inv_y_b));
+    let inv_lo_z: f32x16 = splat(f32x16, min(inv_z_a, inv_z_b));
+    let inv_hi_z: f32x16 = splat(f32x16, max(inv_z_a, inv_z_b));
+
+    let ox16: f32x16 = splat(f32x16, ox);
+    let oy16: f32x16 = splat(f32x16, oy);
+    let oz16: f32x16 = splat(f32x16, oz);
+
+    // Level 0: Packet test ALL 16 root clusters in ONE ZMM pass!
+    var root_tmin: [f32; 16];
+    var root_mask: u32 = aabb16_intersect_packet(
+        &s.root, ox16, oy16, oz16,
+        inv_lo_x, inv_hi_x, neg_x,
+        inv_lo_y, inv_hi_y, neg_y,
+        inv_lo_z, inv_hi_z, neg_z,
+        tmin16, splat(f32x16, max_best_t), &root_tmin[0],
+    );
+
+    if root_mask != 0 {
+        // Compute conservative tile bounding cone for O(1) 16-sphere leaf culling!
+        let mx: f32 = (dmin_x + dmax_x) * 0.5;
+        let my: f32 = (dmin_y + dmax_y) * 0.5;
+        let mz: f32 = (dmin_z + dmax_z) * 0.5;
+        let minv: f32 = 1.0 / sqrt(fma(mx, mx, fma(my, my, mz * mz)));
+        let cdx16: f32x16 = splat(f32x16, mx * minv);
+        let cdy16: f32x16 = splat(f32x16, my * minv);
+        let cdz16: f32x16 = splat(f32x16, mz * minv);
+
+        let ex: f32 = dmax_x - dmin_x;
+        let ey: f32 = dmax_y - dmin_y;
+        let ez: f32 = dmax_z - dmin_z;
+        let sin_c: f32 = min(sqrt(fma(ex, ex, fma(ey, ey, ez * ez))) * 0.75 + 0.0002, 0.5);
+        let inv_cos_c: f32 = 1.0 / sqrt(1.0 - sin_c * sin_c);
+        let sec_c16: f32x16 = splat(f32x16, inv_cos_c);
+        let tan_c16: f32x16 = splat(f32x16, sin_c * inv_cos_c);
+
+        let sx: *const f32  = s.sx;
+        let sy: *const f32  = s.sy;
+        let sz: *const f32  = s.sz;
+        let sr: *const f32  = s.sr;
+        let sr2: *const f32 = s.sr2;
+
+        var leaf_tmin: [f32; 16];
+
+        // Front-to-Back packet traversal!
+        loop {
+            var best_c: u64 = cast(ctz(root_mask), u64);
+            var best_ct: f32 = root_tmin[best_c];
+            var scan_r: u32 = root_mask & (root_mask - 1);
+            if scan_r != 0 {
+                loop {
+                    let cand: u64 = cast(ctz(scan_r), u64);
+                    scan_r = scan_r & (scan_r - 1);
+                    if root_tmin[cand] < best_ct {
+                        best_ct = root_tmin[cand];
+                        best_c = cand;
+                    }
+                    if scan_r == 0 { break; }
+                }
+            }
+            if best_ct >= max_best_t { break; }
+            root_mask = root_mask & ~(cast(1, u32) << cast(best_c, u32));
+
+            // Level 1: Packet test ALL 16 leaves in cluster `best_c`
+            var leaf_mask: u32 = aabb16_intersect_packet(
+                ptr_add(s.mid, best_c), ox16, oy16, oz16,
+                inv_lo_x, inv_hi_x, neg_x,
+                inv_lo_y, inv_hi_y, neg_y,
+                inv_lo_z, inv_hi_z, neg_z,
+                tmin16, splat(f32x16, max_best_t), &leaf_tmin[0],
+            );
+
+            loop {
+                if leaf_mask == 0 { break; }
+                var best_lf: u64 = cast(ctz(leaf_mask), u64);
+                var best_lt: f32 = leaf_tmin[best_lf];
+                var scan_l: u32 = leaf_mask & (leaf_mask - 1);
+                if scan_l != 0 {
+                    loop {
+                        let cand: u64 = cast(ctz(scan_l), u64);
+                        scan_l = scan_l & (scan_l - 1);
+                        if leaf_tmin[cand] < best_lt {
+                            best_lt = leaf_tmin[cand];
+                            best_lf = cand;
+                        }
+                        if scan_l == 0 { break; }
+                    }
+                }
+                if best_lt >= max_best_t { break; }
+                leaf_mask = leaf_mask & ~(cast(1, u32) << cast(best_lf, u32));
+
+                // Level 2A: 16-Sphere Tile Cone Cull in ONE ZMM pass!
+                let base: u64 = (best_c * 16 + best_lf) * 16;
+                let cox_s: f32x16 = load_aligned(f32x16, ptr_add(sx, base)) - ox16;
+                let coy_s: f32x16 = load_aligned(f32x16, ptr_add(sy, base)) - oy16;
+                let coz_s: f32x16 = load_aligned(f32x16, ptr_add(sz, base)) - oz16;
+                let sr_s: f32x16  = load_aligned(f32x16, ptr_add(sr, base));
+
+                let b_c: f32x16   = fma(cox_s, cdx16, fma(coy_s, cdy16, coz_s * cdz16));
+                let d2_c: f32x16  = fma(cox_s, cox_s, fma(coy_s, coy_s, coz_s * coz_s));
+                let perp2: f32x16 = fma(-b_c, b_c, d2_c);
+                let eff_r: f32x16 = fma(max(b_c, zero16), tan_c16, sr_s * sec_c16);
+                let cone_m: mask16 = ((b_c + sr_s) > tmin16) & ((b_c - sr_s) < splat(f32x16, max_best_t)) & (perp2 <= eff_r * eff_r);
+
+                var cm: u32 = bitmask(cone_m);
+                if cm != 0 {
+                    var hit_in_leaf: bool = false;
+                    // Level 2B: Test each cone-surviving sphere against ALL 16 rays in ONE ZMM pass!
+                    loop {
+                        let lane: u64 = cast(ctz(cm), u64);
+                        cm = cm & (cm - 1);
+                        let sid: u64 = base + lane;
+                        let scox: f32 = sx[sid] - ox;
+                        let scoy: f32 = sy[sid] - oy;
+                        let scoz: f32 = sz[sid] - oz;
+                        let neg_scv: f32 = sr2[sid] - fma(scox, scox, fma(scoy, scoy, scoz * scoz));
+
+                        let b16: f32x16 = fma(dx16, splat(f32x16, scox), fma(dy16, splat(f32x16, scoy), dz16 * splat(f32x16, scoz)));
+                        let disc16: f32x16 = fma(b16, b16, splat(f32x16, neg_scv));
+                        let pos16: mask16 = (disc16 >= zero16) & (b16 > zero16);
+                        if @unlikely(any(pos16)) {
+                            let t16: f32x16 = b16 - sqrt(select(pos16, disc16, zero16));
+                            let closer: mask16 = pos16 & (t16 > tmin16) & (t16 < best_t16);
+                            if any(closer) {
+                                best_t16 = select(closer, t16, best_t16);
+                                best_idx16 = select(closer, splat(i32x16, cast(sid, i32)), best_idx16);
+                                hit_in_leaf = true;
+                            }
+                        }
+                        if cm == 0 { break; }
+                    }
+                    if hit_in_leaf {
+                        max_best_t = hmax16(best_t16);
+                    }
+                }
+            }
+
+            if root_mask == 0 { break; }
+        }
+    }
+
+    store_aligned(&out.t[0], best_t16);
+    store_aligned(&out.idx[0], best_idx16);
+    return bitmask(best_idx16 != splat(i32x16, -2));
+}
+
+// =========================================================================
+// 16-Ray Parallel Sun Shadow Packet + Mirrored Virtual-Camera Ground Reflection Packet
+// =========================================================================
+
+// 16-wide AABB slab test for a PARALLEL beam of rays from origin box [min_o, max_o]
+// along the all-positive sun direction (0.53452248, 0.68, 0.50188740)!
+@inline(always)
+@fastmath
+fn aabb16_intersect_sun_box(
+    box16: *const Aabb16,
+    inv_dx: f32x16, inv_dy: f32x16, inv_dz: f32x16,
+    neg_max_ox_i: f32x16, neg_max_oy_i: f32x16, neg_max_oz_i: f32x16,
+    neg_min_ox_i: f32x16, neg_min_oy_i: f32x16, neg_min_oz_i: f32x16,
+    t_min_v: f32x16,
+) -> u32 {
+    let tx0: f32x16 = fma(load_aligned(f32x16, &box16.min_x[0]), inv_dx, neg_max_ox_i);
+    let tx1: f32x16 = fma(load_aligned(f32x16, &box16.max_x[0]), inv_dx, neg_min_ox_i);
+    let ty0: f32x16 = fma(load_aligned(f32x16, &box16.min_y[0]), inv_dy, neg_max_oy_i);
+    let ty1: f32x16 = fma(load_aligned(f32x16, &box16.max_y[0]), inv_dy, neg_min_oy_i);
+    let tz0: f32x16 = fma(load_aligned(f32x16, &box16.min_z[0]), inv_dz, neg_max_oz_i);
+    let tz1: f32x16 = fma(load_aligned(f32x16, &box16.max_z[0]), inv_dz, neg_min_oz_i);
+
+    let tmin: f32x16 = max(max(tx0, ty0), max(tz0, t_min_v));
+    let tmax: f32x16 = min(min(tx1, ty1), tz1);
+    return bitmask(tmin <= tmax);
+}
+
+// Trace 16 parallel sun shadow rays from 16 arbitrary origins in ONE AVX-512 pass!
+// Returns a 16-bit occlusion mask (bit k = 1 iff origin k is in shadow).
+@inline(never)
+@hot
+@cc(fast)
+@fastmath
+fn bvh16_trace_shadow_packet16(
+    s: *const BvhScene,
+    ox_ptr: *const f32, oy_ptr: *const f32, oz_ptr: *const f32,
+    active_mask: u32,
+) -> u32 {
+    if active_mask == 0 { return 0; }
+
+    let ox16: f32x16 = load_unaligned(f32x16, ox_ptr);
+    let oy16: f32x16 = load_unaligned(f32x16, oy_ptr);
+    let oz16: f32x16 = load_unaligned(f32x16, oz_ptr);
+
+    var min_ox: f32 = 0.0; var max_ox: f32 = 0.0;
+    var min_oy: f32 = 0.0; var max_oy: f32 = 0.0;
+    var min_oz: f32 = 0.0; var max_oz: f32 = 0.0;
+    if active_mask == 65535 {
+        let mmx: MinMax = hminmax16_ptr(ox_ptr);
+        let mmy: MinMax = hminmax16_ptr(oy_ptr);
+        let mmz: MinMax = hminmax16_ptr(oz_ptr);
+        min_ox = mmx.lo; max_ox = mmx.hi;
+        min_oy = mmy.lo; max_oy = mmy.hi;
+        min_oz = mmz.lo; max_oz = mmz.hi;
+    } else {
+        var bit_a: [u32; 16];
+        bit_a[0] = 1; bit_a[1] = 2; bit_a[2] = 4; bit_a[3] = 8;
+        bit_a[4] = 16; bit_a[5] = 32; bit_a[6] = 64; bit_a[7] = 128;
+        bit_a[8] = 256; bit_a[9] = 512; bit_a[10] = 1024; bit_a[11] = 2048;
+        bit_a[12] = 4096; bit_a[13] = 8192; bit_a[14] = 16384; bit_a[15] = 32768;
+        let act_m: mask16 = (splat(u32x16, active_mask) & load_unaligned(u32x16, &bit_a[0])) != splat(u32x16, 0);
+        let p_inf: f32x16 = splat(f32x16, 1.0e30);
+        let n_inf: f32x16 = splat(f32x16, -1.0e30);
+        min_ox = hmin16(select(act_m, ox16, p_inf)); max_ox = hmax16(select(act_m, ox16, n_inf));
+        min_oy = hmin16(select(act_m, oy16, p_inf)); max_oy = hmax16(select(act_m, oy16, n_inf));
+        min_oz = hmin16(select(act_m, oz16, p_inf)); max_oz = hmax16(select(act_m, oz16, n_inf));
+    }
+
+    let id_x: f32 = 1.87082869;
+    let id_y: f32 = 1.47058824;
+    let id_z: f32 = 1.99247881;
+
+    let inv_dx: f32x16 = splat(f32x16, id_x);
+    let inv_dy: f32x16 = splat(f32x16, id_y);
+    let inv_dz: f32x16 = splat(f32x16, id_z);
+    let nmax_ox: f32x16 = splat(f32x16, -max_ox * id_x);
+    let nmax_oy: f32x16 = splat(f32x16, -max_oy * id_y);
+    let nmax_oz: f32x16 = splat(f32x16, -max_oz * id_z);
+    let nmin_ox: f32x16 = splat(f32x16, -min_ox * id_x);
+    let nmin_oy: f32x16 = splat(f32x16, -min_oy * id_y);
+    let nmin_oz: f32x16 = splat(f32x16, -min_oz * id_z);
+    let tmin16: f32x16 = splat(f32x16, 0.002);
+
+    // Level 0: Test ALL 16 root clusters against ALL 16 shadow rays in ONE 18-inst ZMM pass!
+    var root_mask: u32 = aabb16_intersect_sun_box(
+        &s.root, inv_dx, inv_dy, inv_dz,
+        nmax_ox, nmax_oy, nmax_oz, nmin_ox, nmin_oy, nmin_oz, tmin16,
+    );
+    if root_mask == 0 { return 0; }
+
+    // Bounding sphere of the 16 origins for O(1) 16-sphere parallel-beam culling!
+    let ocx: f32 = (min_ox + max_ox) * 0.5;
+    let ocy: f32 = (min_oy + max_oy) * 0.5;
+    let ocz: f32 = (min_oz + max_oz) * 0.5;
+    let ex: f32 = max_ox - min_ox;
+    let ey: f32 = max_oy - min_oy;
+    let ez: f32 = max_oz - min_oz;
+    let rad_o: f32 = 0.5 * sqrt(fma(ex, ex, fma(ey, ey, ez * ez))) + 0.001;
+
+    let ocx16: f32x16 = splat(f32x16, ocx);
+    let ocy16: f32x16 = splat(f32x16, ocy);
+    let ocz16: f32x16 = splat(f32x16, ocz);
+    let rad_o16: f32x16 = splat(f32x16, rad_o);
+
+    let lx16: f32x16 = splat(f32x16, 0.53452248);
+    let ly16: f32x16 = splat(f32x16, 0.68000000);
+    let lz16: f32x16 = splat(f32x16, 0.50188740);
+    let zero16: f32x16 = splat(f32x16, 0.0);
+    let two_tmin16: f32x16   = splat(f32x16, 0.004);
+    let neg_tmin2_16: f32x16 = splat(f32x16, -0.000004);
+
+    let sx: *const f32  = s.sx;
+    let sy: *const f32  = s.sy;
+    let sz: *const f32  = s.sz;
+    let sr: *const f32  = s.sr;
+    let sr2: *const f32 = s.sr2;
+
+    var occ: u32 = 0;
+
+    loop {
+        let c: u64 = cast(ctz(root_mask), u64);
+        root_mask = root_mask & (root_mask - 1);
+
+        var leaf_mask: u32 = aabb16_intersect_sun_box(
+            ptr_add(s.mid, c), inv_dx, inv_dy, inv_dz,
+            nmax_ox, nmax_oy, nmax_oz, nmin_ox, nmin_oy, nmin_oz, tmin16,
+        );
+        loop {
+            if leaf_mask == 0 { break; }
+            let lf: u64 = cast(ctz(leaf_mask), u64);
+            leaf_mask = leaf_mask & (leaf_mask - 1);
+
+            // 16-Sphere Parallel-Beam Cull in ONE ZMM pass!
+            let base: u64 = (c * 16 + lf) * 16;
+            let cox_s: f32x16 = load_aligned(f32x16, ptr_add(sx, base)) - ocx16;
+            let coy_s: f32x16 = load_aligned(f32x16, ptr_add(sy, base)) - ocy16;
+            let coz_s: f32x16 = load_aligned(f32x16, ptr_add(sz, base)) - ocz16;
+            let sr_s: f32x16  = load_aligned(f32x16, ptr_add(sr, base));
+
+            let b_c: f32x16   = fma(cox_s, lx16, fma(coy_s, ly16, coz_s * lz16));
+            let d2_c: f32x16  = fma(cox_s, cox_s, fma(coy_s, coy_s, coz_s * coz_s));
+            let perp2: f32x16 = fma(-b_c, b_c, d2_c);
+            let eff_r: f32x16 = sr_s + rad_o16;
+            let beam_m: mask16 = ((b_c + eff_r) > tmin16) & (perp2 <= eff_r * eff_r);
+
+            var bm: u32 = bitmask(beam_m);
+            if bm != 0 {
+                loop {
+                    let lane: u64 = cast(ctz(bm), u64);
+                    bm = bm & (bm - 1);
+                    let sid: u64 = base + lane;
+
+                    let cox16: f32x16 = splat(f32x16, sx[sid]) - ox16;
+                    let coy16: f32x16 = splat(f32x16, sy[sid]) - oy16;
+                    let coz16: f32x16 = splat(f32x16, sz[sid]) - oz16;
+                    let b16: f32x16   = fma(cox16, lx16, fma(coy16, ly16, coz16 * lz16));
+                    let cv16: f32x16  = fma(cox16, cox16, fma(coy16, coy16, fma(coz16, coz16, splat(f32x16, -sr2[sid]))));
+                    let disc16: f32x16 = fma(b16, b16, -cv16);
+                    let hit16: mask16 = (disc16 >= zero16) & (b16 > tmin16) & (cv16 > fma(b16, two_tmin16, neg_tmin2_16));
+                    occ = occ | bitmask(hit16);
+                    if (occ & active_mask) == active_mask {
+                        return occ;
+                    }
+                    if bm == 0 { break; }
+                }
+            }
+        }
+
+        if root_mask == 0 { break; }
+    }
+    return occ;
+}
+
+// Trace 16 coherent ground-reflected rays using the EXACT Mirrored Virtual Camera (cx, -cy, cz)!
+// Reflected rays have directions (dx, -dy, dz) with R.y > 0 and start at distance t > tg[k] + 0.001.
+// Writes reflection distance `s = t_virt - tg[k]` into out.t[k] and sphere index (or -2 sky) into out.idx[k].
+@inline(never)
+@hot
+@cc(fast)
+@fastmath
+fn bvh16_trace_ground_refl_packet16(
+    s: *const BvhScene,
+    cx: f32, cy: f32, cz: f32,
+    dx_ptr: *const f32, dy_ptr: *const f32, dz_ptr: *const f32,
+    tg_ptr: *const f32,
+    active_mask: u32,
+    out: *PacketHit16,
+) -> u32 {
+    let ox: f32 = cx;
+    let oy: f32 = -cy;
+    let oz: f32 = cz;
+
+    let dx16: f32x16 = load_unaligned(f32x16, dx_ptr);
+    let dy16: f32x16 = -load_unaligned(f32x16, dy_ptr); // Reflected across y=0!
+    let dz16: f32x16 = load_unaligned(f32x16, dz_ptr);
+    let tg16: f32x16 = load_unaligned(f32x16, tg_ptr);
+
+    var dmin_x: f32 = 0.0; var dmax_x: f32 = 0.0;
+    var dmin_y: f32 = 0.0; var dmax_y: f32 = 0.0;
+    var dmin_z: f32 = 0.0; var dmax_z: f32 = 0.0;
+    var min_tg: f32 = 0.0;
+    if active_mask == 65535 {
+        let mmx: MinMax = hminmax16_ptr(dx_ptr);
+        let mmy: MinMax = hminmax16_ptr(dy_ptr);
+        let mmz: MinMax = hminmax16_ptr(dz_ptr);
+        let mmt: MinMax = hminmax16_ptr(tg_ptr);
+        dmin_x = mmx.lo; dmax_x = mmx.hi;
+        dmin_y = -mmy.hi; dmax_y = -mmy.lo;
+        dmin_z = mmz.lo; dmax_z = mmz.hi;
+        min_tg = mmt.lo;
+    } else {
+        var bit_a: [u32; 16];
+        bit_a[0] = 1; bit_a[1] = 2; bit_a[2] = 4; bit_a[3] = 8;
+        bit_a[4] = 16; bit_a[5] = 32; bit_a[6] = 64; bit_a[7] = 128;
+        bit_a[8] = 256; bit_a[9] = 512; bit_a[10] = 1024; bit_a[11] = 2048;
+        bit_a[12] = 4096; bit_a[13] = 8192; bit_a[14] = 16384; bit_a[15] = 32768;
+        let act_m: mask16 = (splat(u32x16, active_mask) & load_unaligned(u32x16, &bit_a[0])) != splat(u32x16, 0);
+        let p_inf: f32x16 = splat(f32x16, 1.0e30);
+        let n_inf: f32x16 = splat(f32x16, -1.0e30);
+        dmin_x = hmin16(select(act_m, dx16, p_inf)); dmax_x = hmax16(select(act_m, dx16, n_inf));
+        dmin_y = hmin16(select(act_m, dy16, p_inf)); dmax_y = hmax16(select(act_m, dy16, n_inf));
+        dmin_z = hmin16(select(act_m, dz16, p_inf)); dmax_z = hmax16(select(act_m, dz16, n_inf));
+        min_tg = hmin16(select(act_m, tg16, p_inf));
+    }
+
+    let same_x: bool = (dmin_x > 1.0e-5) || (dmax_x < -1.0e-5);
+    let same_y: bool = dmin_y > 1.0e-5;
+    let same_z: bool = (dmin_z > 1.0e-5) || (dmax_z < -1.0e-5);
+
+    if @unlikely(!(same_x && same_y && same_z)) {
+        var any_mask: u32 = 0;
+        var h: BvhHit = BvhHit { t: 0.0, idx: -2 };
+        var am: u32 = active_mask;
+        loop {
+            if am == 0 { break; }
+            let k: u64 = cast(ctz(am), u64);
+            am = am & (am - 1);
+            let tgk: f32 = tg_ptr[k];
+            let rdx: f32 = dx_ptr[k];
+            let rdy: f32 = -dy_ptr[k];
+            let rdz: f32 = dz_ptr[k];
+            let px: f32 = fma(rdx, tgk, cx);
+            let pz: f32 = fma(rdz, tgk, cz);
+            bvh16_trace_closest(s, px, 0.002, pz, rdx, rdy, rdz, &h);
+            out.t[k] = h.t;
+            out.idx[k] = h.idx;
+            if h.idx != -2 {
+                any_mask = any_mask | (cast(1, u32) << cast(k, u32));
+            }
+        }
+        return any_mask;
+    }
+
+    let zero16: f32x16 = splat(f32x16, 0.0);
+    let tmin_pkt: f32x16 = splat(f32x16, min_tg + 0.001);
+    let tmin_ray: f32x16 = tg16 + splat(f32x16, 0.001);
+    let inf16: f32x16 = splat(f32x16, 1.0e6);
+
+    var best_t16: f32x16 = inf16;
+    var best_idx16: i32x16 = splat(i32x16, -2);
+    var max_best_t: f32 = 1.0e6;
+
+    let neg_x: bool = dmax_x < 0.0;
+    let neg_y: bool = false; // dy16 > 0 always!
+    let neg_z: bool = dmax_z < 0.0;
+    let inv_x_a: f32 = 1.0 / dmin_x; let inv_x_b: f32 = 1.0 / dmax_x;
+    let inv_y_a: f32 = 1.0 / dmin_y; let inv_y_b: f32 = 1.0 / dmax_y;
+    let inv_z_a: f32 = 1.0 / dmin_z; let inv_z_b: f32 = 1.0 / dmax_z;
+    let inv_lo_x: f32x16 = splat(f32x16, min(inv_x_a, inv_x_b));
+    let inv_hi_x: f32x16 = splat(f32x16, max(inv_x_a, inv_x_b));
+    let inv_lo_y: f32x16 = splat(f32x16, min(inv_y_a, inv_y_b));
+    let inv_hi_y: f32x16 = splat(f32x16, max(inv_y_a, inv_y_b));
+    let inv_lo_z: f32x16 = splat(f32x16, min(inv_z_a, inv_z_b));
+    let inv_hi_z: f32x16 = splat(f32x16, max(inv_z_a, inv_z_b));
+
+    let ox16: f32x16 = splat(f32x16, ox);
+    let oy16: f32x16 = splat(f32x16, oy);
+    let oz16: f32x16 = splat(f32x16, oz);
+
+    var root_tmin: [f32; 16];
+    var root_mask: u32 = aabb16_intersect_packet(
+        &s.root, ox16, oy16, oz16,
+        inv_lo_x, inv_hi_x, neg_x,
+        inv_lo_y, inv_hi_y, neg_y,
+        inv_lo_z, inv_hi_z, neg_z,
+        tmin_pkt, splat(f32x16, max_best_t), &root_tmin[0],
+    );
+
+    if root_mask != 0 {
+        let mx: f32 = (dmin_x + dmax_x) * 0.5;
+        let my: f32 = (dmin_y + dmax_y) * 0.5;
+        let mz: f32 = (dmin_z + dmax_z) * 0.5;
+        let minv: f32 = 1.0 / sqrt(fma(mx, mx, fma(my, my, mz * mz)));
+        let cdx16: f32x16 = splat(f32x16, mx * minv);
+        let cdy16: f32x16 = splat(f32x16, my * minv);
+        let cdz16: f32x16 = splat(f32x16, mz * minv);
+
+        let ex: f32 = dmax_x - dmin_x;
+        let ey: f32 = dmax_y - dmin_y;
+        let ez: f32 = dmax_z - dmin_z;
+        let sin_c: f32 = min(sqrt(fma(ex, ex, fma(ey, ey, ez * ez))) * 0.75 + 0.0002, 0.5);
+        let inv_cos_c: f32 = 1.0 / sqrt(1.0 - sin_c * sin_c);
+        let sec_c16: f32x16 = splat(f32x16, inv_cos_c);
+        let tan_c16: f32x16 = splat(f32x16, sin_c * inv_cos_c);
+
+        let sx: *const f32  = s.sx;
+        let sy: *const f32  = s.sy;
+        let sz: *const f32  = s.sz;
+        let sr: *const f32  = s.sr;
+        let sr2: *const f32 = s.sr2;
+
+        var leaf_tmin: [f32; 16];
+
+        loop {
+            var best_c: u64 = cast(ctz(root_mask), u64);
+            var best_ct: f32 = root_tmin[best_c];
+            var scan_r: u32 = root_mask & (root_mask - 1);
+            if scan_r != 0 {
+                loop {
+                    let cand: u64 = cast(ctz(scan_r), u64);
+                    scan_r = scan_r & (scan_r - 1);
+                    if root_tmin[cand] < best_ct {
+                        best_ct = root_tmin[cand];
+                        best_c = cand;
+                    }
+                    if scan_r == 0 { break; }
+                }
+            }
+            if best_ct >= max_best_t { break; }
+            root_mask = root_mask & ~(cast(1, u32) << cast(best_c, u32));
+
+            var leaf_mask: u32 = aabb16_intersect_packet(
+                ptr_add(s.mid, best_c), ox16, oy16, oz16,
+                inv_lo_x, inv_hi_x, neg_x,
+                inv_lo_y, inv_hi_y, neg_y,
+                inv_lo_z, inv_hi_z, neg_z,
+                tmin_pkt, splat(f32x16, max_best_t), &leaf_tmin[0],
+            );
+
+            loop {
+                if leaf_mask == 0 { break; }
+                var best_lf: u64 = cast(ctz(leaf_mask), u64);
+                var best_lt: f32 = leaf_tmin[best_lf];
+                var scan_l: u32 = leaf_mask & (leaf_mask - 1);
+                if scan_l != 0 {
+                    loop {
+                        let cand: u64 = cast(ctz(scan_l), u64);
+                        scan_l = scan_l & (scan_l - 1);
+                        if leaf_tmin[cand] < best_lt {
+                            best_lt = leaf_tmin[cand];
+                            best_lf = cand;
+                        }
+                        if scan_l == 0 { break; }
+                    }
+                }
+                if best_lt >= max_best_t { break; }
+                leaf_mask = leaf_mask & ~(cast(1, u32) << cast(best_lf, u32));
+
+                let base: u64 = (best_c * 16 + best_lf) * 16;
+                let cox_s: f32x16 = load_aligned(f32x16, ptr_add(sx, base)) - ox16;
+                let coy_s: f32x16 = load_aligned(f32x16, ptr_add(sy, base)) - oy16;
+                let coz_s: f32x16 = load_aligned(f32x16, ptr_add(sz, base)) - oz16;
+                let sr_s: f32x16  = load_aligned(f32x16, ptr_add(sr, base));
+
+                let b_c: f32x16   = fma(cox_s, cdx16, fma(coy_s, cdy16, coz_s * cdz16));
+                let d2_c: f32x16  = fma(cox_s, cox_s, fma(coy_s, coy_s, coz_s * coz_s));
+                let perp2: f32x16 = fma(-b_c, b_c, d2_c);
+                let eff_r: f32x16 = fma(max(b_c, zero16), tan_c16, sr_s * sec_c16);
+                let cone_m: mask16 = ((b_c + sr_s) > tmin_pkt) & ((b_c - sr_s) < splat(f32x16, max_best_t)) & (perp2 <= eff_r * eff_r);
+
+                var cm: u32 = bitmask(cone_m);
+                if cm != 0 {
+                    var hit_in_leaf: bool = false;
+                    loop {
+                        let lane: u64 = cast(ctz(cm), u64);
+                        cm = cm & (cm - 1);
+                        let sid: u64 = base + lane;
+                        let scox: f32 = sx[sid] - ox;
+                        let scoy: f32 = sy[sid] - oy;
+                        let scoz: f32 = sz[sid] - oz;
+                        let neg_scv: f32 = sr2[sid] - fma(scox, scox, fma(scoy, scoy, scoz * scoz));
+
+                        let b16: f32x16 = fma(dx16, splat(f32x16, scox), fma(dy16, splat(f32x16, scoy), dz16 * splat(f32x16, scoz)));
+                        let disc16: f32x16 = fma(b16, b16, splat(f32x16, neg_scv));
+                        let pos16: mask16 = (disc16 >= zero16) & (b16 > tmin_ray);
+                        if @unlikely(any(pos16)) {
+                            let t16: f32x16 = b16 - sqrt(select(pos16, disc16, zero16));
+                            let closer: mask16 = pos16 & (t16 > tmin_ray) & (t16 < best_t16);
+                            if any(closer) {
+                                best_t16 = select(closer, t16, best_t16);
+                                best_idx16 = select(closer, splat(i32x16, cast(sid, i32)), best_idx16);
+                                hit_in_leaf = true;
+                            }
+                        }
+                        if cm == 0 { break; }
+                    }
+                    if hit_in_leaf {
+                        max_best_t = hmax16(best_t16);
+                    }
+                }
+            }
+
+            if root_mask == 0 { break; }
+        }
+    }
+
+    // Store reflection distance relative to ground point: s = t_virt - tg
+    store_aligned(&out.t[0], best_t16 - tg16);
+    store_aligned(&out.idx[0], best_idx16);
+    return bitmask(best_idx16 != splat(i32x16, -2));
+}
+
+// =========================================================================
+// 16-Ray General Coherent Secondary/Refraction Packet BVH16 (Variable Origins!)
+// Accelerates bounce-1 reflections on mirrors/spheres AND refractions exiting glass orbs!
+// =========================================================================
+@inline(always)
+@fastmath
+fn aabb16_intersect_packet_box(
+    box16: *const Aabb16,
+    near_ox16: f32x16, far_ox16: f32x16,
+    near_oy16: f32x16, far_oy16: f32x16,
+    near_oz16: f32x16, far_oz16: f32x16,
+    inv_lo_x: f32x16, inv_hi_x: f32x16, neg_x: bool,
+    inv_lo_y: f32x16, inv_hi_y: f32x16, neg_y: bool,
+    inv_lo_z: f32x16, inv_hi_z: f32x16, neg_z: bool,
+    t_min_v: f32x16, max_best_t_v: f32x16,
+    out_tmin: *f32,
+) -> u32 {
+    let bnx: f32x16 = load_aligned(f32x16, select(neg_x, &box16.max_x[0], &box16.min_x[0])) - near_ox16;
+    let bfx: f32x16 = load_aligned(f32x16, select(neg_x, &box16.min_x[0], &box16.max_x[0])) - far_ox16;
+    let bny: f32x16 = load_aligned(f32x16, select(neg_y, &box16.max_y[0], &box16.min_y[0])) - near_oy16;
+    let bfy: f32x16 = load_aligned(f32x16, select(neg_y, &box16.min_y[0], &box16.max_y[0])) - far_oy16;
+    let bnz: f32x16 = load_aligned(f32x16, select(neg_z, &box16.max_z[0], &box16.min_z[0])) - near_oz16;
+    let bfz: f32x16 = load_aligned(f32x16, select(neg_z, &box16.min_z[0], &box16.max_z[0])) - far_oz16;
+
+    let tmin_x: f32x16 = min(bnx * inv_lo_x, bnx * inv_hi_x);
+    let tmax_x: f32x16 = max(bfx * inv_lo_x, bfx * inv_hi_x);
+    let tmin_y: f32x16 = min(bny * inv_lo_y, bny * inv_hi_y);
+    let tmax_y: f32x16 = max(bfy * inv_lo_y, bfy * inv_hi_y);
+    let tmin_z: f32x16 = min(bnz * inv_lo_z, bnz * inv_hi_z);
+    let tmax_z: f32x16 = max(bfz * inv_lo_z, bfz * inv_hi_z);
+
+    let tmin: f32x16 = max(max(tmin_x, tmin_y), max(tmin_z, t_min_v));
+    let tmax: f32x16 = min(min(tmax_x, tmax_y), min(tmax_z, max_best_t_v));
+    store_unaligned(out_tmin, tmin);
+    return bitmask(tmin <= tmax);
+}
+
+// Trace 16 coherent secondary/refracted rays with variable origins through BVH16!
+// Automatically falls back to exact scalar traversal when rays straddle axis 0 or diverge too wide.
+@inline(never)
+@hot
+@cc(fast)
+@fastmath
+fn bvh16_trace_packet16_general(
+    s: *const BvhScene,
+    ox_ptr: *const f32, oy_ptr: *const f32, oz_ptr: *const f32,
+    dx_ptr: *const f32, dy_ptr: *const f32, dz_ptr: *const f32,
+    out: *PacketHit16,
+) -> u32 {
+    let mm_dx: MinMax = hminmax16_ptr(dx_ptr);
+    let mm_dy: MinMax = hminmax16_ptr(dy_ptr);
+    let mm_dz: MinMax = hminmax16_ptr(dz_ptr);
+    let dmin_x: f32 = mm_dx.lo; let dmax_x: f32 = mm_dx.hi;
+    let dmin_y: f32 = mm_dy.lo; let dmax_y: f32 = mm_dy.hi;
+    let dmin_z: f32 = mm_dz.lo; let dmax_z: f32 = mm_dz.hi;
+
+    let same_x: bool = (dmin_x > 1.0e-4) || (dmax_x < -1.0e-4);
+    let same_y: bool = (dmin_y > 1.0e-4) || (dmax_y < -1.0e-4);
+    let same_z: bool = (dmin_z > 1.0e-4) || (dmax_z < -1.0e-4);
+
+    let ex: f32 = dmax_x - dmin_x;
+    let ey: f32 = dmax_y - dmin_y;
+    let ez: f32 = dmax_z - dmin_z;
+    let diag_d2: f32 = fma(ex, ex, fma(ey, ey, ez * ez));
+
+    // Only use packet path when rays are same-sign AND reasonably coherent (cone < ~25 deg)
+    if !(same_x && same_y && same_z && diag_d2 < 0.30) {
+        var any_mask: u32 = 0;
+        var h: BvhHit = BvhHit { t: 0.0, idx: -2 };
+        var k: u64 = 0;
+        loop {
+            if k >= 16 { break; }
+            bvh16_trace_closest(s, ox_ptr[k], oy_ptr[k], oz_ptr[k], dx_ptr[k], dy_ptr[k], dz_ptr[k], &h);
+            out.t[k] = h.t;
+            out.idx[k] = h.idx;
+            if h.idx != -2 {
+                any_mask = any_mask | (cast(1, u32) << cast(k, u32));
+            }
+            k = k + 1;
+        }
+        return any_mask;
+    }
+
+    let mm_ox: MinMax = hminmax16_ptr(ox_ptr);
+    let mm_oy: MinMax = hminmax16_ptr(oy_ptr);
+    let mm_oz: MinMax = hminmax16_ptr(oz_ptr);
+    let min_ox: f32 = mm_ox.lo; let max_ox: f32 = mm_ox.hi;
+    let min_oy: f32 = mm_oy.lo; let max_oy: f32 = mm_oy.hi;
+    let min_oz: f32 = mm_oz.lo; let max_oz: f32 = mm_oz.hi;
+
+    let ox16: f32x16 = load_unaligned(f32x16, ox_ptr);
+    let oy16: f32x16 = load_unaligned(f32x16, oy_ptr);
+    let oz16: f32x16 = load_unaligned(f32x16, oz_ptr);
+    let dx16: f32x16 = load_unaligned(f32x16, dx_ptr);
+    let dy16: f32x16 = load_unaligned(f32x16, dy_ptr);
+    let dz16: f32x16 = load_unaligned(f32x16, dz_ptr);
+
+    let zero16: f32x16 = splat(f32x16, 0.0);
+    let tmin16: f32x16 = splat(f32x16, 0.001);
+    let inf16: f32x16  = splat(f32x16, 1.0e6);
+
+    var best_t16: f32x16 = inf16;
+    var best_idx16: i32x16 = splat(i32x16, -2);
+    var max_best_t: f32 = 1.0e6;
+    if dmax_y < -1.0e-5 {
+        let tg16: f32x16 = -oy16 / dy16;
+        let g_valid: mask16 = (tg16 > tmin16) & (tg16 < inf16);
+        best_t16 = select(g_valid, tg16, inf16);
+        best_idx16 = select(g_valid, splat(i32x16, -1), splat(i32x16, -2));
+        max_best_t = hmax16(best_t16);
+    }
+
+    let neg_x: bool = dmax_x < 0.0;
+    let neg_y: bool = dmax_y < 0.0;
+    let neg_z: bool = dmax_z < 0.0;
+    let inv_x_a: f32 = 1.0 / dmin_x; let inv_x_b: f32 = 1.0 / dmax_x;
+    let inv_y_a: f32 = 1.0 / dmin_y; let inv_y_b: f32 = 1.0 / dmax_y;
+    let inv_z_a: f32 = 1.0 / dmin_z; let inv_z_b: f32 = 1.0 / dmax_z;
+    let inv_lo_x: f32x16 = splat(f32x16, min(inv_x_a, inv_x_b));
+    let inv_hi_x: f32x16 = splat(f32x16, max(inv_x_a, inv_x_b));
+    let inv_lo_y: f32x16 = splat(f32x16, min(inv_y_a, inv_y_b));
+    let inv_hi_y: f32x16 = splat(f32x16, max(inv_y_a, inv_y_b));
+    let inv_lo_z: f32x16 = splat(f32x16, min(inv_z_a, inv_z_b));
+    let inv_hi_z: f32x16 = splat(f32x16, max(inv_z_a, inv_z_b));
+
+    let near_ox16: f32x16 = splat(f32x16, select(neg_x, min_ox, max_ox));
+    let far_ox16: f32x16  = splat(f32x16, select(neg_x, max_ox, min_ox));
+    let near_oy16: f32x16 = splat(f32x16, select(neg_y, min_oy, max_oy));
+    let far_oy16: f32x16  = splat(f32x16, select(neg_y, max_oy, min_oy));
+    let near_oz16: f32x16 = splat(f32x16, select(neg_z, min_oz, max_oz));
+    let far_oz16: f32x16  = splat(f32x16, select(neg_z, max_oz, min_oz));
+
+    var root_tmin: [f32; 16];
+    var root_mask: u32 = aabb16_intersect_packet_box(
+        &s.root,
+        near_ox16, far_ox16, near_oy16, far_oy16, near_oz16, far_oz16,
+        inv_lo_x, inv_hi_x, neg_x,
+        inv_lo_y, inv_hi_y, neg_y,
+        inv_lo_z, inv_hi_z, neg_z,
+        tmin16, splat(f32x16, max_best_t), &root_tmin[0],
+    );
+
+    if root_mask != 0 {
+        let ocx: f32 = (min_ox + max_ox) * 0.5;
+        let ocy: f32 = (min_oy + max_oy) * 0.5;
+        let ocz: f32 = (min_oz + max_oz) * 0.5;
+        let oex: f32 = max_ox - min_ox;
+        let oey: f32 = max_oy - min_oy;
+        let oez: f32 = max_oz - min_oz;
+        let rad_o16: f32x16 = splat(f32x16, 0.5 * sqrt(fma(oex, oex, fma(oey, oey, oez * oez))) + 0.001);
+        let ocx16: f32x16 = splat(f32x16, ocx);
+        let ocy16: f32x16 = splat(f32x16, ocy);
+        let ocz16: f32x16 = splat(f32x16, ocz);
+
+        let mx: f32 = (dmin_x + dmax_x) * 0.5;
+        let my: f32 = (dmin_y + dmax_y) * 0.5;
+        let mz: f32 = (dmin_z + dmax_z) * 0.5;
+        let minv: f32 = 1.0 / sqrt(fma(mx, mx, fma(my, my, mz * mz)));
+        let cdx16: f32x16 = splat(f32x16, mx * minv);
+        let cdy16: f32x16 = splat(f32x16, my * minv);
+        let cdz16: f32x16 = splat(f32x16, mz * minv);
+
+        let sin_c: f32 = min(sqrt(diag_d2) * 0.75 + 0.0005, 0.65);
+        let inv_cos_c: f32 = 1.0 / sqrt(1.0 - sin_c * sin_c);
+        let sec_c16: f32x16 = splat(f32x16, inv_cos_c);
+        let tan_c16: f32x16 = splat(f32x16, sin_c * inv_cos_c);
+
+        let sx: *const f32  = s.sx;
+        let sy: *const f32  = s.sy;
+        let sz: *const f32  = s.sz;
+        let sr: *const f32  = s.sr;
+        let sr2: *const f32 = s.sr2;
+
+        var leaf_tmin: [f32; 16];
+
+        loop {
+            var best_c: u64 = cast(ctz(root_mask), u64);
+            var best_ct: f32 = root_tmin[best_c];
+            var scan_r: u32 = root_mask & (root_mask - 1);
+            if scan_r != 0 {
+                loop {
+                    let cand: u64 = cast(ctz(scan_r), u64);
+                    scan_r = scan_r & (scan_r - 1);
+                    if root_tmin[cand] < best_ct {
+                        best_ct = root_tmin[cand];
+                        best_c = cand;
+                    }
+                    if scan_r == 0 { break; }
+                }
+            }
+            if best_ct >= max_best_t { break; }
+            root_mask = root_mask & ~(cast(1, u32) << cast(best_c, u32));
+
+            var leaf_mask: u32 = aabb16_intersect_packet_box(
+                ptr_add(s.mid, best_c),
+                near_ox16, far_ox16, near_oy16, far_oy16, near_oz16, far_oz16,
+                inv_lo_x, inv_hi_x, neg_x,
+                inv_lo_y, inv_hi_y, neg_y,
+                inv_lo_z, inv_hi_z, neg_z,
+                tmin16, splat(f32x16, max_best_t), &leaf_tmin[0],
+            );
+
+            loop {
+                if leaf_mask == 0 { break; }
+                var best_lf: u64 = cast(ctz(leaf_mask), u64);
+                var best_lt: f32 = leaf_tmin[best_lf];
+                var scan_l: u32 = leaf_mask & (leaf_mask - 1);
+                if scan_l != 0 {
+                    loop {
+                        let cand: u64 = cast(ctz(scan_l), u64);
+                        scan_l = scan_l & (scan_l - 1);
+                        if leaf_tmin[cand] < best_lt {
+                            best_lt = leaf_tmin[cand];
+                            best_lf = cand;
+                        }
+                        if scan_l == 0 { break; }
+                    }
+                }
+                if best_lt >= max_best_t { break; }
+                leaf_mask = leaf_mask & ~(cast(1, u32) << cast(best_lf, u32));
+
+                let base: u64 = (best_c * 16 + best_lf) * 16;
+                let cox_s: f32x16 = load_aligned(f32x16, ptr_add(sx, base)) - ocx16;
+                let coy_s: f32x16 = load_aligned(f32x16, ptr_add(sy, base)) - ocy16;
+                let coz_s: f32x16 = load_aligned(f32x16, ptr_add(sz, base)) - ocz16;
+                let r_tot: f32x16 = load_aligned(f32x16, ptr_add(sr, base)) + rad_o16;
+
+                let b_c: f32x16   = fma(cox_s, cdx16, fma(coy_s, cdy16, coz_s * cdz16));
+                let d2_c: f32x16  = fma(cox_s, cox_s, fma(coy_s, coy_s, coz_s * coz_s));
+                let perp2: f32x16 = fma(-b_c, b_c, d2_c);
+                let eff_r: f32x16 = fma(max(b_c, zero16), tan_c16, r_tot * sec_c16);
+                let cone_m: mask16 = ((b_c + r_tot) > tmin16) & ((b_c - r_tot) < splat(f32x16, max_best_t)) & (perp2 <= eff_r * eff_r);
+
+                var cm: u32 = bitmask(cone_m);
+                if cm != 0 {
+                    var hit_in_leaf: bool = false;
+                    loop {
+                        let lane: u64 = cast(ctz(cm), u64);
+                        cm = cm & (cm - 1);
+                        let sid: u64 = base + lane;
+
+                        let cox16: f32x16 = splat(f32x16, sx[sid]) - ox16;
+                        let coy16: f32x16 = splat(f32x16, sy[sid]) - oy16;
+                        let coz16: f32x16 = splat(f32x16, sz[sid]) - oz16;
+                        let b16: f32x16   = fma(cox16, dx16, fma(coy16, dy16, coz16 * dz16));
+                        let cv16: f32x16  = fma(cox16, cox16, fma(coy16, coy16, fma(coz16, coz16, splat(f32x16, -sr2[sid]))));
+                        let disc16: f32x16 = fma(b16, b16, -cv16);
+                        let pos16: mask16 = (disc16 >= zero16) & (b16 > zero16);
+                        if @unlikely(any(pos16)) {
+                            let t16: f32x16 = b16 - sqrt(select(pos16, disc16, zero16));
+                            let closer: mask16 = pos16 & (t16 > tmin16) & (t16 < best_t16);
+                            if any(closer) {
+                                best_t16 = select(closer, t16, best_t16);
+                                best_idx16 = select(closer, splat(i32x16, cast(sid, i32)), best_idx16);
+                                hit_in_leaf = true;
+                            }
+                        }
+                        if cm == 0 { break; }
+                    }
+                    if hit_in_leaf {
+                        max_best_t = hmax16(best_t16);
+                    }
+                }
+            }
+
+            if root_mask == 0 { break; }
+        }
+    }
+
+    store_aligned(&out.t[0], best_t16);
+    store_aligned(&out.idx[0], best_idx16);
+    return bitmask(best_idx16 != splat(i32x16, -2));
 }

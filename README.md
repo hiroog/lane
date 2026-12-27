@@ -54,13 +54,13 @@
 | **100% Lane 3Dレイトレーサー（1280×720 4xAA 4反射, 1T）** | 538.68 ms (1.86 FPS) | **57.57 ms** (17.37 FPS) | **9.36x** | 16-Ray Wavefront 512-bit シェーディング＋`sqrt`レスシャドウ（1Tで16T C超え） |
 | **100% Lane 3Dレイトレーサー（同上, 16T 並列, WSL2）** | 76.30 ms (13.11 FPS) | **8.19 ms** (122.07 FPS) | **9.32x** (1T C 比 **65.8x**) | `atomic_add` ロックフリー動的ワークスティーリング（1T/16T ビット完全一致） |
 | **100% Lane 3Dレイトレーサー（同上, 16T, ネイティブ Windows）** | — | **7.61 ms** (131.34 FPS) | 1T: **51.72 ms** (19.33 FPS) | LLVM 23 + `@fastmath` + Win32 `CreateThread`（WSL2 と共通コア・`vcvarsall` 不要で自動リンク） |
-| **100% Lane 4,096球 BVH16 + ガラス屈折（1280×720 6反射, 16T Win）** | — | **17.57 ms** (56.9 FPS, 1xAA) | 4xAA: **68.13 ms** (14.7 FPS) | 3段16-wide AVX-512 `BVH16`（毎フレーム再構築 **0.035 ms**）・Snell屈折/Fresnel/全反射/発光ネオン |
+| **100% Lane 4,096球 BVH16 + ガラス屈折（1280×720 6反射, 16T Win）** | — | **6.54 ms** (**153.0 FPS**, 1xAA) | 4xAA: **24.13 ms** (**41.4 FPS**) | 4×4 16レイパケット BVH16＋コーンカリング＋並列シャドウ＆仮想カメラ床反射＋解析ガラス屈折（動的再構築 **0.035 ms**） |
 
 ### 100% Lane 製 4,096球 BVH16 + クリスタルガラス屈折 リアルタイム 3D レイトレーサー
 
 ![4,096-Sphere BVH16 Crystal Galaxy](examples/bvh_raytracer/render_bvh.png)
 
-> `bin\lane.cmd run examples\bvh_raytracer\realtime_win.lane -l user32 -l gdi32` 一発でリアルタイム 3D ウィンドウが起動（100% Pure Lane・4ファイル構成）。2D XZ Morton ソート + 3段16-wide AVX-512 `BVH16` を **0.035 ms（35 µs）** で動的再構築しつつ、4,096球＋透明ガラス屈折（Snell + Fresnel + Beer-Lambert 吸収）＋クローム鏡面＋発光ネオンを 1280×720・6バウンスで **56.9 FPS（1xAA）** リアルタイム描画します。
+> `bin\lane.cmd run examples\bvh_raytracer\realtime_win.lane -l user32 -l gdi32` 一発でリアルタイム 3D ウィンドウが起動（100% Pure Lane・4ファイル構成）。2D XZ Morton ソート + 3段16-wide AVX-512 `BVH16` を **0.035 ms（35 µs）** で動的再構築しつつ、4×4 16レイパケット BVH16・タイルコーンカリング・並列太陽光シャドウパケット・仮想鏡像カメラ床反射パケット・解析的ガラス弦屈折を組み合わせ、4,096球＋透明ガラス＋クローム鏡面＋発光ネオンを 1280×720・6バウンスで **153.0 FPS（1xAA） / 41.4 FPS（4xAA）** リアルタイム描画します。
 
 ### 100% Lane 製 3D レイトレーサー出力サンプル（1280×720, 4xAA, 64球, 4バウンス反射・影）
 
@@ -134,7 +134,7 @@ fn integrate_x(px: *f32, vx: *const f32, count: u64, dt: f32) -> void {
 - `bin/lane` — CLI エントリポイント
 - `tools/lane_eval.py` — AI 最適化ループ用のビルド・レポート・ベンチマーク評価ツール
 - `examples/` — デモおよび C (`clang -O3`) 比較ベンチマーク集
-  - `examples/bvh_raytracer/` — **100% Lane 4,096球 BVH16 + クリスタルガラス屈折リアルタイム 3D レイトレーサー**（16-wide AVX-512 BVH16 動的再構築 0.035 ms、1280×720 6反射 56.9 FPS）
+  - `examples/bvh_raytracer/` — **100% Lane 4,096球 BVH16 + クリスタルガラス屈折リアルタイム 3D レイトレーサー**（16-wide AVX-512 パケット BVH16 動的再構築 0.035 ms、1280×720 6反射 **153.0 FPS** / 4xAA **41.4 FPS**）
   - `examples/raytracer/` — **100% Lane マルチファイル 3D レイトレーサー**（1280×720 4xAA、16T Win 7.61 ms / 131 FPS、リアルタイム版 133〜480 FPS）
   - `examples/particle_bench/` — 3D SoA パーティクル積分
   - `examples/collision_bench/` — 3D 地面バウンド＋球体衝突物理
