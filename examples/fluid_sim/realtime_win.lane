@@ -1,0 +1,517 @@
+// 100% Pure-Lane v0.6 Realtime Interactive Particle Fluid Simulator (Windows)
+// Build: bin\lane.cmd build examples\fluid_sim\realtime_win.lane -o examples\fluid_sim\fluid_win.exe -l user32 -l gdi32
+// Run realtime window: examples\fluid_sim\fluid_win.exe
+// Run CLI benchmark:   examples\fluid_sim\fluid_win.exe --bench
+import "fluid_scene.lane";
+import "fluid_physics.lane";
+import "fluid_render.lane";
+
+const WM_DESTROY: u32     = 0x0002;
+const WM_QUIT: u32        = 0x0012;
+const WM_KEYDOWN: u32     = 0x0100;
+const WM_MOUSEMOVE: u32   = 0x0200;
+const WM_LBUTTONDOWN: u32 = 0x0201;
+const WM_LBUTTONUP: u32   = 0x0202;
+const WM_RBUTTONDOWN: u32 = 0x0204;
+const WM_RBUTTONUP: u32   = 0x0205;
+const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
+const SRCCOPY: u32        = 0x00CC_0020;
+const INFINITE_MS: u32    = 0xFFFF_FFFF;
+
+struct WNDCLASSEXA {
+    cbSize: u32,
+    style: u32,
+    lpfnWndProc: fn(*u8, u32, u64, i64) -> i64,
+    cbClsExtra: i32,
+    cbWndExtra: i32,
+    hInstance: *u8,
+    hIcon: *u8,
+    hCursor: *u8,
+    hbrBackground: *u8,
+    lpszMenuName: *const u8,
+    lpszClassName: *const u8,
+    hIconSm: *u8,
+}
+
+struct MSG {
+    hwnd: *u8,
+    message: u32,
+    _pad0: u32,
+    wParam: u64,
+    lParam: i64,
+    time: u32,
+    pt_x: i32,
+    pt_y: i32,
+    _pad1: u32,
+}
+
+struct RECT {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+struct BITMAPINFOHEADER {
+    biSize: u32,
+    biWidth: i32,
+    biHeight: i32,
+    biPlanes: u16,
+    biBitCount: u16,
+    biCompression: u32,
+    biSizeImage: u32,
+    biXPelsPerMeter: i32,
+    biYPelsPerMeter: i32,
+    biClrUsed: u32,
+    biClrImportant: u32,
+}
+
+extern "C" fn GetModuleHandleA(name: *const u8) -> *u8;
+extern "C" fn QueryPerformanceCounter(out: *i64) -> i32;
+extern "C" fn QueryPerformanceFrequency(out: *i64) -> i32;
+extern "C" fn GetActiveProcessorCount(group: u16) -> u32;
+extern "C" fn CreateThread(
+    attr: *const u8, stack_size: u64, start: fn(*u8) -> u32, arg: *u8, flags: u32, tid_out: *u32,
+) -> *u8;
+extern "C" fn CreateEventA(attr: *const u8, manual_reset: i32, initial_state: i32, name: *const u8) -> *u8;
+extern "C" fn SetEvent(handle: *u8) -> i32;
+extern "C" fn WaitForSingleObject(handle: *u8, ms: u32) -> u32;
+extern "C" fn CloseHandle(handle: *u8) -> i32;
+
+extern "C" fn LoadCursorA(hInst: *u8, name: *const u8) -> *u8;
+extern "C" fn RegisterClassExA(wc: *const WNDCLASSEXA) -> u16;
+extern "C" fn AdjustWindowRect(rect: *RECT, style: u32, menu: i32) -> i32;
+extern "C" fn CreateWindowExA(
+    ex_style: u32, cls_name: *const u8, title: *const u8, style: u32,
+    x: i32, y: i32, w: i32, h: i32,
+    parent: *u8, menu: *u8, hInst: *u8, param: *u8,
+) -> *u8;
+extern "C" fn ShowWindow(hwnd: *u8, cmd: i32) -> i32;
+extern "C" fn GetDC(hwnd: *u8) -> *u8;
+extern "C" fn ReleaseDC(hwnd: *u8, hdc: *u8) -> i32;
+extern "C" fn PeekMessageA(msg: *MSG, hwnd: *u8, min_f: u32, max_f: u32, remove_f: u32) -> i32;
+extern "C" fn TranslateMessage(msg: *const MSG) -> i32;
+extern "C" fn DispatchMessageA(msg: *const MSG) -> i64;
+extern "C" fn DefWindowProcA(hwnd: *u8, msg: u32, wparam: u64, lparam: i64) -> i64;
+extern "C" fn PostQuitMessage(code: i32) -> void;
+extern "C" fn DestroyWindow(hwnd: *u8) -> i32;
+extern "C" fn SetWindowTextA(hwnd: *u8, text: *const u8) -> i32;
+extern "C" fn GetAsyncKeyState(vk: i32) -> i16;
+extern "C" fn GetClientRect(hwnd: *u8, rect: *RECT) -> i32;
+extern "C" fn StretchDIBits(
+    hdc: *u8, x_dst: i32, y_dst: i32, w_dst: i32, h_dst: i32,
+    x_src: i32, y_src: i32, w_src: i32, h_src: i32,
+    bits: *const u8, bmi: *const BITMAPINFOHEADER, usage: u32, rop: u32,
+) -> i32;
+
+extern "C" fn fopen(path: *const u8, mode: *const u8) -> *u8;
+extern "C" fn fprintf(stream: *u8, fmt: *const u8, ...) -> i32;
+extern "C" fn fwrite(ptr: *const u8, size: u64, nmemb: u64, stream: *u8) -> u64;
+extern "C" fn fclose(stream: *u8) -> i32;
+extern "C" fn snprintf(buf: *u8, n: u64, fmt: *const u8, ...) -> i32;
+extern "C" fn printf(fmt: *const u8, ...) -> i32;
+
+fn wnd_proc(hwnd: *u8, msg: u32, wparam: u64, lparam: i64) -> i64 {
+    if msg == WM_DESTROY {
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcA(hwnd, msg, wparam, lparam);
+}
+
+struct align(64) PoolTask {
+    kind: u32, // 0 = physics, 1 = render
+    counter: *AtomicWorkCounter,
+    phys: *FluidPhysicsJob,
+    rend: *FluidRenderJob,
+    quit_flag: *u32,
+}
+
+struct align(64) WorkerSlot {
+    go_ev: *u8,
+    done_ev: *u8,
+    task: *PoolTask,
+}
+
+fn pool_worker(arg: *u8) -> u32 {
+    let slot: *WorkerSlot = cast(arg, *WorkerSlot);
+    let pt: *PoolTask = slot.task;
+    loop {
+        WaitForSingleObject(slot.go_ev, INFINITE_MS);
+        fence(acquire);
+        if atomic_load(pt.quit_flag, relaxed) != 0 {
+            SetEvent(slot.done_ev);
+            break;
+        }
+        if pt.kind == 0 {
+            fluid_physics_worker(pt.phys);
+        } else {
+            fluid_render_worker(pt.rend);
+        }
+        fence(release);
+        SetEvent(slot.done_ev);
+    }
+    return 0;
+}
+
+fn dispatch_pool(
+    slots: *WorkerSlot, worker_count: u64, pt: *PoolTask, kind: u32,
+) -> void {
+    atomic_store(&pt.counter.next_idx, 0, relaxed);
+    pt.kind = kind;
+    fence(release);
+    var t: u64 = 0;
+    while t < worker_count { SetEvent(slots[t].go_ev); t += 1; }
+    if kind == 0 {
+        fluid_physics_worker(pt.phys);
+    } else {
+        fluid_render_worker(pt.rend);
+    }
+    t = 0;
+    while t < worker_count { WaitForSingleObject(slots[t].done_ev, INFINITE_MS); t += 1; }
+}
+
+fn step_fluid_substep(
+    slots: *WorkerSlot, worker_count: u64, pt: *PoolTask, dt: f32,
+) -> void {
+    let pjob: *FluidPhysicsJob = pt.phys;
+    fluid_predict_16(pjob.sim, dt);
+    fluid_build_grid_and_sort(pjob.sim);
+    pjob.dt = dt;
+    pjob.phase = 0;
+    dispatch_pool(slots, worker_count, pt, 0);
+    pjob.phase = 1;
+    dispatch_pool(slots, worker_count, pt, 0);
+}
+
+fn render_fluid_frame(
+    slots: *WorkerSlot, worker_count: u64, pt: *PoolTask,
+) -> void {
+    let rjob: *FluidRenderJob = pt.rend;
+    rjob.phase = 0; rjob.chunk = 4096;
+    dispatch_pool(slots, worker_count, pt, 1);
+    fluid_splat_metaballs(rjob.sim, rjob.field);
+    rjob.phase = 1; rjob.chunk = 8;
+    dispatch_pool(slots, worker_count, pt, 1);
+}
+
+fn now_sec(inv_freq: f64) -> f64 {
+    var c: i64 = 0;
+    QueryPerformanceCounter(&c);
+    return cast(c, f64) * inv_freq;
+}
+
+fn key_down(vk: i32) -> bool {
+    return (cast(GetAsyncKeyState(vk), i32) & 0x8000) != 0;
+}
+
+fn write_bgra_ppm(path: *const u8, fb: *const u32, width: u64, height: u64) -> void {
+    let fp: *u8 = fopen(path, "wb");
+    if fp == null { return; }
+    fprintf(fp, "P6\n%llu %llu\n255\n", width, height);
+    let n: u64 = width * height;
+    let rgb: *u8 = alloc_aligned64(n * 3);
+    var i: u64 = 0;
+    while i < n {
+        let p: u32 = fb[i];
+        rgb[i * 3]     = cast((p >> 16) & 0xFF, u8);
+        rgb[i * 3 + 1] = cast((p >> 8) & 0xFF, u8);
+        rgb[i * 3 + 2] = cast(p & 0xFF, u8);
+        i += 1;
+    }
+    fwrite(rgb, 1, n * 3, fp);
+    fclose(fp);
+    free_aligned64(rgb);
+}
+
+fn main(argc: i32, argv: **u8) -> i32 {
+    var freq: i64 = 1;
+    QueryPerformanceFrequency(&freq);
+    let inv_freq: f64 = 1.0 / cast(freq, f64);
+
+    let width: u64 = 1280;
+    let height: u64 = 720;
+    let ncpus_raw: u32 = GetActiveProcessorCount(0xFFFF);
+    var threads: u64 = select(ncpus_raw > 1, cast(ncpus_raw, u64), 1);
+    if threads > 32 { threads = 32; }
+    let worker_count: u64 = threads - 1;
+    let bench_mode: bool = argc > 1;
+
+    var sim: FluidSim = fluid_create(32768);
+    fluid_init_scenario(&sim, 20480, 1); // Start with Dual-Color Tidal Clash for dramatic preview!
+    var field: FluidField = fluid_field_create(width, height);
+
+    var counter: AtomicWorkCounter = AtomicWorkCounter { next_idx: 0 };
+    var quit_flag: u32 = 0;
+    var pjob: FluidPhysicsJob = FluidPhysicsJob {
+        counter: &counter,
+        sim: &sim,
+        dt: 0.014,
+        phase: 0,
+        chunk: 256,
+    };
+    var rjob: FluidRenderJob = FluidRenderJob {
+        counter: &counter,
+        sim: &sim,
+        field: &field,
+        phase: 0,
+        chunk: 8,
+    };
+    var ptask: PoolTask = PoolTask {
+        kind: 0,
+        counter: &counter,
+        phys: &pjob,
+        rend: &rjob,
+        quit_flag: &quit_flag,
+    };
+
+    var slots: [WorkerSlot; 32];
+    var thandles: [*u8; 32];
+    var t: u64 = 0;
+    while t < worker_count {
+        slots[t].go_ev = CreateEventA(null, 0, 0, null);
+        slots[t].done_ev = CreateEventA(null, 0, 0, null);
+        slots[t].task = &ptask;
+        thandles[t] = CreateThread(null, 0, pool_worker, cast(&slots[t], *u8), 0, null);
+        t += 1;
+    }
+
+    // --- CLI Benchmark & Splash Snapshot Mode (--bench) ---
+    if bench_mode {
+        // Run 82 frames (164 substeps) right into the peak center-tank dual-color liquid crown splash!
+        var best_phys: f64 = 1.0e30;
+        var best_rend: f64 = 1.0e30;
+        var step: i32 = 0;
+        while step < 82 {
+            let tp0: f64 = now_sec(inv_freq);
+            step_fluid_substep(&slots[0], worker_count, &ptask, 0.012);
+            step_fluid_substep(&slots[0], worker_count, &ptask, 0.012);
+            let dp: f64 = (now_sec(inv_freq) - tp0) * 1000.0;
+            if step >= 15 && dp < best_phys { best_phys = dp; }
+
+            if step >= 70 {
+                let tr0: f64 = now_sec(inv_freq);
+                render_fluid_frame(&slots[0], worker_count, &ptask);
+                let dr: f64 = (now_sec(inv_freq) - tr0) * 1000.0;
+                if step >= 73 && dr < best_rend { best_rend = dr; }
+            }
+            step += 1;
+        }
+
+        let tot_ms: f64 = best_phys + best_rend;
+        printf("Lane v0.6 Particle Fluid Simulator (%llu particles, 2 substeps/frame, %lluT)\n", sim.count, threads);
+        printf("  Physics (Sort+2x DDR) : %6.3f ms\n", best_phys);
+        printf("  Metaball Liquid 720p  : %6.3f ms\n", best_rend);
+        printf("  Total Frame           : %6.3f ms (%6.1f FPS)\n", tot_ms, 1000.0 / tot_ms);
+        write_bgra_ppm("examples/fluid_sim/render_fluid.ppm", field.fb_bgra, width, height);
+
+        atomic_store(&quit_flag, 1, release);
+        t = 0; while t < worker_count { SetEvent(slots[t].go_ev); t += 1; }
+        t = 0; while t < worker_count { WaitForSingleObject(thandles[t], INFINITE_MS); CloseHandle(thandles[t]); CloseHandle(slots[t].go_ev); CloseHandle(slots[t].done_ev); t += 1; }
+        fluid_field_destroy(&field);
+        fluid_destroy(&sim);
+        return 0;
+    }
+
+    // --- Interactive Realtime Win32 Window Mode ---
+    fluid_init_scenario(&sim, 20480, 0); // Start interactively with Giant Ocean Dam Break!
+    let hInst: *u8 = GetModuleHandleA(null);
+    let cls_name: *const u8 = "LaneFluidSimWnd";
+    var wc: WNDCLASSEXA = WNDCLASSEXA {
+        cbSize: cast(sizeof(WNDCLASSEXA), u32),
+        style: 0x23,
+        lpfnWndProc: wnd_proc,
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hInst,
+        hIcon: null,
+        hCursor: LoadCursorA(null, cast(32512, *const u8)),
+        hbrBackground: null,
+        lpszMenuName: null,
+        lpszClassName: cls_name,
+        hIconSm: null,
+    };
+    RegisterClassExA(&wc);
+
+    var rect: RECT = RECT { left: 0, top: 0, right: cast(width, i32), bottom: cast(height, i32) };
+    AdjustWindowRect(&rect, WS_OVERLAPPEDWINDOW, 0);
+    let hwnd: *u8 = CreateWindowExA(
+        0, cls_name, "Lane v0.6 AVX-512 Realtime Fluid Simulator (20,480 Particles)",
+        WS_OVERLAPPEDWINDOW, 80, 60, rect.right - rect.left, rect.bottom - rect.top,
+        null, null, hInst, null,
+    );
+    if hwnd == null {
+        printf("Failed to create Win32 window!\n");
+        return 1;
+    }
+    ShowWindow(hwnd, 5);
+    let hdc: *u8 = GetDC(hwnd);
+
+    var bmi: BITMAPINFOHEADER = BITMAPINFOHEADER {
+        biSize: 40,
+        biWidth: cast(width, i32),
+        biHeight: -cast(height, i32),
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: 0,
+        biSizeImage: 0,
+        biXPelsPerMeter: 0,
+        biYPelsPerMeter: 0,
+        biClrUsed: 0,
+        biClrImportant: 0,
+    };
+
+    var cur_count: u64 = 20480;
+    var cur_scenario: u32 = 0;
+    var paused: bool = false;
+    var zero_g: bool = false;
+    var l_down: bool = false;
+    var r_down: bool = false;
+    var prev_wx: f32 = 80.0;
+    var prev_wy: f32 = 45.0;
+
+    var running: bool = true;
+    var prev_t: f64 = now_sec(inv_freq);
+    var fps_timer: f64 = prev_t;
+    var fps_frames: i32 = 0;
+    var phys_ms_acc: f64 = 0.0;
+    var rend_ms_acc: f64 = 0.0;
+    var title_buf: [u8; 256];
+    var msg: MSG;
+    var cl_rect: RECT;
+
+    printf("Lane v0.6 Realtime Fluid Simulator started (%llu particles, %llu threads)\n", sim.count, threads);
+    printf("Controls: Left-Drag=Stir/Whip, Right-Drag=Vortex Jet, Arrows/WASD=Tilt Gravity, G=Zero-G, M=Scenario(1-4), 1/2/3=12k/20k/32k, Space=Pause, R=Reset, Esc=Quit\n");
+
+    while running {
+        GetClientRect(hwnd, &cl_rect);
+        let cw: i32 = max(cl_rect.right - cl_rect.left, 1);
+        let ch: i32 = max(cl_rect.bottom - cl_rect.top, 1);
+
+        while PeekMessageA(&msg, null, 0, 0, 1) != 0 {
+            if msg.message == WM_QUIT { running = false; break; }
+            if msg.message == WM_KEYDOWN {
+                let vk: u64 = msg.wParam;
+                if vk == 27 { running = false; }
+                else if vk == 32 { paused = !paused; }
+                else if vk == 71 { // 'G' toggle Zero-G
+                    zero_g = !zero_g;
+                    if zero_g { sim.grav_x = 0.0; sim.grav_y = 0.0; }
+                    else { sim.grav_x = 0.0; sim.grav_y = -44.0; }
+                }
+                else if vk == 77 { // 'M' cycle 4 scenarios
+                    cur_scenario = (cur_scenario + 1) % 4;
+                    fluid_init_scenario(&sim, cur_count, cur_scenario);
+                    zero_g = (cur_scenario == 3);
+                }
+                else if vk == 82 { // 'R' reset
+                    fluid_init_scenario(&sim, cur_count, cur_scenario);
+                    zero_g = (cur_scenario == 3);
+                    paused = false;
+                }
+                else if vk == 49 { cur_count = 12288; fluid_init_scenario(&sim, cur_count, cur_scenario); }
+                else if vk == 50 { cur_count = 20480; fluid_init_scenario(&sim, cur_count, cur_scenario); }
+                else if vk == 51 { cur_count = 32768; fluid_init_scenario(&sim, cur_count, cur_scenario); }
+            } else if msg.message == WM_LBUTTONDOWN {
+                l_down = true;
+                let mx: i32 = cast(cast(msg.lParam & 0xFFFF, i16), i32);
+                let my: i32 = cast(cast((msg.lParam >> 16) & 0xFFFF, i16), i32);
+                prev_wx = (cast(mx, f32) / cast(cw, f32)) * WORLD_W;
+                prev_wy = WORLD_H - (cast(my, f32) / cast(ch, f32)) * WORLD_H;
+                sim.tool_x = prev_wx; sim.tool_y = prev_wy;
+                sim.tool_vx = 0.0; sim.tool_vy = 0.0;
+            } else if msg.message == WM_LBUTTONUP {
+                l_down = false;
+            } else if msg.message == WM_RBUTTONDOWN {
+                r_down = true;
+                let mx: i32 = cast(cast(msg.lParam & 0xFFFF, i16), i32);
+                let my: i32 = cast(cast((msg.lParam >> 16) & 0xFFFF, i16), i32);
+                sim.tool_x = (cast(mx, f32) / cast(cw, f32)) * WORLD_W;
+                sim.tool_y = WORLD_H - (cast(my, f32) / cast(ch, f32)) * WORLD_H;
+            } else if msg.message == WM_RBUTTONUP {
+                r_down = false;
+            } else if msg.message == WM_MOUSEMOVE {
+                let mx: i32 = cast(cast(msg.lParam & 0xFFFF, i16), i32);
+                let my: i32 = cast(cast((msg.lParam >> 16) & 0xFFFF, i16), i32);
+                let wx: f32 = (cast(mx, f32) / cast(cw, f32)) * WORLD_W;
+                let wy: f32 = WORLD_H - (cast(my, f32) / cast(ch, f32)) * WORLD_H;
+                sim.tool_vx = min(max((wx - prev_wx) * 42.0, -110.0), 110.0);
+                sim.tool_vy = min(max((wy - prev_wy) * 42.0, -110.0), 110.0);
+                prev_wx = wx; prev_wy = wy;
+                sim.tool_x = wx; sim.tool_y = wy;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageA(&msg);
+        }
+        if !running { break; }
+
+        sim.tool_mode = select(r_down, cast(2, u32), select(l_down, cast(1, u32), cast(0, u32)));
+        sim.tool_rad = select(r_down, 18.0, 13.0);
+
+        // Tilt gravity with WASD / Arrow keys!
+        if !zero_g {
+            var gx: f32 = 0.0;
+            var gy: f32 = -32.0;
+            if key_down(37) || key_down(65) { gx = -36.0; }
+            if key_down(39) || key_down(68) { gx =  36.0; }
+            if key_down(38) || key_down(87) { gy =  32.0; }
+            sim.grav_x = gx;
+            sim.grav_y = gy;
+        }
+
+        let cur_t: f64 = now_sec(inv_freq);
+        prev_t = cur_t;
+
+        // 1. Physics (2 substeps for ultra-crisp incompressibility & splash stability!)
+        let tp0: f64 = now_sec(inv_freq);
+        if !paused {
+            step_fluid_substep(&slots[0], worker_count, &ptask, 0.011);
+            step_fluid_substep(&slots[0], worker_count, &ptask, 0.011);
+        }
+        let tp1: f64 = now_sec(inv_freq);
+
+        // 2. Metaball Liquid Surface Rendering (1280x720)
+        render_fluid_frame(&slots[0], worker_count, &ptask);
+        let tp2: f64 = now_sec(inv_freq);
+
+        phys_ms_acc += (tp1 - tp0) * 1000.0;
+        rend_ms_acc += (tp2 - tp1) * 1000.0;
+
+        StretchDIBits(
+            hdc, 0, 0, cw, ch, 0, 0, cast(width, i32), cast(height, i32),
+            cast(field.fb_bgra, *const u8), &bmi, 0, SRCCOPY,
+        );
+
+        // Decay paddle velocity when mouse held stationary
+        sim.tool_vx *= 0.65;
+        sim.tool_vy *= 0.65;
+
+        fps_frames += 1;
+        let elapsed: f64 = cur_t - fps_timer;
+        if elapsed >= 0.25 {
+            let fps: f64 = cast(fps_frames, f64) / elapsed;
+            let avg_p: f64 = phys_ms_acc / cast(fps_frames, f64);
+            let avg_r: f64 = rend_ms_acc / cast(fps_frames, f64);
+            snprintf(
+                &title_buf[0], 256,
+                "Lane v0.6 Fluid (%llu Particles, Mode %u) | %.1f FPS | Phys %.2fms + Rend %.2fms | %lluT | L-Drag:Stir R-Drag:Vortex M:Mode G:ZeroG 1/2/3:Count",
+                sim.count, cur_scenario + 1, fps, avg_p, avg_r, threads,
+            );
+            SetWindowTextA(hwnd, &title_buf[0]);
+            fps_frames = 0;
+            phys_ms_acc = 0.0;
+            rend_ms_acc = 0.0;
+            fps_timer = cur_t;
+        }
+    }
+
+    atomic_store(&quit_flag, 1, release);
+    t = 0; while t < worker_count { SetEvent(slots[t].go_ev); t += 1; }
+    t = 0; while t < worker_count { WaitForSingleObject(thandles[t], INFINITE_MS); CloseHandle(thandles[t]); CloseHandle(slots[t].go_ev); CloseHandle(slots[t].done_ev); t += 1; }
+
+    ReleaseDC(hwnd, hdc);
+    DestroyWindow(hwnd);
+    fluid_field_destroy(&field);
+    fluid_destroy(&sim);
+    return 0;
+}

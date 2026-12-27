@@ -1,0 +1,298 @@
+// 100% Pure-Lane v0.6 Realtime Particle Fluid Simulator — SoA Buffers & 4 Interactive Scenarios
+// World coordinates: x in [0.0, WORLD_W], y in [0.0, WORLD_H] (y=0 bottom, y=WORLD_H top)
+
+extern "C" fn malloc(size: u64) -> *u8;
+extern "C" fn free(ptr: *u8) -> void;
+extern "C" fn sinf(x: f32) -> f32;
+extern "C" fn cosf(x: f32) -> f32;
+
+const WORLD_W: f32 = 160.0;
+const WORLD_H: f32 = 90.0;
+
+// Interaction radius H = 1.6 -> exact 100 x 57 spatial hash grid (5,700 cells, fits in L1 cache!)
+const FLUID_H: f32     = 1.6;
+const INV_FLUID_H: f32 = 1.0 / FLUID_H;
+const FLUID_H2: f32    = FLUID_H * FLUID_H;
+const GRID_W: u64      = 100;
+const GRID_H: u64      = 57;
+const GRID_CELLS: u64  = GRID_W * GRID_H;
+
+const MAX_OBSTACLES: u64 = 4;
+
+fn alloc_aligned64(bytes: u64) -> *u8 {
+    let raw: *u8 = malloc(bytes + 72);
+    let addr: uptr = cast(raw, uptr) + 8;
+    let aligned_addr: uptr = (addr + 63) & ~cast(63, uptr);
+    let header: *uptr = cast(aligned_addr - 8, *uptr);
+    *header = cast(raw, uptr);
+    return cast(aligned_addr, *u8);
+}
+
+fn free_aligned64(ptr: *u8) -> void {
+    let header: *uptr = cast(cast(ptr, uptr) - 8, *uptr);
+    free(cast(*header, *u8));
+}
+
+struct align(64) FluidSim {
+    // Active SoA particle buffers (64B aligned)
+    px: *f32, py: *f32,
+    ox: *f32, oy: *f32, // previous position for Position-Based velocity update
+    vx: *f32, vy: *f32,
+    cr: *f32, cg: *f32, cb: *f32, // per-particle liquid dye color!
+    // Sorted scratch buffers for O(N) spatial-grid counting sort (contiguous L1 cache access!)
+    s_px: *f32, s_py: *f32,
+    s_ox: *f32, s_oy: *f32,
+    s_vx: *f32, s_vy: *f32,
+    s_cr: *f32, s_cg: *f32, s_cb: *f32,
+    // Output displacement buffers (thread-safe double-density relaxation!)
+    dx: *f32, dy: *f32,
+    // Spatial hash grid metadata
+    p_cell: *u32,
+    cell_count: *u32,
+    cell_start: *u32,
+    cell_end: *u32,
+    // Circular tank obstacles (used in Waterfall / Dam scenarios)
+    obs_x: [f32; 4],
+    obs_y: [f32; 4],
+    obs_r: [f32; 4],
+    obs_count: u64,
+    // Simulation parameters
+    count: u64,
+    capacity: u64,
+    scenario: u32,
+    grav_x: f32,
+    grav_y: f32,
+    // Interactive mouse tool (1 = stir paddle, 2 = vortex/blast jet)
+    tool_mode: u32,
+    tool_x: f32,
+    tool_y: f32,
+    tool_vx: f32,
+    tool_vy: f32,
+    tool_rad: f32,
+}
+
+@inline(always)
+fn xorshift32(state: *u32) -> u32 {
+    var x: u32 = *state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    return x;
+}
+
+@inline(always)
+fn rand01(state: *u32) -> f32 {
+    return cast(xorshift32(state) & 0x00FF_FFFF, f32) * (1.0 / 16777216.0);
+}
+
+fn fluid_create(capacity: u64) -> FluidSim {
+    let fb: u64 = capacity * 4;
+    let gb: u64 = GRID_CELLS * 4;
+    var s: FluidSim;
+    s.px = cast(alloc_aligned64(fb), *f32);
+    s.py = cast(alloc_aligned64(fb), *f32);
+    s.ox = cast(alloc_aligned64(fb), *f32);
+    s.oy = cast(alloc_aligned64(fb), *f32);
+    s.vx = cast(alloc_aligned64(fb), *f32);
+    s.vy = cast(alloc_aligned64(fb), *f32);
+    s.cr = cast(alloc_aligned64(fb), *f32);
+    s.cg = cast(alloc_aligned64(fb), *f32);
+    s.cb = cast(alloc_aligned64(fb), *f32);
+
+    s.s_px = cast(alloc_aligned64(fb), *f32);
+    s.s_py = cast(alloc_aligned64(fb), *f32);
+    s.s_ox = cast(alloc_aligned64(fb), *f32);
+    s.s_oy = cast(alloc_aligned64(fb), *f32);
+    s.s_vx = cast(alloc_aligned64(fb), *f32);
+    s.s_vy = cast(alloc_aligned64(fb), *f32);
+    s.s_cr = cast(alloc_aligned64(fb), *f32);
+    s.s_cg = cast(alloc_aligned64(fb), *f32);
+    s.s_cb = cast(alloc_aligned64(fb), *f32);
+
+    s.dx = cast(alloc_aligned64(fb), *f32);
+    s.dy = cast(alloc_aligned64(fb), *f32);
+
+    s.p_cell     = cast(alloc_aligned64(fb), *u32);
+    s.cell_count = cast(alloc_aligned64(gb), *u32);
+    s.cell_start = cast(alloc_aligned64(gb), *u32);
+    s.cell_end   = cast(alloc_aligned64(gb), *u32);
+
+    s.obs_x = [0.0, 0.0, 0.0, 0.0];
+    s.obs_y = [0.0, 0.0, 0.0, 0.0];
+    s.obs_r = [0.0, 0.0, 0.0, 0.0];
+    s.obs_count = 0;
+
+    s.count = 20480;
+    s.capacity = capacity;
+    s.scenario = 0;
+    s.grav_x = 0.0;
+    s.grav_y = -42.0;
+    s.tool_mode = 0;
+    s.tool_x = 0.0;
+    s.tool_y = 0.0;
+    s.tool_vx = 0.0;
+    s.tool_vy = 0.0;
+    s.tool_rad = 12.0;
+    return s;
+}
+
+fn fluid_destroy(s: *FluidSim) -> void {
+    free_aligned64(cast(s.px, *u8));
+    free_aligned64(cast(s.py, *u8));
+    free_aligned64(cast(s.ox, *u8));
+    free_aligned64(cast(s.oy, *u8));
+    free_aligned64(cast(s.vx, *u8));
+    free_aligned64(cast(s.vy, *u8));
+    free_aligned64(cast(s.cr, *u8));
+    free_aligned64(cast(s.cg, *u8));
+    free_aligned64(cast(s.cb, *u8));
+    free_aligned64(cast(s.s_px, *u8));
+    free_aligned64(cast(s.s_py, *u8));
+    free_aligned64(cast(s.s_ox, *u8));
+    free_aligned64(cast(s.s_oy, *u8));
+    free_aligned64(cast(s.s_vx, *u8));
+    free_aligned64(cast(s.s_vy, *u8));
+    free_aligned64(cast(s.s_cr, *u8));
+    free_aligned64(cast(s.s_cg, *u8));
+    free_aligned64(cast(s.s_cb, *u8));
+    free_aligned64(cast(s.dx, *u8));
+    free_aligned64(cast(s.dy, *u8));
+    free_aligned64(cast(s.p_cell, *u8));
+    free_aligned64(cast(s.cell_count, *u8));
+    free_aligned64(cast(s.cell_start, *u8));
+    free_aligned64(cast(s.cell_end, *u8));
+}
+
+fn spawn_rect_block(
+    s: *FluidSim,
+    start_idx: u64,
+    num: u64,
+    x0: f32, y0: f32,
+    w: f32, h: f32,
+    vx0: f32, vy0: f32,
+    r0: f32, g0: f32, b0: f32,
+    r1: f32, g1: f32, b1: f32,
+    seed: *u32,
+) -> void {
+    if num == 0 { return; }
+    let aspect: f32 = w / max(h, 1.0);
+    let cols_f: f32 = max(sqrt(cast(num, f32) * aspect), 1.0);
+    let cols: u64 = cast(cols_f, u64);
+    let rows: u64 = (num + cols - 1) / cols;
+    let dx: f32 = w / cast(cols, f32);
+    let dy: f32 = h / cast(rows, f32);
+
+    var k: u64 = 0;
+    while k < num {
+        let col: u64 = k % cols;
+        let row: u64 = k / cols;
+        let idx: u64 = start_idx + k;
+        let jx: f32 = (rand01(seed) - 0.5) * dx * 0.45;
+        let jy: f32 = (rand01(seed) - 0.5) * dy * 0.45;
+        let x: f32 = min(max(x0 + (cast(col, f32) + 0.5) * dx + jx, 1.5), WORLD_W - 1.5);
+        let y: f32 = min(max(y0 + (cast(row, f32) + 0.5) * dy + jy, 1.5), WORLD_H - 1.5);
+        s.px[idx] = x; s.py[idx] = y;
+        s.ox[idx] = x; s.oy[idx] = y;
+        s.vx[idx] = vx0; s.vy[idx] = vy0;
+        let t: f32 = cast(row, f32) / max(cast(rows, f32), 1.0);
+        s.cr[idx] = r0 + (r1 - r0) * t;
+        s.cg[idx] = g0 + (g1 - g0) * t;
+        s.cb[idx] = b0 + (b1 - b0) * t;
+        k += 1;
+    }
+}
+
+fn spawn_disk_blob(
+    s: *FluidSim,
+    start_idx: u64,
+    num: u64,
+    cx: f32, cy: f32, rad: f32,
+    vx0: f32, vy0: f32,
+    cr: f32, cg: f32, cb: f32,
+    seed: *u32,
+) -> void {
+    var k: u64 = 0;
+    while k < num {
+        let u: f32 = sqrt(rand01(seed)) * rad;
+        let ang: f32 = rand01(seed) * 6.28318530;
+        let idx: u64 = start_idx + k;
+        let x: f32 = min(max(cx + cosf(ang) * u, 2.0), WORLD_W - 2.0);
+        let y: f32 = min(max(cy + sinf(ang) * u, 2.0), WORLD_H - 2.0);
+        s.px[idx] = x; s.py[idx] = y;
+        s.ox[idx] = x; s.oy[idx] = y;
+        s.vx[idx] = vx0; s.vy[idx] = vy0;
+        let v: f32 = 0.85 + 0.25 * (u / max(rad, 1.0));
+        s.cr[idx] = min(cr * v, 1.0);
+        s.cg[idx] = min(cg * v, 1.0);
+        s.cb[idx] = min(cb * v, 1.0);
+        k += 1;
+    }
+}
+
+fn fluid_init_scenario(s: *FluidSim, count: u64, scenario: u32) -> void {
+    var n: u64 = count;
+    if n > s.capacity { n = s.capacity; }
+    n &= ~cast(15, u64);
+    s.count = n;
+    s.scenario = scenario;
+    s.tool_mode = 0;
+
+    var seed: u32 = 0x2026_1227 + scenario * 4099;
+
+    if scenario == 0 {
+        // Mode 0: Classic Giant Ocean Dam Break + Submerged Reef Bumper!
+        s.grav_x = 0.0; s.grav_y = -32.0;
+        s.obs_count = 1;
+        s.obs_x[0] = 106.0; s.obs_y[0] = 22.0; s.obs_r[0] = 9.5;
+        spawn_rect_block(
+            s, 0, n,
+            2.5, 2.0, 62.0, 68.0,
+            8.0, 0.0,
+            0.03, 0.24, 0.72,
+            0.12, 0.88, 1.00,
+            &seed,
+        );
+    } else if scenario == 1 {
+        // Mode 1: Dual-Color Tidal Clash (Electric Cyan vs Vivid Rose-Magenta!)
+        s.grav_x = 0.0; s.grav_y = -32.0;
+        s.obs_count = 0;
+        let half: u64 = (n / 2) & ~cast(15, u64);
+        spawn_rect_block(
+            s, 0, half,
+            2.5, 2.0, 44.0, 56.0,
+            34.0, 4.0,
+            0.03, 0.44, 0.96,
+            0.16, 0.95, 1.00,
+            &seed,
+        );
+        spawn_rect_block(
+            s, half, n - half,
+            WORLD_W - 46.5, 2.0, 44.0, 56.0,
+            -34.0, 4.0,
+            0.94, 0.10, 0.46,
+            1.00, 0.56, 0.18,
+            &seed,
+        );
+    } else if scenario == 2 {
+        // Mode 2: Triple Rainbow Cascade over 3 Pinball Obstacles!
+        s.grav_x = 0.0; s.grav_y = -34.0;
+        s.obs_count = 3;
+        s.obs_x[0] = 52.0;  s.obs_y[0] = 44.0; s.obs_r[0] = 8.5;
+        s.obs_x[1] = 108.0; s.obs_y[1] = 44.0; s.obs_r[1] = 8.5;
+        s.obs_x[2] = 80.0;  s.obs_y[2] = 22.0; s.obs_r[2] = 10.0;
+        let n1: u64 = (n / 3) & ~cast(15, u64);
+        let n2: u64 = (n / 3) & ~cast(15, u64);
+        let n3: u64 = n - n1 - n2;
+        spawn_rect_block(s, 0, n1, 20.0, 56.0, 30.0, 28.0, 4.0, -4.0, 0.08, 0.72, 0.98, 0.30, 0.98, 0.90, &seed);
+        spawn_rect_block(s, n1, n2, 65.0, 58.0, 30.0, 28.0, 0.0, -6.0, 0.98, 0.66, 0.12, 1.00, 0.92, 0.36, &seed);
+        spawn_rect_block(s, n1 + n2, n3, 110.0, 56.0, 30.0, 28.0, -4.0, -4.0, 0.86, 0.18, 0.88, 1.00, 0.42, 0.72, &seed);
+    } else {
+        // Mode 3: Zero-G Floating Liquid Planetoids Collision (Surface Tension Fusion!)
+        s.grav_x = 0.0; s.grav_y = 0.0;
+        s.obs_count = 0;
+        let half: u64 = (n / 2) & ~cast(15, u64);
+        spawn_disk_blob(s, 0, half, 48.0, 48.0, 21.0, 18.0, -2.5, 0.10, 0.78, 1.00, &seed);
+        spawn_disk_blob(s, half, n - half, 112.0, 42.0, 21.0, -18.0, 2.5, 1.00, 0.32, 0.56, &seed);
+    }
+}

@@ -57,6 +57,13 @@
 | **100% Lane 4,096球 BVH16 + ガラス屈折（1280×720 6反射, 16T Win）** | — | **6.54 ms** (**153.0 FPS**, 1xAA) | 4xAA: **24.13 ms** (**41.4 FPS**) | 4×4 16レイパケット BVH16＋コーンカリング＋並列シャドウ＆仮想カメラ床反射＋解析ガラス屈折（動的再構築 **0.035 ms**） |
 | **100% Lane 3D N-Body 銀河衝突（16,384星・厳密 $O(N^2)$・16T Win）** | — | **2.82 ms** (**354.4 FPS**) | 物理 **2.37 ms** (**113.1 Gpairs/s**) | v0.6 `rsqrt_approx`（1命令 `vrsqrt14ps`）+ `32×2` AVX-512（換算 **2.26 TFLOP/s**）＋16T HDR Bloom & ACES |
 | **100% Lane リアルタイム・パストレーサー（1280×720 7反射 GI, 16T Win）** | — | **18.67 ms** (**53.6 FPS**, 1spp+Denoise) | 128 spp 収束 **1.92 秒** | 1-ZMM 16球交差＋NEE 面光源サンプリング＋16-wide G-Buffer エッジ保持 À-Trous デノイザ（**60.5M パス/秒**） |
+| **100% Lane リアルタイム粒子流体シミュレータ（20,480粒子・720p, 16T Win）** | — | **3.70 ms** (**270.3 FPS**) | 物理 **1.47 ms** + 描画 **2.23 ms** | O(N) 空間ハッシュ連続ソート＋2サブステップ DDR 流体物理＋表面張力＋染料混合＋720p メタボール透明液体シェーダー |
+
+### 100% Lane v0.6 製 リアルタイム粒子流体シミュレータ（20,480〜32,768粒子・表面張力・染料混合・270 FPS）
+
+![Realtime Particle Fluid Simulator](examples/fluid_sim/render_fluid.png)
+
+> `bin\lane.cmd run examples\fluid_sim\realtime_win.lane -l user32 -l gdi32` 一発で起動（100% Pure Lane v0.6・4ファイル構成）。GPU なしで **20,480 粒子・毎フレーム 2 サブステップ** の O(N) 空間ハッシュ連続ソート＋Clavet Double-Density Relaxation（非圧縮性＋表面張力＋XSPH粘性＋リアルタイム染料混合）を **1.47 ms** で解き、1280×720 の滑らかなメタボール透明液体シェーダー（法線メニスカス・ウェットスペキュラ・フレネルリム・Beer-Lambert 吸収・白波フォーム）を **2.23 ms**、合計 **3.70 ms（270.3 FPS）** で描画。左ドラッグでかき混ぜ、右ドラッグで渦ジェット、WASD/矢印で重力傾け、4シナリオ（ダム決壊／2色津波衝突／3色滝ピンボール／無重力液滴融合）をリアルタイム操作できます。
 
 ### 100% Lane v0.6 製 リアルタイム・モンテカルロ・パストレーサー（本物の GI・色移り・ソフトシャドウ・集光・DOF）
 
@@ -97,6 +104,7 @@ bin\lane.cmd run examples\raytracer\realtime_win.lane -l user32 -l gdi32        
 bin\lane.cmd run examples\bvh_raytracer\realtime_win.lane -l user32 -l gdi32    # 4,096球 BVH16 + クリスタルガラス屈折 リアルタイムウィンドウ
 bin\lane.cmd run examples\galaxy_sim\realtime_win.lane -l user32 -l gdi32       # 3D 銀河衝突 N-Body（16,384星・113 Gpairs/s・354 FPS）
 bin\lane.cmd run examples\pathtracer\realtime_win.lane -l user32 -l gdi32       # リアルタイム・パストレーサー（GI/色移り/集光/デノイザ・53.6 FPS）
+bin\lane.cmd run examples\fluid_sim\realtime_win.lane -l user32 -l gdi32        # リアルタイム粒子流体シミュレータ（20,480粒子・メタボール液体・270 FPS）
 python tools\lane_eval.py examples\bvh_raytracer\realtime_win.lane -l user32 -l gdi32 --top 8 --max-spills bvh16_trace_shadow=0 -- --bench
 python -m unittest discover -s tests -v                                         # 全 28 テスト PASS（v0.6 / ARM64 / Wasm / lane_eval 含む）
 ```
@@ -151,6 +159,7 @@ fn integrate_x(px: *f32, vx: *const f32, count: u64, dt: f32) -> void {
 - `bin/lane` — CLI エントリポイント
 - `tools/lane_eval.py` — AI 最適化ループ用のクロスプラットフォーム評価ハーネス（Windows/POSIX対応・Pure-Lane & Cハーネス両対応・ベースライン差分比較・PPM/スピル回帰ガード・アセンブリ表示・JSONL実験ログ）
 - `examples/` — デモおよび C (`clang -O3`) 比較ベンチマーク集
+  - `examples/fluid_sim/` — **100% Lane v0.6 リアルタイム粒子流体シミュレータ**（20,480〜32,768粒子・O(N) 空間ハッシュソート＋2サブステップ DDR 流体物理 1.47 ms＋1280×720 メタボール透明液体シェーダー 2.23 ms＝**270.3 FPS**・左かき混ぜ／右渦ジェット／4シナリオ）
   - `examples/pathtracer/` — **100% Lane v0.6 リアルタイム・モンテカルロ・パストレーサー**（コーネルギャラリー GI・色移り・ガラス集光・NEE・16-wide G-Buffer エッジ保持デノイザ **53.6 FPS**・128 spp 1.92 秒収束）
   - `examples/galaxy_sim/` — **100% Lane 3D 銀河衝突 N-Body シミュレーション**（16,384〜32,768星・厳密 $O(N^2)$ 重力 **113 Gpairs/s / 354 FPS**・HDR グロー＋ACES トーンマップ・右ドラッグでブラックホール操作）
   - `examples/bvh_raytracer/` — **100% Lane 4,096球 BVH16 + クリスタルガラス屈折リアルタイム 3D レイトレーサー**（16-wide AVX-512 パケット BVH16 動的再構築 0.035 ms、1280×720 6反射 **153.0 FPS** / 4xAA **41.4 FPS**）
