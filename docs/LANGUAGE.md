@@ -1,4 +1,4 @@
-# Lane v0.8 言語リファレンス
+# Lane v0.9 言語リファレンス
 
 人間とAIエージェントの双方が短時間で正確に Lane コードを書けるようにまとめた仕様リファレンスです。
 
@@ -34,12 +34,12 @@ fn step(p: *Particle, dt: f32) -> void { ... }
 ### 2.1 スカラー型
 - 符号付き整数: `i8`, `i16`, `i32`, `i64`
 - 符号なし整数: `u8`, `u16`, `u32`, `u64`, `uptr`（ポインタ幅・64bit）
-- 浮動小数点: `f32`, `f64`
+- 浮動小数点: `f16`（半精度 IEEE-754 binary16・v0.9）, `f32`, `f64`
 - 論理・空: `bool`（メモリ上 1バイト）, `void`
 
 ### 2.2 ポータブル SIMD ベクトル型 & マスク型
-- 浮動小数ベクトル: `f32x4`, `f32x8`, `f32x16`, `f64x2`, `f64x4`, `f64x8`
-- 整数ベクトル: `i32x4`, `i32x8`, `i32x16`, `u32x4`, `u32x8`, `u32x16`, `u8x16`, `u8x32`, `u8x64`
+- 浮動小数ベクトル: `f16x4`, `f16x8`, `f16x16`, `f16x32`（AVX-512 FP16 対応・v0.9）, `f32x4`, `f32x8`, `f32x16`, `f64x2`, `f64x4`, `f64x8`
+- 整数ベクトル: `i32x4`, `i32x8`, `i32x16`, `i64x2`, `i64x4`, `i64x8`, `u32x4`, `u32x8`, `u32x16`, `u64x2`, `u64x4`, `u64x8`, `u8x16`, `u8x32`, `u8x64`
 - マスク型: `mask2`, `mask4`, `mask8`, `mask16`, `mask32`, `mask64`
   - ベクトル同士の比較（`<`, `<=`, `>`, `>=`, `==`, `!=`）は対応レーン長の `maskN` を返します。
   - マスク同士は `&`, `|`, `^`, `!`（または `~`）で論理演算できます。
@@ -140,6 +140,7 @@ musttail return table[next_op](ip, table, acc);
 | `@hot` / `@cold` | 命令キャッシュ配置の最適化（`.text.hot` / `.text.unlikely`） |
 | `@cc(c)` / `@cc(fast)` | 呼び出し規約の指定（デフォルトは `c`） |
 | `@fastmath` / `@fastmath(approx)` | 関数単位で高速浮動小数点最適化を明示許可（`@fastmath` は NR 1回精度の `vrsqrt14ps`/`vrcp14ps`、`@fastmath(approx)` は 1 命令ハードウェア近似）。デフォルトは厳密 IEEE-754 |
+| `@export`（v0.9） | 共有ライブラリ（`--emit-shared`）向けにシンボルをエクスポート（Windows では `dllexport`、POSIX では `dso_local`）。Python `ctypes` や C/Rust から直接呼び出し可能 |
 
 ---
 
@@ -162,6 +163,8 @@ musttail return table[next_op](ip, table, acc);
 - `store_aligned(ptr, val)` / `store_unaligned(ptr, val)`
 - `store_nt(ptr, val)` — Non-temporal 書き込み（キャッシュ非汚染）
 - `compress_store(ptr, vec, mask)` — マスクが真のレーンだけを先頭から隙間なく詰めて書き出す（AVX-512 では 1 命令 `vpcompressd` / `vcompressps` へ直結、非 AVX-512 でもポータブル動作）
+- `gather(VecType, base_ptr, idx_vec, mask, passthru) -> VecType`（v0.9） — マスク付きインデックス集約ロード（AVX-512 `vgatherdps` へ直結）
+- `scatter(base_ptr, idx_vec, val_vec, mask) -> void`（v0.9） — マスク付きインデックス分散ストア（AVX-512 `vscatterdps` へ直結）
 - `ptr_add(ptr, offset)` — 要素単位のポインタ加算
 - `prefetch_r(ptr, locality)` / `prefetch_w(ptr, locality)`（`locality` は `0..3`）
 
@@ -179,8 +182,9 @@ musttail return table[next_op](ip, table, acc);
 - `cast(expr, TargetType)` — 明示的な値変換（スカラーおよび同レーン長の SIMD ベクトル間変換 `f32x16 <-> i32x16` 等に対応）
 - `bitcast(expr, TargetType)` — 同一サイズ型のビット再解釈
 - `sizeof(Type)` / `alignof(Type)` / `offsetof(StructType, field)` — コンパイル時定数
-- `ctz(int)` — 末尾ゼロビット数（`tzcnt`）
+- `ctz(int)` / `clz(int)`（v0.9） — 末尾 / 先頭ゼロビット数（`tzcnt` / `lzcnt`）
 - `popcnt(int)` — 立っているビット数（`popcnt`）
+- `bswap(int)` / `bitreverse(int)` / `rotl(int, shift)` / `rotr(int, shift)`（v0.9） — バイトスワップ・ビット反転・ビット回転（1 命令 LLVM 組み込み直結）
 - `assume(bool)` / `unreachable()` — AIが保証する不変条件・到達不能の通知
 
 ---
@@ -189,7 +193,7 @@ musttail return table[next_op](ip, table, acc);
 
 ```bash
 lane check <file.lane> [--report=json] [--check-alias] [--target=TRIPLE] [--error-format=text|json]
-lane build <file.lane> [-o OUT] [--emit-ir | --emit-asm | --emit-obj]
+lane build <file.lane> [-o OUT] [--emit-ir | --emit-asm | --emit-obj | --emit-shared]
                        [--opt=O0|O1|O2|O3] [--march=native] [--target=TRIPLE]
                        [--allow-backend-loop-opt] [--check-alias]
                        [--error-format=text|json]

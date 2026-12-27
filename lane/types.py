@@ -76,9 +76,11 @@ class IntType(LaneType):
 
 @dataclass(frozen=True)
 class FloatType(LaneType):
-    bits: int  # 32 or 64
+    bits: int  # 16, 32, or 64
 
     def llvm_ir(self) -> str:
+        if self.bits == 16:
+            return "half"
         return "float" if self.bits == 32 else "double"
 
     def size(self) -> int:
@@ -416,9 +418,14 @@ U16 = IntType(16, False)
 U32 = IntType(32, False)
 U64 = IntType(64, False)
 UPTR = IntType(64, False, is_uptr=True)
+F16 = FloatType(16)
 F32 = FloatType(32)
 F64 = FloatType(64)
 
+F16X4 = VecType(F16, 4)
+F16X8 = VecType(F16, 8)
+F16X16 = VecType(F16, 16)
+F16X32 = VecType(F16, 32)
 F32X4 = VecType(F32, 4)
 F32X8 = VecType(F32, 8)
 F32X16 = VecType(F32, 16)
@@ -428,9 +435,15 @@ F64X8 = VecType(F64, 8)
 I32X4 = VecType(I32, 4)
 I32X8 = VecType(I32, 8)
 I32X16 = VecType(I32, 16)
+I64X2 = VecType(I64, 2)
+I64X4 = VecType(I64, 4)
+I64X8 = VecType(I64, 8)
 U32X4 = VecType(U32, 4)
 U32X8 = VecType(U32, 8)
 U32X16 = VecType(U32, 16)
+U64X2 = VecType(U64, 2)
+U64X4 = VecType(U64, 4)
+U64X8 = VecType(U64, 8)
 U8X16 = VecType(U8, 16)
 U8X32 = VecType(U8, 32)
 U8X64 = VecType(U8, 64)
@@ -454,8 +467,13 @@ PRIMITIVE_TYPES: dict[str, LaneType] = {
     "u32": U32,
     "u64": U64,
     "uptr": UPTR,
+    "f16": F16,
     "f32": F32,
     "f64": F64,
+    "f16x4": F16X4,
+    "f16x8": F16X8,
+    "f16x16": F16X16,
+    "f16x32": F16X32,
     "f32x4": F32X4,
     "f32x8": F32X8,
     "f32x16": F32X16,
@@ -465,9 +483,15 @@ PRIMITIVE_TYPES: dict[str, LaneType] = {
     "i32x4": I32X4,
     "i32x8": I32X8,
     "i32x16": I32X16,
+    "i64x2": I64X2,
+    "i64x4": I64X4,
+    "i64x8": I64X8,
     "u32x4": U32X4,
     "u32x8": U32X8,
     "u32x16": U32X16,
+    "u64x2": U64X2,
+    "u64x4": U64X4,
+    "u64x8": U64X8,
     "u8x16": U8X16,
     "u8x32": U8X32,
     "u8x64": U8X64,

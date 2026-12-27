@@ -1,6 +1,6 @@
 # Lane
 
-**Lane** は、**「AIがコードを書いて直接最適化する」ことを前提に設計された、Cライク・CPU非依存の性能特化プログラミング言語**です（現在 v0.8 プロトタイプ）。
+**Lane** は、**「AIがコードを書いて直接最適化する」ことを前提に設計された、Cライク・CPU非依存の性能特化プログラミング言語**です（現在 v0.9 プロトタイプ）。
 
 > **基本思想**: コンパイラの自動最適化よりも、今後のAIの能力向上のほうが速い。
 > コンパイラが複雑な解析や勝手な変形（自動ベクトル化・自動展開・UB前提の最適化）でAIの意図を邪魔するのではなく、**言語仕様を極限までシンプルかつ明示的にし、コンパイラは「忠実な変換器＋AI向けフィードバック器」に徹する**。
@@ -106,7 +106,7 @@ bin\lane.cmd run examples\galaxy_sim\realtime_win.lane -l user32 -l gdi32       
 bin\lane.cmd run examples\pathtracer\realtime_win.lane -l user32 -l gdi32       # リアルタイム・パストレーサー（GI/色移り/集光/デノイザ・53.6 FPS）
 bin\lane.cmd run examples\fluid_sim\realtime_win.lane -l user32 -l gdi32        # リアルタイム粒子流体シミュレータ（20,480粒子・メタボール液体・270 FPS）
 python tools\lane_eval.py examples\bvh_raytracer\realtime_win.lane -l user32 -l gdi32 --top 8 --max-spills bvh16_trace_shadow=0 -- --bench
-python -m unittest discover -s tests -v                                         # 全 34 テスト PASS（v0.8 enum/std/@cfg・v0.7 診断/alias v2/ループ解析・ARM64/Wasm 含む）
+python -m unittest discover -s tests -v                                         # 全 38 テスト PASS（v0.9 f16x32/gather/scatter/DLL・v0.8 std/enum・v0.7 診断/alias v2・ARM64/Wasm 含む）
 ```
 
 ```bash
@@ -154,7 +154,7 @@ fn integrate_x(px: *f32, vx: *const f32, count: u64, dt: f32) -> void {
 ## ドキュメント・ディレクトリ構成
 
 - [DESIGN.md](DESIGN.md) — 設計思想・決定事項・ロードマップメモ
-- [docs/LANGUAGE.md](docs/LANGUAGE.md) — **Lane v0.8 言語リファレンス**（`enum`・文字リテラル・`@cfg`・`std/`・`const`・`union`・`0x`/`0b`/`null`・配列/SIMDリテラル・`hsum`/`hmin`/`hmax`/`extract`/`insert`・`rsqrt_approx`/`rcp_approx`・`compress_store`・`@fastmath`・Atomic/Fence・リッチ診断/`--error-format=json`・`--check-alias` v2・ループ単位 JSON レポート仕様）
+- [docs/LANGUAGE.md](docs/LANGUAGE.md) — **Lane v0.9 言語リファレンス**（`f16`/`f16x32`・`gather`/`scatter`・`clz`/`bswap`/`bitreverse`/`rotl`/`rotr`・`@export`/`--emit-shared`・`enum`・文字リテラル・`@cfg`・`std/`・`const`・`union`・`rsqrt_approx`・`compress_store`・`@fastmath`・Atomic/Fence・リッチ診断・`--check-alias` v2・ループ単位 JSON レポート仕様）
 - `lane/` — コンパイラ本体（Python フロントエンド → LLVM IR → `clang` ネイティブ化・x86_64 / ARM64 / Wasm 対応）
 - `std/` — クロスプラットフォーム最小標準モジュール（`mem` [Arena/ByteBuf/Aligned64]・`io`・`time`・`rand`・`thread` [Win32/POSIX 永続マルチコア ThreadPool]）
 - `bin/lane` — CLI エントリポイント

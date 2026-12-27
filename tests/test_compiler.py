@@ -1554,7 +1554,7 @@ fn main() -> i32 {
                 check=True,
             )
             rep = json.loads(rep_proc.stdout)
-            self.assertEqual(rep["compiler"], "lane 0.8.0")
+            self.assertTrue(rep["compiler"].startswith("lane 0."))
             fn_m = [f for f in rep["functions"] if f["name"] == "saxpy16"][0]
             cg = fn_m["codegen"]
             self.assertGreaterEqual(cg["loop_count"], 1)
@@ -1670,7 +1670,7 @@ fn main() -> i32 {
 
             chk = self._run_lane("check", "--report=json", str(src_path), check=True)
             rep = json.loads(chk.stdout)
-            self.assertEqual(rep["compiler"], "lane 0.8.0")
+            self.assertTrue(rep["compiler"].startswith("lane 0."))
             enum_names = {e["name"]: e for e in rep["enums"]}
             self.assertIn("TokenKind", enum_names)
             self.assertEqual(enum_names["TokenKind"]["size_bytes"], 2)
@@ -1785,6 +1785,248 @@ fn main() -> i32 {{
             # Run WITH --check-alias to verify all std modules are alias-clean too!
             proc = self._run_lane("run", "--check-alias", str(src_path))
             self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+
+    def test_v09_f16_and_f16x32_avx512_fp16_execution_and_asm(self) -> None:
+        src = """
+@fastmath
+@inline(never)
+fn fma_f16x32(a: *const f16, b: *const f16, c: *f16) -> void {
+    let va: f16x32 = load_unaligned(f16x32, a);
+    let vb: f16x32 = load_unaligned(f16x32, b);
+    let vc: f16x32 = load_unaligned(f16x32, c);
+    store_unaligned(c, fma(va, vb, vc));
+}
+
+@inline(never)
+fn widen_and_sum(src: *const f16) -> f32 {
+    let h: f16x16 = load_unaligned(f16x16, src);
+    let f: f32x16 = cast(h, f32x16);
+    return hsum(f);
+}
+
+fn main() -> i32 {
+    if sizeof(f16) != 2 { return 1; }
+    if sizeof(f16x32) != 64 { return 2; }
+    let s1: f16 = 1.5;
+    let s2: f16 = 2.0;
+    let s3: f16 = s1 * s2 + 0.5;
+    if abs(cast(s3, f32) - 3.5) > 1.0e-3 { return 3; }
+
+    var a: [f16; 32];
+    var b: [f16; 32];
+    var c: [f16; 32];
+    var i: u64 = 0;
+    while i < 32 {
+        a[i] = cast(cast(i + 1, f32) * 0.5, f16);
+        b[i] = 2.0;
+        c[i] = 1.0;
+        i += 1;
+    }
+    fma_f16x32(&a[0], &b[0], &c[0]);
+    i = 0;
+    while i < 32 {
+        let got: f32 = cast(c[i], f32);
+        let exp: f32 = cast(i + 1, f32) + 1.0;
+        if abs(got - exp) > 1.0e-2 { return 4; }
+        i += 1;
+    }
+    // Sum of c[0..15] = 2 + 3 + ... + 17 = 152
+    let wsum: f32 = widen_and_sum(&c[0]);
+    if abs(wsum - 152.0) > 1.0e-2 { return 5; }
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            src_path = Path(td) / "fp16.lane"
+            asm_path = Path(td) / "fp16.s"
+            src_path.write_text(src, encoding="utf-8")
+
+            # 1. End-to-end execution
+            proc = self._run_lane("run", str(src_path))
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+
+            # 2. Verify hardware AVX-512 FP16 instructions on sapphirerapids (supported by Clang 18/19/23)
+            rep_proc = self._run_lane(
+                "build",
+                str(src_path),
+                "--emit-asm",
+                "--march=sapphirerapids",
+                "-o",
+                str(asm_path),
+                "--report=json",
+                check=True,
+            )
+            asm_text = asm_path.read_text(encoding="utf-8")
+            self.assertIn("vfmadd", asm_text)
+            self.assertIn("ph", asm_text)
+            self.assertIn("vcvtph2ps", asm_text)
+            rep = json.loads(rep_proc.stdout)
+            self.assertEqual(rep["compiler"], "lane 0.9.0")
+            fn_m = [f for f in rep["functions"] if f["name"] == "fma_f16x32"][0]
+            self.assertGreaterEqual(fn_m["codegen"]["fma_instruction_count"], 1)
+
+    def test_v09_gather_scatter_execution_and_avx512_asm(self) -> None:
+        src = """
+@inline(never)
+fn gather_scatter_16(
+    src: *const f32,
+    dst: *f32,
+    idx_in: *const i32,
+    idx_out: *const i32,
+) -> f32 {
+    let gi: i32x16 = load_unaligned(i32x16, idx_in);
+    let si: i32x16 = load_unaligned(i32x16, idx_out);
+    let m: mask16 = gi >= splat(i32x16, 0);
+    let fallback: f32x16 = splat(f32x16, -1.0);
+    let vals: f32x16 = gather(f32x16, src, gi, m, fallback);
+    let doubled: f32x16 = vals * splat(f32x16, 2.0);
+    scatter(dst, si, doubled, m);
+    return hsum(vals);
+}
+
+fn main() -> i32 {
+    var src: [f32; 32];
+    var dst: [f32; 32];
+    var idx_in: [i32; 16];
+    var idx_out: [i32; 16];
+    var i: u64 = 0;
+    while i < 32 {
+        src[i] = cast(i + 1, f32);
+        dst[i] = 999.0;
+        i += 1;
+    }
+    i = 0;
+    while i < 16 {
+        // Mask out odd lanes via negative index (-1)
+        if (i & 1) == 0 {
+            idx_in[i] = cast(i * 2, i32);
+            idx_out[i] = cast(31 - i * 2, i32);
+        } else {
+            idx_in[i] = -1;
+            idx_out[i] = 0;
+        }
+        i += 1;
+    }
+    let s: f32 = gather_scatter_16(&src[0], &dst[0], &idx_in[0], &idx_out[0]);
+    // 8 active lanes read src[0,4,8,12,16,20,24,28] = 1+5+9+13+17+21+25+29 = 120; 8 masked lanes = -8 -> 112
+    if abs(s - 112.0) > 1.0e-4 { return 1; }
+    // Masked-off index 0 must stay 999.0!
+    if abs(dst[0] - 999.0) > 1.0e-4 { return 2; }
+    // Active lane 0 wrote src[0]*2 = 2.0 into dst[31]
+    if abs(dst[31] - 2.0) > 1.0e-4 { return 3; }
+    // Active lane 14 wrote src[28]*2 = 58.0 into dst[3]
+    if abs(dst[3] - 58.0) > 1.0e-4 { return 4; }
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            src_path = Path(td) / "gs16.lane"
+            asm_path = Path(td) / "gs16.s"
+            src_path.write_text(src, encoding="utf-8")
+
+            proc = self._run_lane("run", str(src_path))
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+
+            self._run_lane(
+                "build",
+                str(src_path),
+                "--emit-asm",
+                "--march=znver4",
+                "-o",
+                str(asm_path),
+                check=True,
+            )
+            asm_text = asm_path.read_text(encoding="utf-8")
+            self.assertIn("vgatherdps", asm_text)
+            self.assertIn("vscatterdps", asm_text)
+
+    def test_v09_bit_ops_clz_bswap_bitreverse_rotl_rotr(self) -> None:
+        src = """
+fn main() -> i32 {
+    let a: u32 = 0x0010_0000;
+    if clz(a) != 11 { return 1; }
+    if clz(cast(0, u32)) != 32 { return 2; }
+
+    let b16: u16 = 0x1234;
+    if bswap(b16) != 0x3412 { return 3; }
+    let b32: u32 = 0x1234_5678;
+    if bswap(b32) != 0x7856_3412 { return 4; }
+    let b64: u64 = 0x0102_0304_0506_0708;
+    if bswap(b64) != 0x0807_0605_0403_0201 { return 5; }
+
+    let br: u8 = bitreverse(cast(0b1011_0000, u8));
+    if br != 0b0000_1101 { return 6; }
+
+    let r1: u32 = rotl(cast(0x8000_0001, u32), 1);
+    if r1 != 0x0000_0003 { return 7; }
+    let r2: u32 = rotr(cast(0x0000_0003, u32), 1);
+    if r2 != 0x8000_0001 { return 8; }
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            src_path = Path(td) / "bitops.lane"
+            src_path.write_text(src, encoding="utf-8")
+            proc = self._run_lane("run", str(src_path))
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+
+    def test_v09_export_shared_library_and_python_ctypes_call(self) -> None:
+        import ctypes
+        import platform as _plat
+
+        src = """
+@export
+@fastmath
+@inline(never)
+fn lane_saxpy_sum(a: f32, x: *const f32, y: *f32, n: u64) -> f32 {
+    let va: f32x16 = splat(f32x16, a);
+    var acc: f32x16 = splat(f32x16, 0.0);
+    var i: u64 = 0;
+    while i + 16 <= n {
+        let vx: f32x16 = load_unaligned(f32x16, ptr_add(x, i));
+        let vy: f32x16 = load_unaligned(f32x16, ptr_add(y, i));
+        let r: f32x16 = fma(va, vx, vy);
+        store_unaligned(ptr_add(y, i), r);
+        acc += r;
+        i += 16;
+    }
+    var sum: f32 = hsum(acc);
+    while i < n {
+        let r: f32 = fma(a, x[i], y[i]);
+        y[i] = r;
+        sum += r;
+        i += 1;
+    }
+    return sum;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            src_path = td_path / "kernel_lib.lane"
+            suffix = ".dll" if _plat.system() == "Windows" else ".so"
+            lib_path = td_path / f"kernel_lib{suffix}"
+            src_path.write_text(src, encoding="utf-8")
+
+            build_proc = self._run_lane("build", "--emit-shared", str(src_path), "-o", str(lib_path))
+            self.assertEqual(build_proc.returncode, 0, msg=build_proc.stdout + build_proc.stderr)
+            self.assertTrue(lib_path.is_file())
+
+            lib = ctypes.CDLL(str(lib_path))
+            fn = lib.lane_saxpy_sum
+            fn.argtypes = [ctypes.c_float, ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float), ctypes.c_uint64]
+            fn.restype = ctypes.c_float
+
+            n = 35
+            x = (ctypes.c_float * n)(*[float(i + 1) for i in range(n)])
+            y = (ctypes.c_float * n)(*[10.0 for _ in range(n)])
+            got_sum = fn(2.0, x, y, n)
+            # Expected y[i] = 2*(i+1) + 10; sum = 2*(35*36/2) + 350 = 1260 + 350 = 1610.0
+            self.assertAlmostEqual(got_sum, 1610.0, places=3)
+            self.assertAlmostEqual(y[0], 12.0, places=4)
+            self.assertAlmostEqual(y[34], 80.0, places=4)
+            # Release DLL handle on Windows before TemporaryDirectory cleanup
+            if _plat.system() == "Windows":
+                ctypes.windll.kernel32.FreeLibrary(ctypes.c_void_p(lib._handle))
 
 
 if __name__ == "__main__":

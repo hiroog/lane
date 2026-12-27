@@ -67,6 +67,7 @@ TYPE_ARG_BUILTINS: dict[str, set[int]] = {
     "splat": {0},
     "load_aligned": {0},
     "load_unaligned": {0},
+    "gather": {0},
     "cast": {1},
     "bitcast": {1},
     "sizeof": {0},

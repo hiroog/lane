@@ -166,7 +166,7 @@ def find_windows_msvc_include_dirs() -> tuple[str, ...]:
 def invoke_clang(
     ir_text: str,
     output_path: Path,
-    mode: str,  # "exe" | "obj" | "asm"
+    mode: str,  # "exe" | "obj" | "asm" | "shared"
     opt: str = "O2",
     march: str | None = "native",
     target_triple: str | None = None,
@@ -187,11 +187,15 @@ def invoke_clang(
         cmd += ["-S", "-o", str(output_path)]
     elif mode == "obj":
         cmd += ["-c", "-o", str(output_path)]
-    elif mode == "exe":
-        cmd += ["-o", str(output_path)]
+    elif mode in ("exe", "shared"):
         is_windows_msvc = "windows-msvc" in target_lower or (
             platform.system() == "Windows" and not target_triple and "mingw" not in target_lower
         )
+        if mode == "shared":
+            cmd.append("-shared")
+            if not is_windows_msvc and not is_wasm:
+                cmd.append("-fPIC")
+        cmd += ["-o", str(output_path)]
         if is_windows_msvc:
             for lib_dir in find_windows_msvc_lib_dirs():
                 cmd.append(f"-Wl,/libpath:{lib_dir}")
@@ -258,9 +262,18 @@ def cmd_build(args: argparse.Namespace, sources: dict[str, str]) -> int:
         if want_report:
             asm_text = out_path.read_text(encoding="utf-8")
     else:
-        mode = "obj" if args.emit_obj else "exe"
-        exe_suffix = ".exe" if platform.system() == "Windows" else ""
-        default_out = src_path.with_suffix(".o") if mode == "obj" else src_path.with_suffix(exe_suffix)
+        if args.emit_shared:
+            mode = "shared"
+            sys_name = platform.system()
+            sh_suffix = ".dll" if sys_name == "Windows" else (".dylib" if sys_name == "Darwin" else ".so")
+            default_out = src_path.with_suffix(sh_suffix)
+        elif args.emit_obj:
+            mode = "obj"
+            default_out = src_path.with_suffix(".o")
+        else:
+            mode = "exe"
+            exe_suffix = ".exe" if platform.system() == "Windows" else ""
+            default_out = src_path.with_suffix(exe_suffix)
         out_path = Path(args.output) if args.output else default_out
         timings["backend_ms"] = invoke_clang(
             ir, out_path, mode=mode, opt=args.opt, march=march, target_triple=args.target, link_libs=args.link
@@ -322,7 +335,7 @@ def _emit_report(rep: dict, report_file: str | None) -> None:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="lane", description="Lane v0.8 — AI-native performance language compiler")
+    p = argparse.ArgumentParser(prog="lane", description="Lane v0.9 — AI-native performance language compiler")
     sub = p.add_subparsers(dest="command", required=True)
 
     def add_common(sp: argparse.ArgumentParser) -> None:
@@ -358,6 +371,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     sp_build.add_argument("--emit-ir", action="store_true", help="Emit LLVM IR (.ll)")
     sp_build.add_argument("--emit-asm", action="store_true", help="Emit target assembly (.s)")
     sp_build.add_argument("--emit-obj", action="store_true", help="Emit object file (.o)")
+    sp_build.add_argument("--emit-shared", action="store_true", help="Emit shared library (.dll / .so / .dylib) for FFI/Python")
     sp_build.add_argument("--report", choices=["json"], default=None, help="Print AI feedback report as JSON")
     sp_build.add_argument("--report-file", default=None, help="Write AI feedback JSON report to file")
     sp_build.add_argument("-l", "--link", action="append", default=[], help="Extra libraries to link")

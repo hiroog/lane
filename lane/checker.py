@@ -93,6 +93,7 @@ class FnSig:
     is_variadic: bool = False
     fastmath: bool = False
     fastmath_approx: bool = False
+    exported: bool = False
 
 
 @dataclass(frozen=True)
@@ -468,6 +469,7 @@ class Checker:
             cc = "c"
             fastmath = False
             fastmath_approx = False
+            exported = False
             for attr in fn.attrs:
                 if attr.name == "inline":
                     if attr.arg not in ("always", "never"):
@@ -489,6 +491,10 @@ class Checker:
                         fastmath_approx = True
                     else:
                         raise TypeError_("@fastmath takes no arguments or 'approx'", attr.span)
+                elif attr.name == "export":
+                    if attr.arg is not None:
+                        raise TypeError_("@export takes no arguments", attr.span)
+                    exported = True
                 elif attr.name == "cfg":
                     pass
                 else:
@@ -505,6 +511,7 @@ class Checker:
                 hotness=hotness,
                 fastmath=fastmath,
                 fastmath_approx=fastmath_approx,
+                exported=exported,
             )
 
     def _push_scope(self) -> None:
@@ -1077,6 +1084,70 @@ class Checker:
                 )
             return VOID
 
+        if name == "gather":
+            if (
+                len(expr.args) != 5
+                or not isinstance(expr.args[0], TypeNode)
+                or not all(isinstance(a, Expr) for a in expr.args[1:])
+            ):
+                raise TypeError_("gather expects (VecType, base_ptr, indices_vec, mask, passthru_vec)", expr.span)
+            vty = self._resolve_type(expr.args[0])
+            if not isinstance(vty, VecType):
+                raise TypeError_(f"gather first arg must be vector type, got {vty.pretty()}", expr.span)
+            pty = self._check_expr(expr.args[1])  # type: ignore[arg-type]
+            if not isinstance(pty, PtrType) or pty.elem != vty.elem:
+                raise TypeError_(
+                    f"gather base pointer must be *{vty.elem.pretty()} or *const {vty.elem.pretty()}, got {pty.pretty()}",
+                    expr.args[1].span,
+                )
+            ity = self._check_expr(expr.args[2])  # type: ignore[arg-type]
+            if not (isinstance(ity, VecType) and isinstance(ity.elem, IntType) and ity.lanes == vty.lanes):
+                raise TypeError_(
+                    f"gather indices must be {vty.lanes}-lane integer vector, got {ity.pretty()}",
+                    expr.args[2].span,
+                )
+            mty = self._check_expr(expr.args[3], expected=MaskType(vty.lanes))  # type: ignore[arg-type]
+            if not isinstance(mty, MaskType) or mty.lanes != vty.lanes:
+                raise TypeError_(
+                    f"gather mask must be mask{vty.lanes}, got {mty.pretty()}",
+                    expr.args[3].span,
+                )
+            pass_ty = self._check_expr(expr.args[4], expected=vty)  # type: ignore[arg-type]
+            if pass_ty != vty:
+                raise TypeError_(
+                    f"gather passthru must be {vty.pretty()}, got {pass_ty.pretty()}",
+                    expr.args[4].span,
+                )
+            return vty
+
+        if name == "scatter":
+            if len(expr.args) != 4 or not all(isinstance(a, Expr) for a in expr.args):
+                raise TypeError_("scatter expects (base_ptr, indices_vec, values_vec, mask)", expr.span)
+            pty = self._check_expr(expr.args[0])  # type: ignore[arg-type]
+            if not isinstance(pty, PtrType):
+                raise TypeError_(f"scatter first arg must be pointer, got {pty.pretty()}", expr.args[0].span)
+            if pty.is_const:
+                raise TypeError_(f"scatter cannot write through const pointer {pty.pretty()}", expr.args[0].span)
+            vty = self._check_expr(expr.args[2])  # type: ignore[arg-type]
+            if not isinstance(vty, VecType) or pty.elem != vty.elem:
+                raise TypeError_(
+                    f"scatter values must be vector of {pty.elem.pretty()}, got {vty.pretty()}",
+                    expr.args[2].span,
+                )
+            ity = self._check_expr(expr.args[1])  # type: ignore[arg-type]
+            if not (isinstance(ity, VecType) and isinstance(ity.elem, IntType) and ity.lanes == vty.lanes):
+                raise TypeError_(
+                    f"scatter indices must be {vty.lanes}-lane integer vector, got {ity.pretty()}",
+                    expr.args[1].span,
+                )
+            mty = self._check_expr(expr.args[3], expected=MaskType(vty.lanes))  # type: ignore[arg-type]
+            if not isinstance(mty, MaskType) or mty.lanes != vty.lanes:
+                raise TypeError_(
+                    f"scatter mask must be mask{vty.lanes}, got {mty.pretty()}",
+                    expr.args[3].span,
+                )
+            return VOID
+
         if name == "fma":
             if len(expr.args) != 3:
                 raise TypeError_("fma expects 3 arguments (a, b, c)", expr.span)
@@ -1168,12 +1239,25 @@ class Checker:
                 raise TypeError_(f"bitmask requires maskN, got {mt.pretty()}", expr.span)
             return U64 if mt.lanes > 32 else U32
 
-        if name in ("ctz", "popcnt"):
+        if name in ("ctz", "clz", "popcnt", "bswap", "bitreverse"):
             if len(expr.args) != 1 or not isinstance(expr.args[0], Expr):
                 raise TypeError_(f"{name} expects (int)", expr.span)
             ta = self._check_expr(expr.args[0], expected=expected)
             if not isinstance(ta, IntType):
                 raise TypeError_(f"{name} requires integer type, got {ta.pretty()}", expr.span)
+            if name == "bswap" and ta.bits not in (16, 32, 64):
+                raise TypeError_(f"bswap requires 16/32/64-bit integer, got {ta.pretty()}", expr.span)
+            return ta
+
+        if name in ("rotl", "rotr"):
+            if len(expr.args) != 2 or not isinstance(expr.args[0], Expr) or not isinstance(expr.args[1], Expr):
+                raise TypeError_(f"{name} expects (int, shift)", expr.span)
+            ta = self._check_expr(expr.args[0], expected=expected)
+            if not isinstance(ta, IntType):
+                raise TypeError_(f"{name} requires integer type, got {ta.pretty()}", expr.span)
+            tb = self._check_expr(expr.args[1], expected=ta)
+            if tb != ta:
+                raise TypeError_(f"{name} shift type must match value ({ta.pretty()}), got {tb.pretty()}", expr.args[1].span)
             return ta
 
         if name == "fence":
