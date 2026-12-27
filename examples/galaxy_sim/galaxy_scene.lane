@@ -1,0 +1,340 @@
+// 100% Pure-Lane 3D Galaxy Collision Scenario Generator & 64-Byte Aligned SoA Buffers
+// Supports up to 32,768 stars across 3 iconic 3D collision scenarios:
+//   Mode 0: Milky Way x Andromeda Grazing Spiral Collision (huge sweeping tidal tails!)
+//   Mode 1: Cartwheel Ring Galaxy Bullseye Plunge (expanding circular shockwave ring!)
+//   Mode 2: Triple Spiral Galaxy Chaotic 3-Body Merger!
+
+extern "C" fn malloc(size: u64) -> *u8;
+extern "C" fn free(ptr: *u8) -> void;
+extern "C" fn sinf(x: f32) -> f32;
+extern "C" fn cosf(x: f32) -> f32;
+extern "C" fn logf(x: f32) -> f32;
+
+fn alloc_aligned64(bytes: u64) -> *u8 {
+    let raw: *u8 = malloc(bytes + 72);
+    let addr: uptr = cast(raw, uptr) + 8;
+    let aligned_addr: uptr = (addr + 63) & ~cast(63, uptr);
+    let header: *uptr = cast(aligned_addr - 8, *uptr);
+    *header = cast(raw, uptr);
+    return cast(aligned_addr, *u8);
+}
+
+fn free_aligned64(ptr: *u8) -> void {
+    let header: *uptr = cast(cast(ptr, uptr) - 8, *uptr);
+    free(cast(*header, *u8));
+}
+
+struct align(64) GalaxySim {
+    // 64B-aligned SoA arrays (capacity = 32,768 stars)
+    px: *f32,
+    py: *f32,
+    pz: *f32,
+    vx: *f32,
+    vy: *f32,
+    vz: *f32,
+    ax: *f32,
+    ay: *f32,
+    az: *f32,
+    mass: *f32,
+    // HDR star emission color & size class
+    cr: *f32,
+    cg: *f32,
+    cb: *f32,
+    size_cls: *u8, // 0 = normal star, 1 = bright giant, 2 = supermassive black hole core
+    count: u64,
+    capacity: u64,
+    softening2: f32,
+    g_const: f32,
+    scenario: u32,
+    // Interactive Black Hole attractor (right-click drag or 'B' key)
+    bh_active: u32,
+    bh_x: f32,
+    bh_y: f32,
+    bh_z: f32,
+    bh_mass: f32,
+}
+
+@inline(always)
+fn xorshift32(state: *u32) -> u32 {
+    var x: u32 = *state;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 17);
+    x = x ^ (x << 5);
+    *state = x;
+    return x;
+}
+
+@inline(always)
+fn rand01(state: *u32) -> f32 {
+    let r: u32 = xorshift32(state) & 16777215;
+    return (cast(r, f32) + 0.5) * (1.0 / 16777216.0);
+}
+
+@inline(always)
+fn rand_range(state: *u32, lo: f32, hi: f32) -> f32 {
+    return lo + rand01(state) * (hi - lo);
+}
+
+fn galaxy_create(capacity: u64) -> GalaxySim {
+    let fbytes: u64 = capacity * 4;
+    var sim: GalaxySim;
+    sim.px = cast(alloc_aligned64(fbytes), *f32);
+    sim.py = cast(alloc_aligned64(fbytes), *f32);
+    sim.pz = cast(alloc_aligned64(fbytes), *f32);
+    sim.vx = cast(alloc_aligned64(fbytes), *f32);
+    sim.vy = cast(alloc_aligned64(fbytes), *f32);
+    sim.vz = cast(alloc_aligned64(fbytes), *f32);
+    sim.ax = cast(alloc_aligned64(fbytes), *f32);
+    sim.ay = cast(alloc_aligned64(fbytes), *f32);
+    sim.az = cast(alloc_aligned64(fbytes), *f32);
+    sim.mass = cast(alloc_aligned64(fbytes), *f32);
+    sim.cr = cast(alloc_aligned64(fbytes), *f32);
+    sim.cg = cast(alloc_aligned64(fbytes), *f32);
+    sim.cb = cast(alloc_aligned64(fbytes), *f32);
+    sim.size_cls = alloc_aligned64(capacity);
+    sim.count = 16384;
+    sim.capacity = capacity;
+    sim.softening2 = 0.45;
+    sim.g_const = 0.042;
+    sim.scenario = 0;
+    sim.bh_active = 0;
+    sim.bh_x = 0.0;
+    sim.bh_y = 0.0;
+    sim.bh_z = 0.0;
+    sim.bh_mass = 9000.0;
+    return sim;
+}
+
+fn galaxy_destroy(sim: *GalaxySim) -> void {
+    free_aligned64(cast(sim.px, *u8));
+    free_aligned64(cast(sim.py, *u8));
+    free_aligned64(cast(sim.pz, *u8));
+    free_aligned64(cast(sim.vx, *u8));
+    free_aligned64(cast(sim.vy, *u8));
+    free_aligned64(cast(sim.vz, *u8));
+    free_aligned64(cast(sim.ax, *u8));
+    free_aligned64(cast(sim.ay, *u8));
+    free_aligned64(cast(sim.az, *u8));
+    free_aligned64(cast(sim.mass, *u8));
+    free_aligned64(cast(sim.cr, *u8));
+    free_aligned64(cast(sim.cg, *u8));
+    free_aligned64(cast(sim.cb, *u8));
+    free_aligned64(sim.size_cls);
+}
+
+// Spawn one realistic rotating 3D spiral galaxy with central supermassive core,
+// bulge, logarithmic spiral arms, and stable Keplerian+disk circular orbital velocity!
+fn spawn_spiral_disk(
+    sim: *GalaxySim,
+    start_idx: u64,
+    num_stars: u64,
+    cx: f32, cy: f32, cz: f32,
+    cvx: f32, cvy: f32, cvz: f32,
+    radius: f32,
+    core_mass: f32,
+    star_mass: f32,
+    tilt_x: f32,
+    tilt_z: f32,
+    spin_dir: f32,
+    palette: u32, // 0 = Sapphire-Cyan/Gold, 1 = Rose-Magenta/Amber, 2 = Emerald-Teal/Gold
+    seed: *u32,
+) -> void {
+    if num_stars == 0 { return; }
+
+    let cx_t: f32 = cosf(tilt_x); let sx_t: f32 = sinf(tilt_x);
+    let cz_t: f32 = cosf(tilt_z); let sz_t: f32 = sinf(tilt_z);
+
+    // Index 0 of this galaxy = Central Supermassive Core (anchors spiral disk!)
+    sim.px[start_idx] = cx;
+    sim.py[start_idx] = cy;
+    sim.pz[start_idx] = cz;
+    sim.vx[start_idx] = cvx;
+    sim.vy[start_idx] = cvy;
+    sim.vz[start_idx] = cvz;
+    sim.ax[start_idx] = 0.0;
+    sim.ay[start_idx] = 0.0;
+    sim.az[start_idx] = 0.0;
+    sim.mass[start_idx] = core_mass;
+    sim.size_cls[start_idx] = 2;
+    if palette == 0 {
+        sim.cr[start_idx] = 3.2; sim.cg[start_idx] = 2.7; sim.cb[start_idx] = 2.1;
+    } else if palette == 1 {
+        sim.cr[start_idx] = 3.4; sim.cg[start_idx] = 2.2; sim.cb[start_idx] = 2.6;
+    } else {
+        sim.cr[start_idx] = 2.2; sim.cg[start_idx] = 3.3; sim.cb[start_idx] = 2.8;
+    }
+
+    let disk_total_mass: f32 = cast(num_stars - 1, f32) * star_mass;
+    let g_c: f32 = sim.g_const;
+    let eps2: f32 = sim.softening2;
+
+    var k: u64 = 1;
+    loop {
+        if k >= num_stars { break; }
+        let idx: u64 = start_idx + k;
+
+        // Exponential-like radial distribution with dense luminous core + sweeping outer arms
+        let u: f32 = rand01(seed);
+        let r_frac: f32 = min(max(-0.34 * logf(max(1.0 - u * 0.96, 0.02)), 0.015), 1.35);
+        let r: f32 = r_frac * radius;
+
+        // 2 major + subtle bar spiral arms
+        let arm_id: f32 = cast(k & 1, f32) * 3.14159265;
+        let spiral_twist: f32 = r_frac * 4.4 * spin_dir;
+        let scatter_ang: f32 = (rand01(seed) + rand01(seed) - 1.0) * (0.42 + 0.55 * r_frac);
+        let theta: f32 = arm_id + spiral_twist + scatter_ang;
+
+        let lx: f32 = cosf(theta) * r;
+        let lz: f32 = sinf(theta) * r;
+        // Thin disk with puffed central bulge
+        let thickness: f32 = (0.28 + 1.35 * max(1.0 - r_frac * 2.2, 0.0)) * (radius * 0.048);
+        let ly: f32 = (rand01(seed) + rand01(seed) + rand01(seed) - 1.5) * thickness;
+
+        // Enclosed mass estimate for smooth circular orbital speed v = sqrt(G * M_enc * r / (r^2 + eps^2)^(3/2) * r)
+        let enc_frac: f32 = 1.0 - (1.0 / (1.0 + r_frac * r_frac * 3.2));
+        let m_enc: f32 = core_mass + disk_total_mass * enc_frac;
+        let r2e: f32 = r * r + eps2;
+        let v_orb: f32 = sqrt(g_c * m_enc * r * r / (r2e * sqrt(r2e))) * rand_range(seed, 0.94, 1.06);
+
+        let lvx: f32 = -sinf(theta) * v_orb * spin_dir;
+        let lvz: f32 =  cosf(theta) * v_orb * spin_dir;
+        let lvy: f32 = (rand01(seed) - 0.5) * v_orb * 0.05;
+
+        // Rotate local (lx, ly, lz) by tilt_x then tilt_z
+        let y1: f32 = ly * cx_t - lz * sx_t;
+        let z1: f32 = ly * sx_t + lz * cx_t;
+        let rx: f32 = lx * cz_t - y1 * sz_t;
+        let ry: f32 = lx * sz_t + y1 * cz_t;
+        let rz: f32 = z1;
+
+        let vy1: f32 = lvy * cx_t - lvz * sx_t;
+        let vz1: f32 = lvy * sx_t + lvz * cx_t;
+        let rvx: f32 = lvx * cz_t - vy1 * sz_t;
+        let rvy: f32 = lvx * sz_t + vy1 * cz_t;
+        let rvz: f32 = vz1;
+
+        sim.px[idx] = cx + rx;
+        sim.py[idx] = cy + ry;
+        sim.pz[idx] = cz + rz;
+        sim.vx[idx] = cvx + rvx;
+        sim.vy[idx] = cvy + rvy;
+        sim.vz[idx] = cvz + rvz;
+        sim.ax[idx] = 0.0;
+        sim.ay[idx] = 0.0;
+        sim.az[idx] = 0.0;
+        sim.mass[idx] = star_mass * rand_range(seed, 0.65, 1.55);
+
+        // Rich astrophysical color gradient: hot golden-white core -> vibrant spiral arms -> deep nebular rim
+        let core_w: f32 = max(1.0 - r_frac * 2.1, 0.0);
+        let mid_w: f32  = max(1.0 - abs(r_frac - 0.45) * 1.9, 0.0);
+        let out_w: f32  = min(max((r_frac - 0.35) * 1.35, 0.0), 1.0);
+        let bright: f32 = rand_range(seed, 0.35, 1.05) * (0.55 + core_w * 0.95);
+
+        let is_giant: bool = (xorshift32(seed) & 63) == 0;
+        sim.size_cls[idx] = select(is_giant, cast(1, u8), cast(0, u8));
+        let g_boost: f32 = select(is_giant, 1.9, 1.0);
+
+        var r_c: f32 = 0.0;
+        var g_c_col: f32 = 0.0;
+        var b_c: f32 = 0.0;
+        if palette == 0 {
+            // Sapphire-Cyan Galaxy: warm ivory-gold core -> electric cyan arms -> royal sapphire rim
+            r_c     = core_w * 1.35 + mid_w * 0.35 + out_w * 0.22;
+            g_c_col = core_w * 1.08 + mid_w * 0.88 + out_w * 0.45;
+            b_c     = core_w * 0.72 + mid_w * 1.30 + out_w * 1.25;
+        } else if palette == 1 {
+            // Rose-Gold / Andromeda Galaxy: hot amber core -> vivid magenta-coral arms -> violet rim
+            r_c     = core_w * 1.40 + mid_w * 1.28 + out_w * 0.85;
+            g_c_col = core_w * 1.05 + mid_w * 0.46 + out_w * 0.24;
+            b_c     = core_w * 0.62 + mid_w * 0.82 + out_w * 1.15;
+        } else {
+            // Emerald-Aqua Spiral: warm gold core -> neon emerald-teal arms -> deep cyan-blue rim
+            r_c     = core_w * 1.25 + mid_w * 0.25 + out_w * 0.18;
+            g_c_col = core_w * 1.20 + mid_w * 1.25 + out_w * 0.82;
+            b_c     = core_w * 0.65 + mid_w * 0.98 + out_w * 1.20;
+        }
+        sim.cr[idx] = r_c * bright * g_boost;
+        sim.cg[idx] = g_c_col * bright * g_boost;
+        sim.cb[idx] = b_c * bright * g_boost;
+
+        k = k + 1;
+    }
+}
+
+fn galaxy_init_scenario(sim: *GalaxySim, count: u64, scenario: u32) -> void {
+    var n: u64 = count;
+    if n > sim.capacity { n = sim.capacity; }
+    // Ensure multiple of 32 for exact 32x2 512-bit ZMM alignment
+    n = n & ~cast(31, u64);
+    sim.count = n;
+    sim.scenario = scenario;
+    sim.bh_active = 0;
+
+    var seed: u32 = 20261227 + scenario * 7919;
+    // Scale individual star mass inversely with count so total galaxy mass & dynamics stay identical!
+    let base_star_mass: f32 = 16384.0 / cast(n, f32);
+
+    if scenario == 0 {
+        // Mode 0: Classic Milky Way x Andromeda Grazing 3D Spiral Collision!
+        let n1: u64 = (n * 55 / 100) & ~cast(31, u64);
+        let n2: u64 = n - n1;
+        spawn_spiral_disk(
+            sim, 0, n1,
+            -11.5, -1.2, -3.5,
+             1.55,  0.12,  0.65,
+            10.5, 4200.0, base_star_mass * 0.45,
+             0.35, -0.22,  1.0, 0, &seed,
+        );
+        spawn_spiral_disk(
+            sim, n1, n2,
+             12.5,  1.6,  4.0,
+            -1.75, -0.15, -0.75,
+             8.8, 3400.0, base_star_mass * 0.45,
+            -0.62,  0.48, -1.0, 1, &seed,
+        );
+    } else if scenario == 1 {
+        // Mode 1: Cartwheel Ring Galaxy Bullseye Plunge!
+        let n1: u64 = (n * 70 / 100) & ~cast(31, u64);
+        let n2: u64 = n - n1;
+        spawn_spiral_disk(
+            sim, 0, n1,
+             0.0, -1.0, 0.0,
+             0.0,  0.35, 0.0,
+            13.0, 5200.0, base_star_mass * 0.45,
+             0.18,  0.08,  1.0, 0, &seed,
+        );
+        spawn_spiral_disk(
+            sim, n1, n2,
+             0.8, 16.5, 0.6,
+            -0.12, -3.65, -0.10,
+             5.2, 4600.0, base_star_mass * 0.50,
+             1.35,  0.25, -1.0, 1, &seed,
+        );
+    } else {
+        // Mode 2: Triple Spiral Galaxy 3-Body Cosmic Dance!
+        let n1: u64 = (n / 3) & ~cast(31, u64);
+        let n2: u64 = (n / 3) & ~cast(31, u64);
+        let n3: u64 = n - n1 - n2;
+        spawn_spiral_disk(
+            sim, 0, n1,
+            -12.0,  0.0, -7.0,
+              1.45,  0.15,  1.10,
+             8.2, 3200.0, base_star_mass * 0.45,
+              0.40, -0.25,  1.0, 0, &seed,
+        );
+        spawn_spiral_disk(
+            sim, n1, n2,
+             12.5,  1.8, -5.5,
+             -1.50, -0.10,  1.05,
+             7.8, 3000.0, base_star_mass * 0.45,
+             -0.55,  0.42, -1.0, 1, &seed,
+        );
+        spawn_spiral_disk(
+            sim, n1 + n2, n3,
+              0.5, -2.5, 13.5,
+             -0.10,  0.18, -1.95,
+             7.5, 2900.0, base_star_mass * 0.45,
+              0.75,  0.55,  1.0, 2, &seed,
+        );
+    }
+}

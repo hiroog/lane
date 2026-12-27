@@ -55,6 +55,13 @@
 | **100% Lane 3Dレイトレーサー（同上, 16T 並列, WSL2）** | 76.30 ms (13.11 FPS) | **8.19 ms** (122.07 FPS) | **9.32x** (1T C 比 **65.8x**) | `atomic_add` ロックフリー動的ワークスティーリング（1T/16T ビット完全一致） |
 | **100% Lane 3Dレイトレーサー（同上, 16T, ネイティブ Windows）** | — | **7.61 ms** (131.34 FPS) | 1T: **51.72 ms** (19.33 FPS) | LLVM 23 + `@fastmath` + Win32 `CreateThread`（WSL2 と共通コア・`vcvarsall` 不要で自動リンク） |
 | **100% Lane 4,096球 BVH16 + ガラス屈折（1280×720 6反射, 16T Win）** | — | **6.54 ms** (**153.0 FPS**, 1xAA) | 4xAA: **24.13 ms** (**41.4 FPS**) | 4×4 16レイパケット BVH16＋コーンカリング＋並列シャドウ＆仮想カメラ床反射＋解析ガラス屈折（動的再構築 **0.035 ms**） |
+| **100% Lane 3D N-Body 銀河衝突（16,384星・厳密 $O(N^2)$・16T Win）** | — | **3.88 ms** (**257.7 FPS**) | 物理 **3.40 ms** (**1.58 TFLOP/s**) | 32×2 レジスタブロッキング AVX-512（**78.9 Gpairs/s**・ループ内0スピル）＋16T HDR Bloom & ACES フィルミックトーンマップ |
+
+### 100% Lane 製 3D 銀河衝突シミュレーション（16,384〜32,768星・厳密 $O(N^2)$ 重力・1.58 TFLOP/s）
+
+![3D N-Body Galaxy Collision](examples/galaxy_sim/render_galaxy.png)
+
+> `bin\lane.cmd run examples\galaxy_sim\realtime_win.lane -l user32 -l gdi32` 一発で起動（100% Pure Lane・4ファイル構成）。GPU なしで **16,384星の厳密全対 $O(N^2)$ 重力計算（毎フレーム 2.68 億ペア）** を **3.40 ms（78.9 Gpairs/s・1.58 TFLOP/s）** で解きながら、1280×720 HDR 加算グロー＋ACES フィルミックトーンマップを **257 FPS**（32,768星でもリアルタイム！）で描画。右ドラッグで超大質量ブラックホールを空間に落として星々を振り回せます。
 
 ### 100% Lane 製 4,096球 BVH16 + クリスタルガラス屈折 リアルタイム 3D レイトレーサー
 
@@ -81,6 +88,7 @@ bin\lane.cmd run examples\vm_demo\main.lane
 bin\lane.cmd run examples\raytracer\main_win.lane                           # 100% Lane 3D レイトレーサー（Win32 並列・130 FPS）
 bin\lane.cmd run examples\raytracer\realtime_win.lane -l user32 -l gdi32        # 100% Lane リアルタイム 3D ウィンドウ（64球・133〜480 FPS）
 bin\lane.cmd run examples\bvh_raytracer\realtime_win.lane -l user32 -l gdi32    # 4,096球 BVH16 + クリスタルガラス屈折 リアルタイムウィンドウ
+bin\lane.cmd run examples\galaxy_sim\realtime_win.lane -l user32 -l gdi32       # 3D 銀河衝突 N-Body（16,384星・1.58 TFLOP/s・257 FPS）
 python tools\lane_eval.py examples\bvh_raytracer\realtime_win.lane -l user32 -l gdi32 --top 8 --max-spills bvh16_trace_shadow=0 -- --bench
 python -m unittest discover -s tests -v                                         # 全 25 テスト PASS（ARM64/Wasm クロス検証 & lane_eval 含む）
 ```
@@ -135,6 +143,7 @@ fn integrate_x(px: *f32, vx: *const f32, count: u64, dt: f32) -> void {
 - `bin/lane` — CLI エントリポイント
 - `tools/lane_eval.py` — AI 最適化ループ用のクロスプラットフォーム評価ハーネス（Windows/POSIX対応・Pure-Lane & Cハーネス両対応・ベースライン差分比較・PPM/スピル回帰ガード・アセンブリ表示・JSONL実験ログ）
 - `examples/` — デモおよび C (`clang -O3`) 比較ベンチマーク集
+  - `examples/galaxy_sim/` — **100% Lane 3D 銀河衝突 N-Body シミュレーション**（16,384〜32,768星・厳密 $O(N^2)$ 重力 **1.58 TFLOP/s / 257 FPS**・HDR グロー＋ACES トーンマップ・右ドラッグでブラックホール操作）
   - `examples/bvh_raytracer/` — **100% Lane 4,096球 BVH16 + クリスタルガラス屈折リアルタイム 3D レイトレーサー**（16-wide AVX-512 パケット BVH16 動的再構築 0.035 ms、1280×720 6反射 **153.0 FPS** / 4xAA **41.4 FPS**）
   - `examples/raytracer/` — **100% Lane マルチファイル 3D レイトレーサー**（1280×720 4xAA、16T Win 7.61 ms / 131 FPS、リアルタイム版 133〜480 FPS）
   - `examples/particle_bench/` — 3D SoA パーティクル積分

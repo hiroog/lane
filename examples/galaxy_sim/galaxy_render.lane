@@ -1,0 +1,350 @@
+// 100% Pure-Lane HDR Additive Star-Glow & ACES Filmic Tonemap Renderer (AVX-512)
+// - 3-Channel 64B-aligned Planar HDR Buffer (hdr_r, hdr_g, hdr_b)
+// - Multi-scale Gaussian star halos + JWST-style diffraction spikes on giant stars + radiant galactic cores
+// - Interactive Black Hole accretion ring + pitch-black event horizon visual!
+// - 16-wide AVX-512 ACES Filmic Tonemap + Trail Persistence + 32-bit BGRA Pack!
+import "galaxy_scene.lane";
+import "galaxy_physics.lane";
+
+struct align(64) OrbitCamera {
+    px: f32, py: f32, pz: f32, focal: f32,
+    rx: f32, ry: f32, rz: f32, half_w: f32,
+    ux: f32, uy: f32, uz: f32, half_h: f32,
+    fx: f32, fy: f32, fz: f32, _pad0: f32,
+}
+
+struct align(64) HdrBuffer {
+    r: *f32,
+    g: *f32,
+    b: *f32,
+    fb_bgra: *u32,
+    width: u64,
+    height: u64,
+    npixels: u64,
+}
+
+struct align(64) RenderJob {
+    counter: *AtomicWorkCounter,
+    hdr: *HdrBuffer,
+    decay: f32,
+    mode: u32, // 0 = decay HDR buffer (16T AVX-512), 1 = ACES tonemap -> BGRA (16T AVX-512)
+    chunk_pixels: u64,
+}
+
+fn hdr_create(width: u64, height: u64) -> HdrBuffer {
+    let n: u64 = width * height;
+    let fbytes: u64 = n * 4;
+    var h: HdrBuffer;
+    h.r = cast(alloc_aligned64(fbytes), *f32);
+    h.g = cast(alloc_aligned64(fbytes), *f32);
+    h.b = cast(alloc_aligned64(fbytes), *f32);
+    h.fb_bgra = cast(alloc_aligned64(fbytes), *u32);
+    h.width = width;
+    h.height = height;
+    h.npixels = n;
+    hdr_clear(&h);
+    return h;
+}
+
+fn hdr_destroy(h: *HdrBuffer) -> void {
+    free_aligned64(cast(h.r, *u8));
+    free_aligned64(cast(h.g, *u8));
+    free_aligned64(cast(h.b, *u8));
+    free_aligned64(cast(h.fb_bgra, *u8));
+}
+
+@fastmath
+fn hdr_clear(h: *HdrBuffer) -> void {
+    let z: f32x16 = splat(f32x16, 0.0);
+    let n: u64 = h.npixels;
+    var i: u64 = 0;
+    loop {
+        if i >= n { break; }
+        store_aligned(ptr_add(h.r, i), z);
+        store_aligned(ptr_add(h.g, i), z);
+        store_aligned(ptr_add(h.b, i), z);
+        i = i + 16;
+    }
+}
+
+// 16-Wide AVX-512 HDR Trail Decay (or instant zero clear when decay == 0.0)
+@inline(never)
+@hot
+@fastmath
+fn hdr_decay_range(h: *HdrBuffer, start: u64, end: u64, decay: f32) -> void {
+    let r: *f32 = h.r;
+    let g: *f32 = h.g;
+    let b: *f32 = h.b;
+    var i: u64 = start;
+    if decay <= 0.001 {
+        let z: f32x16 = splat(f32x16, 0.0);
+        loop {
+            if @unlikely(i >= end) { break; }
+            store_aligned(ptr_add(r, i), z);
+            store_aligned(ptr_add(g, i), z);
+            store_aligned(ptr_add(b, i), z);
+            i = i + 16;
+        }
+    } else {
+        let d16: f32x16 = splat(f32x16, decay);
+        loop {
+            if @unlikely(i >= end) { break; }
+            store_aligned(ptr_add(r, i), load_aligned(f32x16, ptr_add(r, i)) * d16);
+            store_aligned(ptr_add(g, i), load_aligned(f32x16, ptr_add(g, i)) * d16);
+            store_aligned(ptr_add(b, i), load_aligned(f32x16, ptr_add(b, i)) * d16);
+            i = i + 16;
+        }
+    }
+}
+
+@inline(always)
+@fastmath
+fn add_px(hr: *f32, hg: *f32, hb: *f32, idx: u64, r: f32, g: f32, b: f32) -> void {
+    hr[idx] = hr[idx] + r;
+    hg[idx] = hg[idx] + g;
+    hb[idx] = hb[idx] + b;
+}
+
+// Project & splat all stars with soft Gaussian HDR bloom + giant star diffraction spikes + galactic cores!
+@inline(never)
+@hot
+@fastmath
+fn galaxy_splat_stars(sim: *const GalaxySim, cam: *const OrbitCamera, h: *HdrBuffer) -> void {
+    let w: i64 = cast(h.width, i64);
+    let ht: i64 = cast(h.height, i64);
+    let wu: u64 = h.width;
+    let hr: *f32 = h.r;
+    let hg: *f32 = h.g;
+    let hb: *f32 = h.b;
+
+    let cpx: f32 = cam.px; let cpy: f32 = cam.py; let cpz: f32 = cam.pz;
+    let rx: f32 = cam.rx; let ry: f32 = cam.ry; let rz: f32 = cam.rz;
+    let ux: f32 = cam.ux; let uy: f32 = cam.uy; let uz: f32 = cam.uz;
+    let fx: f32 = cam.fx; let fy: f32 = cam.fy; let fz: f32 = cam.fz;
+    let focal: f32 = cam.focal;
+    let hw: f32 = cam.half_w;
+    let hh: f32 = cam.half_h;
+
+    // Normalize star brightness across 8k / 16k / 32k presets so exposure stays gorgeous!
+    let count_scale: f32 = 0.24 * sqrt(16384.0 / cast(sim.count, f32));
+
+    let px_arr: *const f32 = sim.px;
+    let py_arr: *const f32 = sim.py;
+    let pz_arr: *const f32 = sim.pz;
+    let vx_arr: *const f32 = sim.vx;
+    let vy_arr: *const f32 = sim.vy;
+    let vz_arr: *const f32 = sim.vz;
+    let cr_arr: *const f32 = sim.cr;
+    let cg_arr: *const f32 = sim.cg;
+    let cb_arr: *const f32 = sim.cb;
+    let cls_arr: *const u8 = sim.size_cls;
+    let n: u64 = sim.count;
+
+    var i: u64 = 0;
+    loop {
+        if @unlikely(i >= n) { break; }
+
+        let dx: f32 = px_arr[i] - cpx;
+        let dy: f32 = py_arr[i] - cpy;
+        let dz: f32 = pz_arr[i] - cpz;
+
+        let cz: f32 = fma(dx, fx, fma(dy, fy, dz * fz));
+        if cz > 0.6 {
+            let inv_z: f32 = focal / cz;
+            let cx: f32 = fma(dx, rx, fma(dy, ry, dz * rz));
+            let cy: f32 = fma(dx, ux, fma(dy, uy, dz * uz));
+
+            let sx_f: f32 = fma(cx, inv_z, hw);
+            let sy_f: f32 = fma(-cy, inv_z, hh);
+            let ix: i64 = cast(sx_f, i64);
+            let iy: i64 = cast(sy_f, i64);
+
+            if ix >= 2 && ix < w - 2 && iy >= 2 && iy < ht - 2 {
+                // Depth perspective attenuation + subtle kinetic-energy heat shimmer
+                let v2: f32 = fma(vx_arr[i], vx_arr[i], fma(vy_arr[i], vy_arr[i], vz_arr[i] * vz_arr[i]));
+                let heat: f32 = min(v2 * 0.015, 0.55);
+                let persp: f32 = min(max(30.0 / cz, 0.45), 2.4) * count_scale;
+
+                let r0: f32 = (cr_arr[i] + heat * 0.45) * persp;
+                let g0: f32 = (cg_arr[i] + heat * 0.55) * persp;
+                let b0: f32 = (cb_arr[i] + heat * 0.75) * persp;
+
+                let cls: u8 = cls_arr[i];
+                let base_idx: u64 = cast(iy, u64) * wu + cast(ix, u64);
+
+                if cls == 0 {
+                    // Crisp 3x3 soft Gaussian star sprite
+                    add_px(hr, hg, hb, base_idx, r0, g0, b0);
+                    let r1: f32 = r0 * 0.38; let g1: f32 = g0 * 0.38; let b1: f32 = b0 * 0.38;
+                    add_px(hr, hg, hb, base_idx - 1,  r1, g1, b1);
+                    add_px(hr, hg, hb, base_idx + 1,  r1, g1, b1);
+                    add_px(hr, hg, hb, base_idx - wu, r1, g1, b1);
+                    add_px(hr, hg, hb, base_idx + wu, r1, g1, b1);
+                    let r2: f32 = r0 * 0.14; let g2: f32 = g0 * 0.14; let b2: f32 = b0 * 0.14;
+                    add_px(hr, hg, hb, base_idx - wu - 1, r2, g2, b2);
+                    add_px(hr, hg, hb, base_idx - wu + 1, r2, g2, b2);
+                    add_px(hr, hg, hb, base_idx + wu - 1, r2, g2, b2);
+                    add_px(hr, hg, hb, base_idx + wu + 1, r2, g2, b2);
+                } else if cls == 1 {
+                    // Luminous Giant Star: 5x5 radial glow + JWST-style diffraction cross!
+                    if ix >= 4 && ix < w - 4 && iy >= 4 && iy < ht - 4 {
+                        var oy: i64 = -2;
+                        loop {
+                            if oy > 2 { break; }
+                            var ox: i64 = -2;
+                            loop {
+                                if ox > 2 { break; }
+                                let d2: f32 = cast(ox * ox + oy * oy, f32);
+                                let wt: f32 = 1.0 / (1.0 + d2 * 0.85);
+                                let pidx: u64 = cast(iy + oy, u64) * wu + cast(ix + ox, u64);
+                                add_px(hr, hg, hb, pidx, r0 * wt, g0 * wt, b0 * wt);
+                                ox = ox + 1;
+                            }
+                            oy = oy + 1;
+                        }
+                        // Subtle 4-ray diffraction spikes (+/-3, +/-4 px)
+                        let s3: f32 = 0.22;
+                        add_px(hr, hg, hb, base_idx - 3, r0 * s3, g0 * s3, b0 * s3);
+                        add_px(hr, hg, hb, base_idx + 3, r0 * s3, g0 * s3, b0 * s3);
+                        add_px(hr, hg, hb, base_idx - wu * 3, r0 * s3, g0 * s3, b0 * s3);
+                        add_px(hr, hg, hb, base_idx + wu * 3, r0 * s3, g0 * s3, b0 * s3);
+                        let s4: f32 = 0.11;
+                        add_px(hr, hg, hb, base_idx - 4, r0 * s4, g0 * s4, b0 * s4);
+                        add_px(hr, hg, hb, base_idx + 4, r0 * s4, g0 * s4, b0 * s4);
+                        add_px(hr, hg, hb, base_idx - wu * 4, r0 * s4, g0 * s4, b0 * s4);
+                        add_px(hr, hg, hb, base_idx + wu * 4, r0 * s4, g0 * s4, b0 * s4);
+                    }
+                } else {
+                    // Galactic Supermassive Core: blazing 11x11 radial nebula bulge!
+                    let rc: f32 = r0 * 2.2; let gc: f32 = g0 * 2.2; let bc: f32 = b0 * 2.2;
+                    var oy: i64 = -7;
+                    loop {
+                        if oy > 7 { break; }
+                        let py_i: i64 = iy + oy;
+                        if py_i >= 0 && py_i < ht {
+                            var ox: i64 = -7;
+                            loop {
+                                if ox > 7 { break; }
+                                let px_i: i64 = ix + ox;
+                                if px_i >= 0 && px_i < w {
+                                    let d2: f32 = cast(ox * ox + oy * oy, f32);
+                                    if d2 <= 49.0 {
+                                        let wt: f32 = 1.0 / (1.0 + d2 * 0.28);
+                                        let pidx: u64 = cast(py_i, u64) * wu + cast(px_i, u64);
+                                        add_px(hr, hg, hb, pidx, rc * wt, gc * wt, bc * wt);
+                                    }
+                                }
+                                ox = ox + 1;
+                            }
+                        }
+                        oy = oy + 1;
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+
+    // Draw Interactive Supermassive Black Hole (blazing golden accretion ring + dark event horizon!)
+    if sim.bh_active != 0 {
+        let dx: f32 = sim.bh_x - cpx;
+        let dy: f32 = sim.bh_y - cpy;
+        let dz: f32 = sim.bh_z - cpz;
+        let cz: f32 = fma(dx, fx, fma(dy, fy, dz * fz));
+        if cz > 0.6 {
+            let inv_z: f32 = focal / cz;
+            let cx: f32 = fma(dx, rx, fma(dy, ry, dz * rz));
+            let cy: f32 = fma(dx, ux, fma(dy, uy, dz * uz));
+            let ix: i64 = cast(fma(cx, inv_z, hw), i64);
+            let iy: i64 = cast(fma(-cy, inv_z, hh), i64);
+            var oy: i64 = -22;
+            loop {
+                if oy > 22 { break; }
+                let py_i: i64 = iy + oy;
+                if py_i >= 0 && py_i < ht {
+                    var ox: i64 = -22;
+                    loop {
+                        if ox > 22 { break; }
+                        let px_i: i64 = ix + ox;
+                        if px_i >= 0 && px_i < w {
+                            let d: f32 = sqrt(cast(ox * ox + oy * oy, f32));
+                            let pidx: u64 = cast(py_i, u64) * wu + cast(px_i, u64);
+                            if d < 7.0 {
+                                // Pitch-black event horizon!
+                                hr[pidx] = 0.0; hg[pidx] = 0.0; hb[pidx] = 0.0;
+                            } else if d < 22.0 {
+                                // Glowing relativistic photon ring!
+                                let ring_d: f32 = abs(d - 9.5);
+                                let glow: f32 = 2.6 / (1.0 + ring_d * ring_d * 0.55);
+                                add_px(hr, hg, hb, pidx, glow * 1.45, glow * 0.72, glow * 0.25);
+                            }
+                        }
+                        ox = ox + 1;
+                    }
+                }
+                oy = oy + 1;
+            }
+        }
+    }
+}
+
+// 16-Wide AVX-512 ACES Filmic Tonemap + Deep Cosmic Space Tint + Gamma + BGRA Pack!
+@inline(never)
+@hot
+@fastmath
+fn hdr_tonemap_bgra_range(h: *HdrBuffer, start: u64, end: u64) -> void {
+    let hr: *const f32 = h.r;
+    let hg: *const f32 = h.g;
+    let hb: *const f32 = h.b;
+    let out: *u32 = h.fb_bgra;
+
+    let bg_r: f32x16 = splat(f32x16, 0.004);
+    let bg_g: f32x16 = splat(f32x16, 0.007);
+    let bg_b: f32x16 = splat(f32x16, 0.018);
+
+    let a_c: f32x16  = splat(f32x16, 2.51);
+    let b_c: f32x16  = splat(f32x16, 0.03);
+    let c_c: f32x16  = splat(f32x16, 2.43);
+    let d_c: f32x16  = splat(f32x16, 0.59);
+    let e_c: f32x16  = splat(f32x16, 0.14);
+    let z16: f32x16  = splat(f32x16, 0.0);
+    let o16: f32x16  = splat(f32x16, 1.0);
+    let c255: f32x16 = splat(f32x16, 255.0);
+    let sh16: u32x16 = splat(u32x16, 16);
+    let sh8: u32x16  = splat(u32x16, 8);
+
+    var i: u64 = start;
+    loop {
+        if @unlikely(i >= end) { break; }
+        let r: f32x16 = load_aligned(f32x16, ptr_add(hr, i)) + bg_r;
+        let g: f32x16 = load_aligned(f32x16, ptr_add(hg, i)) + bg_g;
+        let b: f32x16 = load_aligned(f32x16, ptr_add(hb, i)) + bg_b;
+
+        // ACES filmic tonemap: (x*(2.51*x + 0.03)) / (x*(2.43*x + 0.59) + 0.14)
+        let mr: f32x16 = min(max((r * fma(r, a_c, b_c)) / fma(r, fma(r, c_c, d_c), e_c), z16), o16);
+        let mg: f32x16 = min(max((g * fma(g, a_c, b_c)) / fma(g, fma(g, c_c, d_c), e_c), z16), o16);
+        let mb: f32x16 = min(max((b * fma(b, a_c, b_c)) / fma(b, fma(b, c_c, d_c), e_c), z16), o16);
+
+        // Gamma (~2.0 via fast sqrt) + 32-bit BGRA pack
+        let ur: u32x16 = cast(sqrt(mr) * c255, u32x16);
+        let ug: u32x16 = cast(sqrt(mg) * c255, u32x16);
+        let ub: u32x16 = cast(sqrt(mb) * c255, u32x16);
+        store_aligned(ptr_add(out, i), (ur << sh16) | (ug << sh8) | ub);
+        i = i + 16;
+    }
+}
+
+fn render_worker_run(job: *RenderJob) -> void {
+    let n: u64 = job.hdr.npixels;
+    let chunk: u64 = job.chunk_pixels;
+    loop {
+        let p0: u64 = atomic_add(&job.counter.next_idx, chunk, relaxed);
+        if p0 >= n { break; }
+        let p1: u64 = min(p0 + chunk, n);
+        if job.mode == 0 {
+            hdr_decay_range(job.hdr, p0, p1, job.decay);
+        } else {
+            hdr_tonemap_bgra_range(job.hdr, p0, p1);
+        }
+    }
+}

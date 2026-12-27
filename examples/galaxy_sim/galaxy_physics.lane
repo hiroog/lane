@@ -1,0 +1,194 @@
+// 100% Pure-Lane AVX-512 32-Target (2 ZMM) x 2-Source Register-Blocked All-Pairs N-Body Gravity Kernel
+// - Holds 32 target stars in 12 ZMM registers -> ZERO spills, ZERO horizontal reductions!
+// - Streams 2 source stars (j, j+1) per inner iteration via hardware vbroadcastss ({1to16})!
+// - Lock-free `atomic_add` multi-threaded tile scheduler + 16-wide AVX-512 symplectic integration!
+import "galaxy_scene.lane";
+
+struct align(64) AtomicWorkCounter {
+    next_idx: u64,
+}
+
+struct align(64) GravityJob {
+    counter: *AtomicWorkCounter,
+    sim: *GalaxySim,
+    dt: f32,
+    tile_size: u64,
+    phase: u32,
+}
+
+@inline(never)
+@hot
+@cc(fast)
+@fastmath
+fn nbody_accel_range_32x2(
+    px: *const f32, py: *const f32, pz: *const f32, mass: *const f32,
+    ax_out: *f32, ay_out: *f32, az_out: *f32,
+    n: u64, i_start: u64, i_end: u64,
+    g_const: f32, eps2: f32,
+    bh_active: u32, bh_x: f32, bh_y: f32, bh_z: f32, bh_mass: f32,
+) -> void {
+    let eps2_16: f32x16 = splat(f32x16, eps2);
+    let one16: f32x16   = splat(f32x16, 1.0);
+    let zero16: f32x16  = splat(f32x16, 0.0);
+    let g16: f32x16     = splat(f32x16, g_const);
+
+    var i: u64 = i_start;
+    loop {
+        if @unlikely(i >= i_end) { break; }
+
+        let ix0: f32x16 = load_aligned(f32x16, ptr_add(px, i));
+        let iy0: f32x16 = load_aligned(f32x16, ptr_add(py, i));
+        let iz0: f32x16 = load_aligned(f32x16, ptr_add(pz, i));
+
+        let ix1: f32x16 = load_aligned(f32x16, ptr_add(px, i + 16));
+        let iy1: f32x16 = load_aligned(f32x16, ptr_add(py, i + 16));
+        let iz1: f32x16 = load_aligned(f32x16, ptr_add(pz, i + 16));
+
+        var ax0: f32x16 = zero16; var ay0: f32x16 = zero16; var az0: f32x16 = zero16;
+        var ax1: f32x16 = zero16; var ay1: f32x16 = zero16; var az1: f32x16 = zero16;
+
+        var j: u64 = 0;
+        loop {
+            if @unlikely(j >= n) { break; }
+
+            // Source j+0 vs 32 target stars
+            let jx0: f32x16 = splat(f32x16, px[j]);
+            let jy0: f32x16 = splat(f32x16, py[j]);
+            let jz0: f32x16 = splat(f32x16, pz[j]);
+            let jm0: f32x16 = splat(f32x16, mass[j]);
+
+            let dx00: f32x16 = jx0 - ix0;
+            let dy00: f32x16 = jy0 - iy0;
+            let dz00: f32x16 = jz0 - iz0;
+            let r2_00: f32x16 = fma(dx00, dx00, fma(dy00, dy00, fma(dz00, dz00, eps2_16)));
+            let ir00: f32x16 = one16 / sqrt(r2_00);
+            let s00: f32x16  = (ir00 * ir00) * (ir00 * jm0);
+            ax0 = fma(dx00, s00, ax0);
+            ay0 = fma(dy00, s00, ay0);
+            az0 = fma(dz00, s00, az0);
+
+            let dx10: f32x16 = jx0 - ix1;
+            let dy10: f32x16 = jy0 - iy1;
+            let dz10: f32x16 = jz0 - iz1;
+            let r2_10: f32x16 = fma(dx10, dx10, fma(dy10, dy10, fma(dz10, dz10, eps2_16)));
+            let ir10: f32x16 = one16 / sqrt(r2_10);
+            let s10: f32x16  = (ir10 * ir10) * (ir10 * jm0);
+            ax1 = fma(dx10, s10, ax1);
+            ay1 = fma(dy10, s10, ay1);
+            az1 = fma(dz10, s10, az1);
+
+            // Source j+1 vs 32 target stars
+            let jx1: f32x16 = splat(f32x16, px[j + 1]);
+            let jy1: f32x16 = splat(f32x16, py[j + 1]);
+            let jz1: f32x16 = splat(f32x16, pz[j + 1]);
+            let jm1: f32x16 = splat(f32x16, mass[j + 1]);
+
+            let dx01: f32x16 = jx1 - ix0;
+            let dy01: f32x16 = jy1 - iy0;
+            let dz01: f32x16 = jz1 - iz0;
+            let r2_01: f32x16 = fma(dx01, dx01, fma(dy01, dy01, fma(dz01, dz01, eps2_16)));
+            let ir01: f32x16 = one16 / sqrt(r2_01);
+            let s01: f32x16  = (ir01 * ir01) * (ir01 * jm1);
+            ax0 = fma(dx01, s01, ax0);
+            ay0 = fma(dy01, s01, ay0);
+            az0 = fma(dz01, s01, az0);
+
+            let dx11: f32x16 = jx1 - ix1;
+            let dy11: f32x16 = jy1 - iy1;
+            let dz11: f32x16 = jz1 - iz1;
+            let r2_11: f32x16 = fma(dx11, dx11, fma(dy11, dy11, fma(dz11, dz11, eps2_16)));
+            let ir11: f32x16 = one16 / sqrt(r2_11);
+            let s11: f32x16  = (ir11 * ir11) * (ir11 * jm1);
+            ax1 = fma(dx11, s11, ax1);
+            ay1 = fma(dy11, s11, ay1);
+            az1 = fma(dz11, s11, az1);
+
+            j = j + 2;
+        }
+
+        // Optional interactive Supermassive Black Hole attractor (16-wide ZMM!)
+        if @unlikely(bh_active != 0) {
+            let bhx16: f32x16 = splat(f32x16, bh_x);
+            let bhy16: f32x16 = splat(f32x16, bh_y);
+            let bhz16: f32x16 = splat(f32x16, bh_z);
+            let bhm16: f32x16 = splat(f32x16, bh_mass);
+            let bhe16: f32x16 = splat(f32x16, eps2 * 2.5);
+
+            let bdx0: f32x16 = bhx16 - ix0;
+            let bdy0: f32x16 = bhy16 - iy0;
+            let bdz0: f32x16 = bhz16 - iz0;
+            let bir0: f32x16 = one16 / sqrt(fma(bdx0, bdx0, fma(bdy0, bdy0, fma(bdz0, bdz0, bhe16))));
+            let bs0: f32x16  = (bir0 * bir0) * (bir0 * bhm16);
+            ax0 = fma(bdx0, bs0, ax0);
+            ay0 = fma(bdy0, bs0, ay0);
+            az0 = fma(bdz0, bs0, az0);
+
+            let bdx1: f32x16 = bhx16 - ix1;
+            let bdy1: f32x16 = bhy16 - iy1;
+            let bdz1: f32x16 = bhz16 - iz1;
+            let bir1: f32x16 = one16 / sqrt(fma(bdx1, bdx1, fma(bdy1, bdy1, fma(bdz1, bdz1, bhe16))));
+            let bs1: f32x16  = (bir1 * bir1) * (bir1 * bhm16);
+            ax1 = fma(bdx1, bs1, ax1);
+            ay1 = fma(bdy1, bs1, ay1);
+            az1 = fma(bdz1, bs1, az1);
+        }
+
+        store_aligned(ptr_add(ax_out, i), ax0 * g16);
+        store_aligned(ptr_add(ay_out, i), ay0 * g16);
+        store_aligned(ptr_add(az_out, i), az0 * g16);
+        store_aligned(ptr_add(ax_out, i + 16), ax1 * g16);
+        store_aligned(ptr_add(ay_out, i + 16), ay1 * g16);
+        store_aligned(ptr_add(az_out, i + 16), az1 * g16);
+
+        i = i + 32;
+    }
+}
+
+// 16-Wide AVX-512 Symplectic Euler / Leapfrog Kick+Drift Integration
+@inline(never)
+@hot
+@fastmath
+fn nbody_integrate_16(
+    px: *f32, py: *f32, pz: *f32,
+    vx: *f32, vy: *f32, vz: *f32,
+    ax: *const f32, ay: *const f32, az: *const f32,
+    n: u64, dt: f32,
+) -> void {
+    let dt16: f32x16 = splat(f32x16, dt);
+    var i: u64 = 0;
+    loop {
+        if @unlikely(i >= n) { break; }
+        let nvx: f32x16 = fma(load_aligned(f32x16, ptr_add(ax, i)), dt16, load_aligned(f32x16, ptr_add(vx, i)));
+        let nvy: f32x16 = fma(load_aligned(f32x16, ptr_add(ay, i)), dt16, load_aligned(f32x16, ptr_add(vy, i)));
+        let nvz: f32x16 = fma(load_aligned(f32x16, ptr_add(az, i)), dt16, load_aligned(f32x16, ptr_add(vz, i)));
+        store_aligned(ptr_add(vx, i), nvx);
+        store_aligned(ptr_add(vy, i), nvy);
+        store_aligned(ptr_add(vz, i), nvz);
+
+        let npx: f32x16 = fma(nvx, dt16, load_aligned(f32x16, ptr_add(px, i)));
+        let npy: f32x16 = fma(nvy, dt16, load_aligned(f32x16, ptr_add(py, i)));
+        let npz: f32x16 = fma(nvz, dt16, load_aligned(f32x16, ptr_add(pz, i)));
+        store_aligned(ptr_add(px, i), npx);
+        store_aligned(ptr_add(py, i), npy);
+        store_aligned(ptr_add(pz, i), npz);
+        i = i + 16;
+    }
+}
+
+fn gravity_worker_run(job: *GravityJob) -> void {
+    let sim: *GalaxySim = job.sim;
+    let n: u64 = sim.count;
+    let tile: u64 = job.tile_size;
+    loop {
+        let i0: u64 = atomic_add(&job.counter.next_idx, tile, relaxed);
+        if i0 >= n { break; }
+        let i1: u64 = min(i0 + tile, n);
+        nbody_accel_range_32x2(
+            sim.px, sim.py, sim.pz, sim.mass,
+            sim.ax, sim.ay, sim.az,
+            n, i0, i1,
+            sim.g_const, sim.softening2,
+            sim.bh_active, sim.bh_x, sim.bh_y, sim.bh_z, sim.bh_mass,
+        );
+    }
+}
