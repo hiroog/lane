@@ -1,0 +1,453 @@
+// 4,096-Sphere Crystal Galaxy Scene + O(N) Morton-Code Radix Sort + 3-Level 16-Wide AVX-512 BVH (BVH16)
+// Hierarchy: 1 Root (16 mid-clusters) -> 16 Mid nodes (16 leaves each = 256 leaves) -> 256 Leaves (16 spheres each = 4,096 spheres)
+
+extern "C" fn malloc(size: u64) -> *u8;
+extern "C" fn free(ptr: *u8) -> void;
+extern "C" fn sinf(x: f32) -> f32;
+extern "C" fn cosf(x: f32) -> f32;
+
+fn alloc_aligned64(bytes: u64) -> *u8 {
+    let raw: *u8 = malloc(bytes + 72);
+    let addr: uptr = cast(raw, uptr) + 8;
+    let aligned_addr: uptr = (addr + 63) & ~cast(63, uptr);
+    let header: *uptr = cast(aligned_addr - 8, *uptr);
+    *header = cast(raw, uptr);
+    return cast(aligned_addr, *u8);
+}
+
+fn free_aligned64(ptr: *u8) -> void {
+    let header: *uptr = cast(cast(ptr, uptr) - 8, *uptr);
+    free(cast(*header, *u8));
+}
+
+// 16-wide SoA AABB block (exact 64-byte alignment per array -> 6 single 512-bit ZMM loads!)
+struct align(64) Aabb16 {
+    min_x: [f32; 16],
+    min_y: [f32; 16],
+    min_z: [f32; 16],
+    max_x: [f32; 16],
+    max_y: [f32; 16],
+    max_z: [f32; 16],
+}
+
+// Material types:
+//   0 = glossy diffuse
+//   1 = chrome / colored metal mirror
+//   2 = crystal dielectric glass (Snell refraction + Schlick Fresnel + Beer absorption)
+//   3 = emissive neon glow orb
+struct align(64) BvhScene {
+    // Sorted sphere geometry (SoA, 4,096 elements, 64B aligned)
+    sx: *f32,
+    sy: *f32,
+    sz: *f32,
+    sr: *f32,
+    sr2: *f32,
+    // Sorted sphere materials (SoA, 4,096 elements)
+    mr: *f32,
+    mg: *f32,
+    mb: *f32,
+    mparam: *f32, // reflectivity (for 0/1) or IOR (for 2) or emission strength (for 3)
+    mtype: *u8,
+    // Unsorted staging arrays (for clean Morton sorting / animation)
+    raw_sx: *f32,
+    raw_sy: *f32,
+    raw_sz: *f32,
+    raw_sr: *f32,
+    raw_mr: *f32,
+    raw_mg: *f32,
+    raw_mb: *f32,
+    raw_mparam: *f32,
+    raw_mtype: *u8,
+    // Scratch buffers for O(N) radix sort
+    morton: *u32,
+    morton_tmp: *u32,
+    order: *u32,
+    order_tmp: *u32,
+    // 3-Level 16-Wide BVH:
+    //   root: 1 Aabb16 covering 16 mid-clusters
+    //   mid: 16 Aabb16 covering 256 leaves (mid[c] holds leaves c*16 .. c*16+15)
+    root: Aabb16,
+    mid: *Aabb16,
+    count: u64,
+}
+
+@inline(always)
+fn xorshift32(state: *u32) -> u32 {
+    var x: u32 = *state;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 17);
+    x = x ^ (x << 5);
+    *state = x;
+    return x;
+}
+
+@inline(always)
+fn randf(state: *u32, lo: f32, hi: f32) -> f32 {
+    let r: u32 = xorshift32(state) & 16777215;
+    return lo + (cast(r, f32) * (1.0 / 16777216.0)) * (hi - lo);
+}
+
+@inline(always)
+fn set_raw_sphere(
+    s: *BvhScene, idx: u64,
+    x: f32, y: f32, z: f32, r: f32,
+    cr: f32, cg: f32, cb: f32, param: f32, mtype: u8,
+) -> void {
+    s.raw_sx[idx] = x;
+    s.raw_sy[idx] = y;
+    s.raw_sz[idx] = z;
+    s.raw_sr[idx] = r;
+    s.raw_mr[idx] = cr;
+    s.raw_mg[idx] = cg;
+    s.raw_mb[idx] = cb;
+    s.raw_mparam[idx] = param;
+    s.raw_mtype[idx] = mtype;
+}
+
+// Expand 16-bit integer to 32-bit 2D Morton component (1 zero bit between each bit)
+@inline(always)
+fn expand_bits16(v_in: u32) -> u32 {
+    var v: u32 = v_in & 65535;
+    v = (v | (v << 8)) & 16711935;  // 0x00FF00FF
+    v = (v | (v << 4)) & 252645135; // 0x0F0F0F0F
+    v = (v | (v << 2)) & 858993459; // 0x33333333
+    v = (v | (v << 1)) & 1431655765; // 0x55555555
+    return v;
+}
+
+// 32-bit 2D XZ Morton code: partitions the wide 96x96 galaxy into 16 non-overlapping 4x4 spatial quadrants!
+@inline(always)
+fn morton2d_xz(x: f32, z: f32, min_x: f32, min_z: f32, inv_x: f32, inv_z: f32) -> u32 {
+    let ix: u32 = cast(min(max((x - min_x) * inv_x, 0.0), 65535.0), u32);
+    let iz: u32 = cast(min(max((z - min_z) * inv_z, 0.0), 65535.0), u32);
+    return (expand_bits16(ix) << 1) | expand_bits16(iz);
+}
+
+// Fast O(N) 30-bit Morton Radix Sort (3 passes x 10-bit? Using 4 passes x 8-bit = 256 buckets -> super L1-friendly!)
+@inline(never)
+fn bvh16_rebuild(s: *BvhScene) -> void {
+    let n: u64 = s.count; // 4096
+
+    // 1. Compute global center bounds for Morton quantization
+    var bmin_x: f32 =  1.0e30; var bmin_y: f32 =  1.0e30; var bmin_z: f32 =  1.0e30;
+    var bmax_x: f32 = -1.0e30; var bmax_y: f32 = -1.0e30; var bmax_z: f32 = -1.0e30;
+    var i: u64 = 0;
+    loop {
+        if i >= n { break; }
+        let x: f32 = s.raw_sx[i];
+        let y: f32 = s.raw_sy[i];
+        let z: f32 = s.raw_sz[i];
+        bmin_x = min(bmin_x, x); bmax_x = max(bmax_x, x);
+        bmin_y = min(bmin_y, y); bmax_y = max(bmax_y, y);
+        bmin_z = min(bmin_z, z); bmax_z = max(bmax_z, z);
+        i = i + 1;
+    }
+    let inv_x: f32 = 65535.0 / max(bmax_x - bmin_x, 1.0e-4);
+    let inv_z: f32 = 65535.0 / max(bmax_z - bmin_z, 1.0e-4);
+
+    // 2. Compute 32-bit XZ Morton codes + initial identity order
+    i = 0;
+    loop {
+        if i >= n { break; }
+        s.morton[i] = morton2d_xz(s.raw_sx[i], s.raw_sz[i], bmin_x, bmin_z, inv_x, inv_z);
+        s.order[i] = cast(i, u32);
+        i = i + 1;
+    }
+
+    // 3. 4-pass 8-bit LSD Radix Sort (O(N), ~0.15 ms for 4,096 spheres!)
+    var hist: [u32; 256];
+    var pass: u32 = 0;
+    loop {
+        if pass >= 4 { break; }
+        let shift: u32 = pass * 8;
+        var b: u64 = 0;
+        loop { if b >= 256 { break; } hist[b] = 0; b = b + 1; }
+
+        let src_k: *u32 = select((pass & 1) == 0, s.morton, s.morton_tmp);
+        let dst_k: *u32 = select((pass & 1) == 0, s.morton_tmp, s.morton);
+        let src_v: *u32 = select((pass & 1) == 0, s.order, s.order_tmp);
+        let dst_v: *u32 = select((pass & 1) == 0, s.order_tmp, s.order);
+
+        i = 0;
+        loop {
+            if i >= n { break; }
+            let bucket: u64 = cast((src_k[i] >> shift) & 255, u64);
+            hist[bucket] = hist[bucket] + 1;
+            i = i + 1;
+        }
+        var sum: u32 = 0;
+        b = 0;
+        loop {
+            if b >= 256 { break; }
+            let c: u32 = hist[b];
+            hist[b] = sum;
+            sum = sum + c;
+            b = b + 1;
+        }
+        i = 0;
+        loop {
+            if i >= n { break; }
+            let k: u32 = src_k[i];
+            let bucket: u64 = cast((k >> shift) & 255, u64);
+            let dst_idx: u64 = cast(hist[bucket], u64);
+            hist[bucket] = hist[bucket] + 1;
+            dst_k[dst_idx] = k;
+            dst_v[dst_idx] = src_v[i];
+            i = i + 1;
+        }
+        pass = pass + 1;
+    }
+
+    // 4. Permute raw sphere arrays into Morton-sorted SoA arrays
+    i = 0;
+    loop {
+        if i >= n { break; }
+        let src: u64 = cast(s.order[i], u64);
+        let r: f32 = s.raw_sr[src];
+        s.sx[i]     = s.raw_sx[src];
+        s.sy[i]     = s.raw_sy[src];
+        s.sz[i]     = s.raw_sz[src];
+        s.sr[i]     = r;
+        s.sr2[i]    = r * r;
+        s.mr[i]     = s.raw_mr[src];
+        s.mg[i]     = s.raw_mg[src];
+        s.mb[i]     = s.raw_mb[src];
+        s.mparam[i] = s.raw_mparam[src];
+        s.mtype[i]  = s.raw_mtype[src];
+        i = i + 1;
+    }
+
+    // 5. Build 256 Leaf AABBs (stored in 16 Mid Aabb16 nodes) and 16 Mid AABBs (stored in Root Aabb16)
+    var c: u64 = 0;
+    loop {
+        if c >= 16 { break; }
+        let mnode: *Aabb16 = ptr_add(s.mid, c);
+        var c_min_x: f32 =  1.0e30; var c_min_y: f32 =  1.0e30; var c_min_z: f32 =  1.0e30;
+        var c_max_x: f32 = -1.0e30; var c_max_y: f32 = -1.0e30; var c_max_z: f32 = -1.0e30;
+
+        var lf: u64 = 0;
+        loop {
+            if lf >= 16 { break; }
+            let base: u64 = (c * 16 + lf) * 16;
+            var l_min_x: f32 =  1.0e30; var l_min_y: f32 =  1.0e30; var l_min_z: f32 =  1.0e30;
+            var l_max_x: f32 = -1.0e30; var l_max_y: f32 = -1.0e30; var l_max_z: f32 = -1.0e30;
+
+            var k: u64 = 0;
+            loop {
+                if k >= 16 { break; }
+                let idx: u64 = base + k;
+                let x: f32 = s.sx[idx];
+                let y: f32 = s.sy[idx];
+                let z: f32 = s.sz[idx];
+                let r: f32 = s.sr[idx];
+                l_min_x = min(l_min_x, x - r); l_max_x = max(l_max_x, x + r);
+                l_min_y = min(l_min_y, y - r); l_max_y = max(l_max_y, y + r);
+                l_min_z = min(l_min_z, z - r); l_max_z = max(l_max_z, z + r);
+                k = k + 1;
+            }
+
+            mnode.min_x[lf] = l_min_x; mnode.max_x[lf] = l_max_x;
+            mnode.min_y[lf] = l_min_y; mnode.max_y[lf] = l_max_y;
+            mnode.min_z[lf] = l_min_z; mnode.max_z[lf] = l_max_z;
+
+            c_min_x = min(c_min_x, l_min_x); c_max_x = max(c_max_x, l_max_x);
+            c_min_y = min(c_min_y, l_min_y); c_max_y = max(c_max_y, l_max_y);
+            c_min_z = min(c_min_z, l_min_z); c_max_z = max(c_max_z, l_max_z);
+            lf = lf + 1;
+        }
+
+        s.root.min_x[c] = c_min_x; s.root.max_x[c] = c_max_x;
+        s.root.min_y[c] = c_min_y; s.root.max_y[c] = c_max_y;
+        s.root.min_z[c] = c_min_z; s.root.max_z[c] = c_max_z;
+        c = c + 1;
+    }
+}
+
+fn bvh_scene_create() -> BvhScene {
+    let count: u64 = 4096; // Exact 16 x 16 x 16 = 4,096 spheres!
+    let fbytes: u64 = count * 4;
+    let bbytes: u64 = count;
+
+    var s: BvhScene;
+    s.count = count;
+    s.sx = cast(alloc_aligned64(fbytes), *f32);
+    s.sy = cast(alloc_aligned64(fbytes), *f32);
+    s.sz = cast(alloc_aligned64(fbytes), *f32);
+    s.sr = cast(alloc_aligned64(fbytes), *f32);
+    s.sr2 = cast(alloc_aligned64(fbytes), *f32);
+    s.mr = cast(alloc_aligned64(fbytes), *f32);
+    s.mg = cast(alloc_aligned64(fbytes), *f32);
+    s.mb = cast(alloc_aligned64(fbytes), *f32);
+    s.mparam = cast(alloc_aligned64(fbytes), *f32);
+    s.mtype = alloc_aligned64(bbytes);
+
+    s.raw_sx = cast(alloc_aligned64(fbytes), *f32);
+    s.raw_sy = cast(alloc_aligned64(fbytes), *f32);
+    s.raw_sz = cast(alloc_aligned64(fbytes), *f32);
+    s.raw_sr = cast(alloc_aligned64(fbytes), *f32);
+    s.raw_mr = cast(alloc_aligned64(fbytes), *f32);
+    s.raw_mg = cast(alloc_aligned64(fbytes), *f32);
+    s.raw_mb = cast(alloc_aligned64(fbytes), *f32);
+    s.raw_mparam = cast(alloc_aligned64(fbytes), *f32);
+    s.raw_mtype = alloc_aligned64(bbytes);
+
+    s.morton = cast(alloc_aligned64(fbytes), *u32);
+    s.morton_tmp = cast(alloc_aligned64(fbytes), *u32);
+    s.order = cast(alloc_aligned64(fbytes), *u32);
+    s.order_tmp = cast(alloc_aligned64(fbytes), *u32);
+    s.mid = cast(alloc_aligned64(16 * sizeof(Aabb16)), *Aabb16);
+
+    // --- Hero Centerpiece: Crystal Glass + Chrome + Gold + Glowing Core ---
+    // 0: Giant Crystal Glass Orb (centerpiece! Refracts the entire 4,096-sphere galaxy!)
+    set_raw_sphere(&s, 0,  0.0,  2.2,  0.0, 2.2,   0.92, 0.98, 1.00, 1.50, 2);
+    // 1: Floating Pure Chrome Mirror (left)
+    set_raw_sphere(&s, 1, -4.4,  1.65, 1.2, 1.65,  0.96, 0.97, 1.00, 0.92, 1);
+    // 2: Floating Rose-Gold Metal Mirror (right)
+    set_raw_sphere(&s, 2,  4.4,  1.65, 1.0, 1.65,  0.98, 0.74, 0.50, 0.85, 1);
+    // 3: Secondary Emerald Crystal Glass Orb (front-right)
+    set_raw_sphere(&s, 3,  2.4,  1.10,-3.2, 1.10,  0.75, 1.00, 0.90, 1.48, 2);
+    // 4: Sapphire Crystal Glass Orb (front-left)
+    set_raw_sphere(&s, 4, -2.5,  1.10,-3.0, 1.10,  0.78, 0.88, 1.00, 1.52, 2);
+    // 5: Radiant Sun-Amber Emissive Orb (hovering above centerpiece)
+    set_raw_sphere(&s, 5,  0.0,  5.6, -0.5, 0.65,  1.00, 0.72, 0.30, 3.20, 3);
+    // 6: Electric Cyan Emissive Orb (back-left)
+    set_raw_sphere(&s, 6, -5.5,  3.8,  4.5, 0.55,  0.20, 0.88, 1.00, 3.00, 3);
+    // 7: Magenta Emissive Orb (back-right)
+    set_raw_sphere(&s, 7,  5.5,  3.8,  4.5, 0.55,  1.00, 0.25, 0.78, 3.00, 3);
+
+    var seed: u32 = 123456789;
+
+    // 8..263: Floating Crystal & Chrome Cathedral Arch Ring (256 medium orbs)
+    var k: u64 = 0;
+    loop {
+        if k >= 256 { break; }
+        let kf: f32 = cast(k, f32);
+        let arm: u64 = k & 3;
+        let angle: f32 = kf * 0.145 + cast(arm, f32) * 1.5707963;
+        let dist: f32 = 7.4 + (kf * 0.068);
+        let x: f32 = cosf(angle) * dist + randf(&seed, -0.45, 0.45);
+        let z: f32 = sinf(angle) * dist + randf(&seed, -0.45, 0.45);
+        let r: f32 = 0.28 + 0.24 * abs(sinf(kf * 0.37));
+        let wave_y: f32 = 1.4 + 2.6 * (0.5 + 0.5 * sinf(angle * 2.0 + kf * 0.05));
+        let y: f32 = select((k & 1) == 0, r, r + wave_y);
+
+        var mtype: u8 = 0;
+        var param: f32 = 0.28;
+        let roll: u32 = xorshift32(&seed) & 15;
+        if roll < 3 {
+            mtype = 2; param = 1.50; // Crystal glass
+        } else if roll < 7 {
+            mtype = 1; param = 0.82; // Chrome/metallic mirror
+        } else if roll == 15 {
+            mtype = 3; param = 2.40; // Neon glow
+        }
+
+        let cr: f32 = 0.48 + 0.48 * sinf(angle * 1.1 + 0.0);
+        let cg: f32 = 0.48 + 0.48 * sinf(angle * 1.1 + 2.094);
+        let cb: f32 = 0.48 + 0.48 * sinf(angle * 1.1 + 4.188);
+        set_raw_sphere(&s, 8 + k, x, y, z, r, cr, cg, cb, param, mtype);
+        k = k + 1;
+    }
+
+    // 264..4095: 3,832 Jewel-like Galaxy & Garden Spheres spanning a rich 3D field!
+    k = 0;
+    loop {
+        if k >= 3832 { break; }
+        let kf: f32 = cast(k, f32);
+        let arm: f32 = cast(k & 7, f32) * 0.78539816;
+        let t: f32 = kf / 3832.0;
+        let dist: f32 = 8.2 + sqrt(t) * 44.0;
+        let swirl: f32 = dist * 0.17 + arm + randf(&seed, -0.38, 0.38);
+        let x: f32 = cosf(swirl) * dist + randf(&seed, -1.2, 1.2);
+        let z: f32 = sinf(swirl) * dist + randf(&seed, -1.2, 1.2);
+        let r: f32 = randf(&seed, 0.14, 0.44);
+
+        // Keep orbit camera lane (dist 10..15, y 2..5.5) clear of random floating orbs!
+        let is_float: bool = (xorshift32(&seed) & 3) == 0 && (dist > 16.0 || dist < 9.5);
+        let ribbon_y: f32 = 1.2 + 5.5 * (0.5 + 0.5 * sinf(swirl * 1.5 + dist * 0.12)) + randf(&seed, 0.0, 2.5);
+        let y: f32 = select(is_float, r + ribbon_y, r);
+
+        var mtype: u8 = 0;
+        var param: f32 = 0.25;
+        let roll: u32 = xorshift32(&seed) & 31;
+        if roll < 4 {
+            mtype = 2; param = 1.50; // Crystal glass
+        } else if roll < 11 {
+            mtype = 1; param = 0.80; // Metal mirror
+        } else if roll == 31 {
+            mtype = 3; param = 2.60; // Glowing star orb
+        }
+
+        let hue: f32 = swirl * 0.8 + dist * 0.09;
+        let cr: f32 = min(max(0.52 + 0.45 * cosf(hue + 0.0), 0.12), 1.0);
+        let cg: f32 = min(max(0.52 + 0.45 * cosf(hue + 2.094), 0.12), 1.0);
+        let cb: f32 = min(max(0.52 + 0.45 * cosf(hue + 4.188), 0.12), 1.0);
+        set_raw_sphere(&s, 264 + k, x, y, z, r, cr, cg, cb, param, mtype);
+        k = k + 1;
+    }
+
+    bvh16_rebuild(&s);
+    return s;
+}
+
+// Smooth realtime animation of hero orbs & cathedral ring + <0.3ms full BVH16 rebuild!
+fn bvh_scene_animate(s: *BvhScene, t_sec: f32) -> void {
+    // Centerpiece crystal orb gentle float
+    s.raw_sy[0] = 2.2 + 0.22 * sinf(t_sec * 1.3);
+    // Flanking mirrors gentle counter-float
+    s.raw_sy[1] = 1.65 + 0.25 * sinf(t_sec * 1.7 + 1.0);
+    s.raw_sy[2] = 1.65 + 0.25 * sinf(t_sec * 1.7 + 3.5);
+    // Orbiting emissive neon lights above!
+    let la: f32 = t_sec * 0.7;
+    s.raw_sx[5] = cosf(la) * 2.2;
+    s.raw_sz[5] = sinf(la) * 2.2;
+    s.raw_sy[5] = 5.4 + 0.4 * sinf(t_sec * 2.1);
+
+    s.raw_sx[6] = cosf(la + 2.094) * 5.8;
+    s.raw_sz[6] = sinf(la + 2.094) * 5.8;
+    s.raw_sx[7] = cosf(la + 4.188) * 5.8;
+    s.raw_sz[7] = sinf(la + 4.188) * 5.8;
+
+    // Gentle wave on the inner 64 cathedral ring orbs
+    var k: u64 = 0;
+    loop {
+        if k >= 64 { break; }
+        if (k & 1) == 1 {
+            let kf: f32 = cast(k, f32);
+            let r: f32 = s.raw_sr[8 + k];
+            s.raw_sy[8 + k] = r + 2.2 + 1.4 * sinf(t_sec * 1.8 + kf * 0.35);
+        }
+        k = k + 1;
+    }
+
+    bvh16_rebuild(s);
+}
+
+fn bvh_scene_destroy(s: *BvhScene) -> void {
+    free_aligned64(cast(s.sx, *u8));
+    free_aligned64(cast(s.sy, *u8));
+    free_aligned64(cast(s.sz, *u8));
+    free_aligned64(cast(s.sr, *u8));
+    free_aligned64(cast(s.sr2, *u8));
+    free_aligned64(cast(s.mr, *u8));
+    free_aligned64(cast(s.mg, *u8));
+    free_aligned64(cast(s.mb, *u8));
+    free_aligned64(cast(s.mparam, *u8));
+    free_aligned64(s.mtype);
+
+    free_aligned64(cast(s.raw_sx, *u8));
+    free_aligned64(cast(s.raw_sy, *u8));
+    free_aligned64(cast(s.raw_sz, *u8));
+    free_aligned64(cast(s.raw_sr, *u8));
+    free_aligned64(cast(s.raw_mr, *u8));
+    free_aligned64(cast(s.raw_mg, *u8));
+    free_aligned64(cast(s.raw_mb, *u8));
+    free_aligned64(cast(s.raw_mparam, *u8));
+    free_aligned64(s.raw_mtype);
+
+    free_aligned64(cast(s.morton, *u8));
+    free_aligned64(cast(s.morton_tmp, *u8));
+    free_aligned64(cast(s.order, *u8));
+    free_aligned64(cast(s.order_tmp, *u8));
+    free_aligned64(cast(s.mid, *u8));
+}

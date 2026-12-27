@@ -1,6 +1,6 @@
 # Lane
 
-**Lane** は、**「AIがコードを書いて直接最適化する」ことを前提に設計された、Cライク・CPU非依存の性能特化プログラミング言語**です（現在 v0.4 プロトタイプ）。
+**Lane** は、**「AIがコードを書いて直接最適化する」ことを前提に設計された、Cライク・CPU非依存の性能特化プログラミング言語**です（現在 v0.5 プロトタイプ）。
 
 > **基本思想**: コンパイラの自動最適化よりも、今後のAIの能力向上のほうが速い。
 > コンパイラが複雑な解析や勝手な変形（自動ベクトル化・自動展開・UB前提の最適化）でAIの意図を邪魔するのではなく、**言語仕様を極限までシンプルかつ明示的にし、コンパイラは「忠実な変換器＋AI向けフィードバック器」に徹する**。
@@ -53,7 +53,14 @@
 | **レイ vs 球体群 交差判定（4,096球×2,048レイ, 1T）** | 5.54 ms (tuned 5.41 ms) | **0.286 ms** (29.37 G/s) | **19.41x** (tuned 比 **18.95x**) | 32レイ×16球パケット + `%k` `kortestw`（Zen 5 FMAルーフライン9割超） |
 | **100% Lane 3Dレイトレーサー（1280×720 4xAA 4反射, 1T）** | 538.68 ms (1.86 FPS) | **57.57 ms** (17.37 FPS) | **9.36x** | 16-Ray Wavefront 512-bit シェーディング＋`sqrt`レスシャドウ（1Tで16T C超え） |
 | **100% Lane 3Dレイトレーサー（同上, 16T 並列, WSL2）** | 76.30 ms (13.11 FPS) | **8.19 ms** (122.07 FPS) | **9.32x** (1T C 比 **65.8x**) | `atomic_add` ロックフリー動的ワークスティーリング（1T/16T ビット完全一致） |
-| **100% Lane 3Dレイトレーサー（同上, 16T, ネイティブ Windows）** | — | **7.70 ms** (129.87 FPS) | 1T: **51.72 ms** (19.33 FPS) | LLVM 23 + Win32 `CreateThread`（WSL2 と共通コア・`vcvarsall` 不要で自動リンク） |
+| **100% Lane 3Dレイトレーサー（同上, 16T, ネイティブ Windows）** | — | **7.61 ms** (131.34 FPS) | 1T: **51.72 ms** (19.33 FPS) | LLVM 23 + `@fastmath` + Win32 `CreateThread`（WSL2 と共通コア・`vcvarsall` 不要で自動リンク） |
+| **100% Lane 4,096球 BVH16 + ガラス屈折（1280×720 6反射, 16T Win）** | — | **17.57 ms** (56.9 FPS, 1xAA) | 4xAA: **68.13 ms** (14.7 FPS) | 3段16-wide AVX-512 `BVH16`（毎フレーム再構築 **0.035 ms**）・Snell屈折/Fresnel/全反射/発光ネオン |
+
+### 100% Lane 製 4,096球 BVH16 + クリスタルガラス屈折 リアルタイム 3D レイトレーサー
+
+![4,096-Sphere BVH16 Crystal Galaxy](examples/bvh_raytracer/render_bvh.png)
+
+> `bin\lane.cmd run examples\bvh_raytracer\realtime_win.lane -l user32 -l gdi32` 一発でリアルタイム 3D ウィンドウが起動（100% Pure Lane・4ファイル構成）。2D XZ Morton ソート + 3段16-wide AVX-512 `BVH16` を **0.035 ms（35 µs）** で動的再構築しつつ、4,096球＋透明ガラス屈折（Snell + Fresnel + Beer-Lambert 吸収）＋クローム鏡面＋発光ネオンを 1280×720・6バウンスで **56.9 FPS（1xAA）** リアルタイム描画します。
 
 ### 100% Lane 製 3D レイトレーサー出力サンプル（1280×720, 4xAA, 64球, 4バウンス反射・影）
 
@@ -72,8 +79,9 @@ Linux / WSL2 / macOS に加え、**ネイティブ Windows（`bin\lane.cmd` / `p
 # ネイティブ Windows（通常の PowerShell からそのまま実行可能・vcvarsall 不要）
 bin\lane.cmd run examples\vm_demo\main.lane
 bin\lane.cmd run examples\raytracer\main_win.lane                           # 100% Lane 3D レイトレーサー（Win32 並列・130 FPS）
-bin\lane.cmd run examples\raytracer\realtime_win.lane -l user32 -l gdi32   # 100% Lane リアルタイム 3D ウィンドウ（操作可能！）
-python -m unittest discover -s tests -v                                     # 全 20 テスト PASS
+bin\lane.cmd run examples\raytracer\realtime_win.lane -l user32 -l gdi32        # 100% Lane リアルタイム 3D ウィンドウ（64球・133〜480 FPS）
+bin\lane.cmd run examples\bvh_raytracer\realtime_win.lane -l user32 -l gdi32    # 4,096球 BVH16 + クリスタルガラス屈折 リアルタイムウィンドウ
+python -m unittest discover -s tests -v                                         # 全 23 テスト PASS（ARM64 NEON / Wasm SIMD128 クロス検証含む）
 ```
 
 ```bash
@@ -121,12 +129,13 @@ fn integrate_x(px: *f32, vx: *const f32, count: u64, dt: f32) -> void {
 ## ドキュメント・ディレクトリ構成
 
 - [DESIGN.md](DESIGN.md) — 設計思想・決定事項・ロードマップメモ
-- [docs/LANGUAGE.md](docs/LANGUAGE.md) — **Lane v0.4 言語リファレンス**（型・構文・SIMD・Atomic/Fence・ディレクティブ・CLI・JSONレポート仕様）
-- `lane/` — コンパイラ本体（Python フロントエンド → LLVM IR → `clang` ネイティブ化）
+- [docs/LANGUAGE.md](docs/LANGUAGE.md) — **Lane v0.5 言語リファレンス**（型・`union`・SIMD・`compress_store`・`@fastmath`・Atomic/Fence・CLI・JSONレポート仕様）
+- `lane/` — コンパイラ本体（Python フロントエンド → LLVM IR → `clang` ネイティブ化・x86_64 / ARM64 / Wasm 対応）
 - `bin/lane` — CLI エントリポイント
 - `tools/lane_eval.py` — AI 最適化ループ用のビルド・レポート・ベンチマーク評価ツール
 - `examples/` — デモおよび C (`clang -O3`) 比較ベンチマーク集
-  - `examples/raytracer/` — **100% Lane マルチファイル 3D レイトレーサー**（1280×720 4xAA、6コア 92.7ms / 10.8 FPS、3.16x vs 6T C `-O3`）
+  - `examples/bvh_raytracer/` — **100% Lane 4,096球 BVH16 + クリスタルガラス屈折リアルタイム 3D レイトレーサー**（16-wide AVX-512 BVH16 動的再構築 0.035 ms、1280×720 6反射 56.9 FPS）
+  - `examples/raytracer/` — **100% Lane マルチファイル 3D レイトレーサー**（1280×720 4xAA、16T Win 7.61 ms / 131 FPS、リアルタイム版 133〜480 FPS）
   - `examples/particle_bench/` — 3D SoA パーティクル積分
   - `examples/collision_bench/` — 3D 地面バウンド＋球体衝突物理
   - `examples/ray_bench/` — レイ vs 球体群 交差判定（10.5x）
