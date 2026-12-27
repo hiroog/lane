@@ -1,0 +1,147 @@
+// 100% Pure-Lane v0.6 Cornell Gallery Scene (16 Hero Spheres = Exact 1 ZMM Register + 6 Analytic Walls)
+// Showcases Lane v0.6: module `const`, `[...]` array/SIMD literals, `while`, `+=`, `0x` hex!
+
+extern "C" fn malloc(size: u64) -> *u8;
+extern "C" fn free(ptr: *u8) -> void;
+extern "C" fn sinf(x: f32) -> f32;
+extern "C" fn cosf(x: f32) -> f32;
+
+// Room dimensions: x in [-4.5, 4.5], y in [0.0, 5.0], z in [-4.5, 4.5]
+const ROOM_HALF_X: f32 = 4.5;
+const ROOM_H: f32      = 5.0;
+const ROOM_HALF_Z: f32 = 4.5;
+
+// Overhead ceiling area light rectangle (y = ROOM_H - 0.01)
+const LIGHT_HALF_X: f32 = 1.45;
+const LIGHT_HALF_Z: f32 = 1.25;
+const LIGHT_Y: f32      = 4.99;
+const LIGHT_AREA: f32   = (LIGHT_HALF_X * 2.0) * (LIGHT_HALF_Z * 2.0);
+
+const PI: f32     = 3.14159265;
+const TWO_PI: f32 = 6.28318530;
+const INV_PI: f32 = 0.31830989;
+
+// Material types:
+//   0 = Lambertian Matte Diffuse (shows off GI color bleeding & soft shadows!)
+//   1 = Glossy / Brushed Metal (roughness in mparam)
+//   2 = Dielectric Crystal Glass (IOR in mparam, Snell + Schlick Fresnel + TIR)
+//   3 = Emissive Local Light Orb (emission multiplier in mparam)
+const MAT_DIFFUSE: u8  = 0;
+const MAT_METAL: u8    = 1;
+const MAT_GLASS: u8    = 2;
+const MAT_EMISSIVE: u8 = 3;
+
+fn alloc_aligned64(bytes: u64) -> *u8 {
+    let raw: *u8 = malloc(bytes + 72);
+    let addr: uptr = cast(raw, uptr) + 8;
+    let aligned_addr: uptr = (addr + 63) & ~cast(63, uptr);
+    let header: *uptr = cast(aligned_addr - 8, *uptr);
+    *header = cast(raw, uptr);
+    return cast(aligned_addr, *u8);
+}
+
+fn free_aligned64(ptr: *u8) -> void {
+    let header: *uptr = cast(cast(ptr, uptr) - 8, *uptr);
+    free(cast(*header, *u8));
+}
+
+// All 16 spheres fit in 5 cache lines -> ONE single 512-bit ZMM intersection pass!
+struct align(64) PtScene {
+    sx: [f32; 16],
+    sy: [f32; 16],
+    sz: [f32; 16],
+    sr: [f32; 16],
+    sr2: [f32; 16],
+    mr: [f32; 16],
+    mg: [f32; 16],
+    mb: [f32; 16],
+    mparam: [f32; 16], // roughness (metal), IOR (glass), emission (emissive)
+    mtype: [u8; 16],
+    // Ceiling area light radiance (varies by lighting mood)
+    light_r: f32,
+    light_g: f32,
+    light_b: f32,
+    light_mood: u32, // 0 = Warm Gallery, 1 = Moody Neon Studio, 2 = Golden Hour Spotlight
+    // Wall colors (left / right / neutral)
+    left_r: f32, left_g: f32, left_b: f32,
+    right_r: f32, right_g: f32, right_b: f32,
+}
+
+@inline(always)
+fn set_sphere(
+    s: *PtScene, idx: u64,
+    x: f32, y: f32, z: f32, r: f32,
+    cr: f32, cg: f32, cb: f32, param: f32, mtype: u8,
+) -> void {
+    s.sx[idx] = x;
+    s.sy[idx] = y;
+    s.sz[idx] = z;
+    s.sr[idx] = r;
+    s.sr2[idx] = r * r;
+    s.mr[idx] = cr;
+    s.mg[idx] = cg;
+    s.mb[idx] = cb;
+    s.mparam[idx] = param;
+    s.mtype[idx] = mtype;
+}
+
+fn pt_scene_apply_mood(s: *PtScene, mood: u32) -> void {
+    s.light_mood = mood;
+    if mood == 0 {
+        // Mood 0: Classic Warm Cornell Gallery (Rich Ruby Left + Emerald Right + Warm Ceiling Softbox)
+        s.light_r = 12.5; s.light_g = 11.4; s.light_b = 9.8;
+        s.left_r  = 0.84; s.left_g  = 0.13; s.left_b  = 0.12;
+        s.right_r = 0.12; s.right_g = 0.72; s.right_b = 0.42;
+        // Accent glowing orbs moderate
+        s.mparam[6] = 6.5;
+        s.mparam[7] = 6.5;
+    } else if mood == 1 {
+        // Mood 1: Cyberpunk Neon Studio (Dim ceiling + Blazing Cyan & Magenta Local GI Lights!)
+        s.light_r = 2.6;  s.light_g = 2.8;  s.light_b = 3.8;
+        s.left_r  = 0.78; s.left_g  = 0.14; s.left_b  = 0.58;
+        s.right_r = 0.10; s.right_g = 0.62; s.right_b = 0.86;
+        s.mparam[6] = 22.0;
+        s.mparam[7] = 22.0;
+    } else {
+        // Mood 2: Sunlit Studio Gold (Bright warm softbox + Cobalt Left + Amber Right)
+        s.light_r = 15.0; s.light_g = 12.2; s.light_b = 8.4;
+        s.left_r  = 0.14; s.left_g  = 0.34; s.left_b  = 0.85;
+        s.right_r = 0.88; s.right_g = 0.54; s.right_b = 0.12;
+        s.mparam[6] = 10.0;
+        s.mparam[7] = 8.0;
+    }
+}
+
+fn pt_scene_create() -> PtScene {
+    var s: PtScene;
+
+    // 0: Hero Giant Crystal Glass Orb (centerpiece! Refracts red/green GI & walls!)
+    set_sphere(&s, 0,  -0.15, 1.15,  0.15, 1.15,  0.96, 0.99, 1.00, 1.52, MAT_GLASS);
+    // 1: Brushed 24k Gold Metal Orb (back-left — glossy soft reflections!)
+    set_sphere(&s, 1,  -2.30, 1.05,  1.65, 1.05,  0.98, 0.78, 0.34, 0.16, MAT_METAL);
+    // 2: Pure Chrome Mirror Orb (back-right — crisp reflections of the illuminated gallery!)
+    set_sphere(&s, 2,   2.25, 1.05,  1.60, 1.05,  0.96, 0.97, 0.99, 0.02, MAT_METAL);
+    // 3: Matte Gallery Ceramic Orb (front-right — showcases lush red/green color bleeding & soft shadows!)
+    set_sphere(&s, 3,   1.85, 0.78, -0.95, 0.78,  0.88, 0.86, 0.82, 0.00, MAT_DIFFUSE);
+    // 4: Sapphire Crystal Glass Orb (front-left)
+    set_sphere(&s, 4,  -1.95, 0.72, -1.05, 0.72,  0.76, 0.88, 1.00, 1.48, MAT_GLASS);
+    // 5: Brushed Rose-Copper Metal Orb (back-center)
+    set_sphere(&s, 5,   0.05, 0.85,  2.45, 0.85,  0.95, 0.54, 0.44, 0.24, MAT_METAL);
+    // 6: Warm Sunset-Amber Emissive Orb (casts real orange GI light!)
+    set_sphere(&s, 6,  -3.25, 0.48,  0.10, 0.48,  1.00, 0.46, 0.14, 6.50, MAT_EMISSIVE);
+    // 7: Electric Cyan Emissive Orb (casts real cyan GI light!)
+    set_sphere(&s, 7,   3.25, 0.48,  0.15, 0.48,  0.16, 0.86, 1.00, 6.50, MAT_EMISSIVE);
+
+    // 8..15: Curated Museum Gems & Accents (matte terracotta, frosted emerald glass, satin silver, pearls)
+    set_sphere(&s, 8,  -0.95, 0.42, -1.95, 0.42,  0.88, 0.34, 0.24, 0.00, MAT_DIFFUSE);
+    set_sphere(&s, 9,   0.85, 0.44, -1.85, 0.44,  0.78, 1.00, 0.88, 1.50, MAT_GLASS);
+    set_sphere(&s, 10, -2.85, 0.46, -2.15, 0.46,  0.92, 0.93, 0.96, 0.12, MAT_METAL);
+    set_sphere(&s, 11,  2.95, 0.46, -2.10, 0.46,  0.22, 0.46, 0.88, 0.00, MAT_DIFFUSE);
+    set_sphere(&s, 12, -1.15, 0.36,  1.45, 0.36,  0.92, 0.82, 0.36, 0.00, MAT_DIFFUSE);
+    set_sphere(&s, 13,  1.15, 0.36,  1.45, 0.36,  0.96, 0.56, 0.82, 0.08, MAT_METAL);
+    set_sphere(&s, 14, -3.20, 0.58,  2.75, 0.58,  0.86, 0.85, 0.82, 0.00, MAT_DIFFUSE);
+    set_sphere(&s, 15,  3.20, 0.58,  2.75, 0.58,  0.94, 0.84, 0.52, 0.32, MAT_METAL);
+
+    pt_scene_apply_mood(&s, 0);
+    return s;
+}

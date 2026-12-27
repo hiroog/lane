@@ -56,6 +56,13 @@
 | **100% Lane 3Dレイトレーサー（同上, 16T, ネイティブ Windows）** | — | **7.61 ms** (131.34 FPS) | 1T: **51.72 ms** (19.33 FPS) | LLVM 23 + `@fastmath` + Win32 `CreateThread`（WSL2 と共通コア・`vcvarsall` 不要で自動リンク） |
 | **100% Lane 4,096球 BVH16 + ガラス屈折（1280×720 6反射, 16T Win）** | — | **6.54 ms** (**153.0 FPS**, 1xAA) | 4xAA: **24.13 ms** (**41.4 FPS**) | 4×4 16レイパケット BVH16＋コーンカリング＋並列シャドウ＆仮想カメラ床反射＋解析ガラス屈折（動的再構築 **0.035 ms**） |
 | **100% Lane 3D N-Body 銀河衝突（16,384星・厳密 $O(N^2)$・16T Win）** | — | **2.82 ms** (**354.4 FPS**) | 物理 **2.37 ms** (**113.1 Gpairs/s**) | v0.6 `rsqrt_approx`（1命令 `vrsqrt14ps`）+ `32×2` AVX-512（換算 **2.26 TFLOP/s**）＋16T HDR Bloom & ACES |
+| **100% Lane リアルタイム・パストレーサー（1280×720 7反射 GI, 16T Win）** | — | **18.67 ms** (**53.6 FPS**, 1spp+Denoise) | 128 spp 収束 **1.92 秒** | 1-ZMM 16球交差＋NEE 面光源サンプリング＋16-wide G-Buffer エッジ保持 À-Trous デノイザ（**60.5M パス/秒**） |
+
+### 100% Lane v0.6 製 リアルタイム・モンテカルロ・パストレーサー（本物の GI・色移り・ソフトシャドウ・集光・DOF）
+
+![Realtime Monte Carlo Path Tracer](examples/pathtracer/render_pt.png)
+
+> `bin\lane.cmd run examples\pathtracer\realtime_win.lane -l user32 -l gdi32` 一発で起動（100% Pure Lane v0.6・4ファイル構成）。GPU なしで **本物のグローバルイルミネーション（色移り・面光源ソフトシャドウ・ガラス集光コースティクス・ブラシ仕上げ金属・薄レンズ被写界深度ボケ）** を **60.5M パス/秒** で計算。操作中は 16-wide AVX-512 エッジ保持 À-Trous デノイザで **53.6 FPS** リアルタイム描画し、カメラを止めると約 1.9 秒で 128 spp のフォトリアル GI へ収束します。
 
 ### 100% Lane 製 3D 銀河衝突シミュレーション（16,384〜32,768星・厳密 $O(N^2)$ 重力・113 Gpairs/s）
 
@@ -89,6 +96,7 @@ bin\lane.cmd run examples\raytracer\main_win.lane                           # 10
 bin\lane.cmd run examples\raytracer\realtime_win.lane -l user32 -l gdi32        # 100% Lane リアルタイム 3D ウィンドウ（64球・133〜480 FPS）
 bin\lane.cmd run examples\bvh_raytracer\realtime_win.lane -l user32 -l gdi32    # 4,096球 BVH16 + クリスタルガラス屈折 リアルタイムウィンドウ
 bin\lane.cmd run examples\galaxy_sim\realtime_win.lane -l user32 -l gdi32       # 3D 銀河衝突 N-Body（16,384星・113 Gpairs/s・354 FPS）
+bin\lane.cmd run examples\pathtracer\realtime_win.lane -l user32 -l gdi32       # リアルタイム・パストレーサー（GI/色移り/集光/デノイザ・53.6 FPS）
 python tools\lane_eval.py examples\bvh_raytracer\realtime_win.lane -l user32 -l gdi32 --top 8 --max-spills bvh16_trace_shadow=0 -- --bench
 python -m unittest discover -s tests -v                                         # 全 28 テスト PASS（v0.6 / ARM64 / Wasm / lane_eval 含む）
 ```
@@ -143,6 +151,7 @@ fn integrate_x(px: *f32, vx: *const f32, count: u64, dt: f32) -> void {
 - `bin/lane` — CLI エントリポイント
 - `tools/lane_eval.py` — AI 最適化ループ用のクロスプラットフォーム評価ハーネス（Windows/POSIX対応・Pure-Lane & Cハーネス両対応・ベースライン差分比較・PPM/スピル回帰ガード・アセンブリ表示・JSONL実験ログ）
 - `examples/` — デモおよび C (`clang -O3`) 比較ベンチマーク集
+  - `examples/pathtracer/` — **100% Lane v0.6 リアルタイム・モンテカルロ・パストレーサー**（コーネルギャラリー GI・色移り・ガラス集光・NEE・16-wide G-Buffer エッジ保持デノイザ **53.6 FPS**・128 spp 1.92 秒収束）
   - `examples/galaxy_sim/` — **100% Lane 3D 銀河衝突 N-Body シミュレーション**（16,384〜32,768星・厳密 $O(N^2)$ 重力 **113 Gpairs/s / 354 FPS**・HDR グロー＋ACES トーンマップ・右ドラッグでブラックホール操作）
   - `examples/bvh_raytracer/` — **100% Lane 4,096球 BVH16 + クリスタルガラス屈折リアルタイム 3D レイトレーサー**（16-wide AVX-512 パケット BVH16 動的再構築 0.035 ms、1280×720 6反射 **153.0 FPS** / 4xAA **41.4 FPS**）
   - `examples/raytracer/` — **100% Lane マルチファイル 3D レイトレーサー**（1280×720 4xAA、16T Win 7.61 ms / 131 FPS、リアルタイム版 133〜480 FPS）
