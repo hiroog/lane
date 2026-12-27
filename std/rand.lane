@@ -1,0 +1,31 @@
+// Lane Standard Library: std/rand.lane — Zero-Cost Fast Deterministic PRNGs
+
+@inline(always)
+fn xorshift32(state: *u32) -> u32 {
+    var x: u32 = *state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    return x;
+}
+
+@inline(always)
+fn rand_f32(state: *u32) -> f32 {
+    return cast(xorshift32(state) & 0x00FF_FFFF, f32) * (1.0 / 16777216.0);
+}
+
+@inline(always)
+fn xorshift64(state: *u64) -> u64 {
+    var x: u64 = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    return x;
+}
+
+@inline(always)
+fn rand_f64(state: *u64) -> f64 {
+    return cast(xorshift64(state) >> 11, f64) * (1.0 / 9007199254740992.0);
+}

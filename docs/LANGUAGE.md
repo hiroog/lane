@@ -1,4 +1,4 @@
-# Lane v0.6 言語リファレンス
+# Lane v0.8 言語リファレンス
 
 人間とAIエージェントの双方が短時間で正確に Lane コードを書けるようにまとめた仕様リファレンスです。
 
@@ -6,14 +6,17 @@
 
 ## 1. モジュールとトップレベル宣言
 
-トップレベルには以下の6種類のみを記述します（ヘッダファイル・プリプロセッサなし）。
+トップレベルには以下の7種類のみを記述します（ヘッダファイル・プリプロセッサなし）。全トップレベル宣言は `@cfg(windows|posix|linux|macos|wasm|x86_64|aarch64)` によるターゲット条件コンパイルに対応しています（v0.8）。
 
 ```text
 import "math.lane";                                 // 相対パスで読み込み（重複排除・循環検出あり）
+import "std/mem.lane";                              // 標準モジュール検索パス `std/`（拡張子 `.lane` 省略可）
 struct align(64) Particle { x: f32, y: f32, z: f32 }
 union FloatBits { f: f32, u: u32 }
+enum TokenKind: u16 { Eof = 0, Ident, Number = 10 } // 明示基底型 enum（ゼロコスト・型安全・v0.8）
 const MASK_LOW: u32 = 0b1111_0000 & 0xFF;           // ゼロコスト定数（スカラー・ベクトル・読み取り専用配列）
 const WEIGHTS: [f32; 4] = [1.0, 2.0, 3.0, 4.0];
+@cfg(windows) extern "C" fn QueryPerformanceCounter(out: *i64) -> i32;
 extern "C" fn printf(fmt: *const u8, ...) -> i32;   // C 可変長引数 (`...`) 対応
 
 @inline(never)
@@ -60,6 +63,9 @@ fn step(p: *Particle, dt: f32) -> void { ... }
 - **共有体（v0.5）**: `union [align(N)] Name { field: Type, ... }`
   - C 互換のタグなしメモリ共有（全フィールドのオフセットは `0`、サイズ・アライメントは最大フィールドおよび `align(N)` から確定）。
   - リテラルは 1 フィールドのみ初期化します（例: `FloatBits { f: 1.0 }`）。
+- **列挙型（v0.8）**: `enum Name [: IntType] { Variant [= val], ... }`
+  - 基底整数型省略時は `u32`。`Name.Variant` で参照し、LLVM IR 上は基底整数と同一のゼロコスト即値。
+  - `switch`・`==`/`!=`/`<`・`const`・構造体フィールドに対応し、整数との変換は `cast(e, u32)` / `cast(raw, Name)` で明示します。
 - **固定長配列**: `[T; N]`
 - **関数ポインタ**: `fn(T1, T2) -> R`（C ABI）
   - 関数名をそのまま値として代入・引数渡し可能。配列に入れてディスパッチテーブルを作れます。
@@ -74,6 +80,7 @@ let x: f32 = 1.0;                      // 不変束縛（再代入不可）
 var i: u64 = 0;                        // 可変変数
 var buf: [f32; 8];                     // 未初期化スタック変数
 let p: *const u8 = null;               // ヌルポインタリテラル（文脈のポインタ型に適合）
+let ch: u8 = '\n';                     // 文字リテラル ('a', '\n', '\0', '\'', '\\', '\t', '\r'・v0.8)
 let mask: u32 = 0xFF00_00FF | 0b1010;  // 16進 (0x)・2進 (0b)・桁区切り (_)
 let w: [f32; 4] = [0.25, 0.5, 0.75, 1.0];    // 配列リテラル
 let v: u32x4 = [1, 2, 4, 8];                 // SIMD ベクトルリテラル（定数なら 1 命令ロード）
@@ -112,10 +119,10 @@ if @likely(x > 0.0) {
     ...
 }
 
-// switch（フォールスルーなし、複数ラベル対応、LLVMジャンプテーブル直結）
-switch op {
-    case 0: { return acc; }
-    case 1, 2: { acc = acc + 1; }
+// switch（フォールスルーなし、複数ラベル・文字リテラル・enum対応、LLVMジャンプテーブル直結）
+switch tok {
+    case TokenKind.Eof: { return 0; }
+    case TokenKind.Ident, TokenKind.Number: { acc += 1; }
     default: { unreachable(); }
 }
 
@@ -205,3 +212,15 @@ lane run   <file.lane> [--check-alias] [--error-format=text|json] [args...]
     - **ループ単位解析（v0.7）**: `loop_count`, `loop_spills_and_reloads`, `innermost_loop_spills`, `loops[]`（各ループの `header`, `depth`, 命令数, FMA/MEM数, スピル数）
     - **レジスタ圧 & 命令ミックス（v0.7）**: `registers`（`zmm`, `ymm`, `xmm`, `k_mask` / ARM64 `vec`）, `instruction_mix`（`fma`, `simd_alu`, `mem`, `branch`, `call`, `other`）
     - `assembly`: 関数単位の生成アセンブリ全文
+
+---
+
+## 7. クロスプラットフォーム最小標準モジュール（`std/`・v0.8）
+
+`import "std/..."`（`.lane` 省略可）で、プリプロセッサ不要・ゼロ隠れコストの標準モジュールを利用できます（Windows / Linux / macOS 共通 API）：
+
+- `std/mem.lane`: `alloc_bytes` / `free_bytes`、`alloc_aligned64` / `free_aligned64`、`mem_zero` / `mem_copy` / `mem_eq` / `cstr_len`、線形バンプ `Arena`、動的文字列・バイナリ構築用 `ByteBuf`
+- `std/io.lane`: `io_read_file` / `io_write_file`
+- `std/time.lane`: 単調高精度クロック `time_now_sec()` / `time_now_ms()`（`@cfg(windows)` QPC / `@cfg(posix)` `clock_gettime`）
+- `std/rand.lane`: 高速決定論的 PRNG `xorshift32` / `rand_f32` / `xorshift64` / `rand_f64`
+- `std/thread.lane`: `thread_cpu_count()` + 永続マルチコア `ThreadPool`（`thread_pool_create` / `thread_pool_run` / `thread_pool_destroy`、`@cfg(windows)` Win32 / `@cfg(posix)` pthreads）

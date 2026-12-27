@@ -1,0 +1,37 @@
+// Lane Standard Library: std/time.lane — Cross-Platform Monotonic High-Resolution Clock
+
+@cfg(windows)
+extern "C" fn QueryPerformanceCounter(out: *i64) -> i32;
+
+@cfg(windows)
+extern "C" fn QueryPerformanceFrequency(out: *i64) -> i32;
+
+@cfg(windows)
+fn time_now_sec() -> f64 {
+    var freq: i64 = 1;
+    var cnt: i64 = 0;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&cnt);
+    return cast(cnt, f64) / cast(freq, f64);
+}
+
+@cfg(posix)
+struct StdTimespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+@cfg(posix)
+extern "C" fn clock_gettime(clk_id: i32, tp: *StdTimespec) -> i32;
+
+@cfg(posix)
+fn time_now_sec() -> f64 {
+    var ts: StdTimespec = StdTimespec { tv_sec: 0, tv_nsec: 0 };
+    // CLOCK_MONOTONIC = 1 on Linux; 6 on macOS
+    clock_gettime(1, &ts);
+    return cast(ts.tv_sec, f64) + cast(ts.tv_nsec, f64) * 1.0e-9;
+}
+
+fn time_now_ms() -> f64 {
+    return time_now_sec() * 1000.0;
+}

@@ -49,6 +49,7 @@ from .types import (
     ArrayType,
     BOOL,
     BoolType,
+    EnumType,
     F32,
     F64,
     FloatType,
@@ -114,10 +115,12 @@ class CheckedProgram:
     structs: dict[str, StructType]
     fn_sigs: dict[str, FnSig]
     unions: dict[str, UnionType] = field(default_factory=dict)
+    enums: dict[str, EnumType] = field(default_factory=dict)
     consts: dict[str, ConstInfo] = field(default_factory=dict)
     fn_uses_approx: set[str] = field(default_factory=set)
     expr_types: dict[int, LaneType] = field(default_factory=dict)
     type_node_types: dict[int, LaneType] = field(default_factory=dict)
+    resolved_switch_cases: dict[int, list[int]] = field(default_factory=dict)
 
 
 class Checker:
@@ -125,16 +128,19 @@ class Checker:
         self.program = program
         self.structs: dict[str, StructType] = {}
         self.unions: dict[str, UnionType] = {}
+        self.enums: dict[str, EnumType] = {}
         self.consts: dict[str, ConstInfo] = {}
         self.fn_sigs: dict[str, FnSig] = {}
         self.fn_uses_approx: set[str] = set()
         self.expr_types: dict[int, LaneType] = {}
         self.type_node_types: dict[int, LaneType] = {}
+        self.resolved_switch_cases: dict[int, list[int]] = {}
         self.scopes: list[dict[str, VarInfo]] = []
         self.current_fn: Optional[FnSig] = None
         self.loop_depth = 0
 
     def check(self) -> CheckedProgram:
+        self._resolve_enums()
         self._resolve_structs()
         self._resolve_consts()
         self._resolve_fn_sigs()
@@ -144,17 +150,53 @@ class Checker:
             program=self.program,
             structs=self.structs,
             unions=self.unions,
+            enums=self.enums,
             consts=self.consts,
             fn_sigs=self.fn_sigs,
             fn_uses_approx=self.fn_uses_approx,
             expr_types=self.expr_types,
             type_node_types=self.type_node_types,
+            resolved_switch_cases=self.resolved_switch_cases,
         )
+
+    def _resolve_enums(self) -> None:
+        for ed in self.program.enums:
+            if ed.name in self.enums or ed.name in PRIMITIVE_TYPES:
+                raise TypeError_(f"duplicate or reserved enum name '{ed.name}'", ed.span)
+            if len(ed.variants) == 0:
+                raise TypeError_(f"enum '{ed.name}' must have at least one variant", ed.span)
+            if ed.underlying_type is not None:
+                uty = self._resolve_type(ed.underlying_type)
+                if not isinstance(uty, IntType):
+                    raise TypeError_(
+                        f"enum '{ed.name}' underlying type must be integer, got {uty.pretty()}",
+                        ed.underlying_type.span,
+                    )
+            else:
+                uty = U32
+            min_v = -(1 << (uty.bits - 1)) if uty.signed else 0
+            max_v = ((1 << (uty.bits - 1)) - 1) if uty.signed else ((1 << uty.bits) - 1)
+            next_val = 0
+            seen_names: set[str] = set()
+            variants: list[tuple[str, int]] = []
+            for v in ed.variants:
+                if v.name in seen_names:
+                    raise TypeError_(f"duplicate variant '{v.name}' in enum '{ed.name}'", v.span)
+                seen_names.add(v.name)
+                val = v.value if v.value is not None else next_val
+                if not (min_v <= val <= max_v):
+                    raise TypeError_(
+                        f"enum variant '{ed.name}.{v.name}' value {val} out of range for {uty.pretty()} ({min_v}..{max_v})",
+                        v.span,
+                    )
+                variants.append((v.name, val))
+                next_val = val + 1
+            self.enums[ed.name] = EnumType(name=ed.name, underlying=uty, variants=tuple(variants))
 
     def _resolve_structs(self) -> None:
         decl_map: dict[str, tuple[str, object]] = {}
         for sd in self.program.structs:
-            if sd.name in decl_map or sd.name in PRIMITIVE_TYPES:
+            if sd.name in decl_map or sd.name in self.enums or sd.name in PRIMITIVE_TYPES:
                 raise TypeError_(f"duplicate or reserved type name '{sd.name}'", sd.span)
             if sd.align is not None and (sd.align <= 0 or (sd.align & (sd.align - 1)) != 0):
                 raise TypeError_(f"struct alignment must be a power of 2, got {sd.align}", sd.span)
@@ -162,7 +204,7 @@ class Checker:
             self.structs[sd.name] = StructType(name=sd.name)
 
         for ud in self.program.unions:
-            if ud.name in decl_map or ud.name in PRIMITIVE_TYPES:
+            if ud.name in decl_map or ud.name in self.enums or ud.name in PRIMITIVE_TYPES:
                 raise TypeError_(f"duplicate or reserved type name '{ud.name}'", ud.span)
             if ud.align is not None and (ud.align <= 0 or (ud.align & (ud.align - 1)) != 0):
                 raise TypeError_(f"union alignment must be a power of 2, got {ud.align}", ud.span)
@@ -231,6 +273,8 @@ class Checker:
                     ty = struct_resolver(node.name)
                 else:
                     ty = ut
+            elif node.name in self.enums:
+                ty = self.enums[node.name]
             else:
                 raise TypeError_(f"unknown type '{node.name}'", node.span)
         elif isinstance(node, PtrTypeNode):
@@ -258,14 +302,20 @@ class Checker:
 
     def _resolve_consts(self) -> None:
         for cd in self.program.consts:
-            if cd.name in self.consts or cd.name in self.structs or cd.name in self.unions or cd.name in PRIMITIVE_TYPES:
+            if (
+                cd.name in self.consts
+                or cd.name in self.structs
+                or cd.name in self.unions
+                or cd.name in self.enums
+                or cd.name in PRIMITIVE_TYPES
+            ):
                 raise TypeError_(f"duplicate or reserved const name '{cd.name}'", cd.span)
             cty = self._resolve_type(cd.type_node)
             if isinstance(cty, VoidType):
                 raise TypeError_("const cannot have type void", cd.span)
-            if isinstance(cty, ArrayType) and not isinstance(cty.elem, (IntType, FloatType, BoolType)):
+            if isinstance(cty, ArrayType) and not isinstance(cty.elem, (IntType, FloatType, BoolType, EnumType)):
                 raise TypeError_(f"const array element must be scalar, got {cty.elem.pretty()}", cd.span)
-            if not isinstance(cty, (IntType, FloatType, BoolType, PtrType, ArrayType, VecType)):
+            if not isinstance(cty, (IntType, FloatType, BoolType, EnumType, PtrType, ArrayType, VecType)):
                 raise TypeError_(f"unsupported const type {cty.pretty()}", cd.span)
             ity = self._check_expr(cd.init, expected=cty)
             if not self._types_compatible_for_assign(cty, ity):
@@ -358,6 +408,11 @@ class Checker:
                 if op == "==": return bool(lv) == bool(rv)
                 if op == "!=": return bool(lv) != bool(rv)
             raise TypeError_(f"binary '{op}' is not supported in const expression", expr.span)
+        if isinstance(expr, FieldExpr) and isinstance(expr.base, IdentExpr) and expr.base.name in self.enums:
+            et = self.enums[expr.base.name]
+            val = et.get_variant(expr.field)
+            assert val is not None
+            return val
         if isinstance(expr, CallExpr):
             if expr.callee == "sizeof":
                 assert isinstance(expr.args[0], TypeNode)
@@ -380,7 +435,7 @@ class Checker:
                 assert isinstance(expr.args[0], Expr)
                 src_ty = self.expr_types[id(expr.args[0])]
                 sv = self._eval_const_expr(expr.args[0], src_ty)
-                if isinstance(expected_ty, IntType):
+                if isinstance(expected_ty, (IntType, EnumType)):
                     return int(sv)  # type: ignore[arg-type]
                 if isinstance(expected_ty, FloatType):
                     return float(sv)  # type: ignore[arg-type]
@@ -434,6 +489,8 @@ class Checker:
                         fastmath_approx = True
                     else:
                         raise TypeError_("@fastmath takes no arguments or 'approx'", attr.span)
+                elif attr.name == "cfg":
+                    pass
                 else:
                     raise TypeError_(f"unknown function attribute @{attr.name}", attr.span)
             params = tuple((p.name, self._resolve_type(p.type_node)) for p in fn.params)
@@ -546,8 +603,8 @@ class Checker:
                 self._check_stmt(stmt.else_branch)
         elif isinstance(stmt, SwitchStmt):
             sty = self._check_expr(stmt.scrutinee)
-            if not isinstance(sty, IntType):
-                raise TypeError_(f"switch scrutinee must be integer, got {sty.pretty()}", stmt.scrutinee.span)
+            if not isinstance(sty, (IntType, EnumType)):
+                raise TypeError_(f"switch scrutinee must be integer or enum, got {sty.pretty()}", stmt.scrutinee.span)
             seen_vals: set[int] = set()
             seen_default = False
             for case in stmt.cases:
@@ -555,11 +612,40 @@ class Checker:
                     if seen_default:
                         raise TypeError_("duplicate default arm in switch", case.span)
                     seen_default = True
+                    self.resolved_switch_cases[id(case)] = []
                 else:
-                    for v in case.values:
+                    resolved_vals: list[int] = []
+                    for item in case.values:
+                        if isinstance(item, tuple):
+                            ename, vname = item
+                            et = self.enums.get(ename)
+                            if et is None:
+                                raise TypeError_(f"unknown enum '{ename}' in switch case", case.span)
+                            if isinstance(sty, EnumType) and sty.name != ename:
+                                raise TypeError_(
+                                    f"switch case '{ename}.{vname}' does not match scrutinee enum '{sty.name}'",
+                                    case.span,
+                                )
+                            if isinstance(sty, IntType):
+                                raise TypeError_(
+                                    f"cannot match enum case '{ename}.{vname}' against integer scrutinee {sty.pretty()} (use cast)",
+                                    case.span,
+                                )
+                            v = et.get_variant(vname)
+                            if v is None:
+                                raise TypeError_(f"enum '{ename}' has no variant '{vname}'", case.span)
+                        else:
+                            if isinstance(sty, EnumType):
+                                raise TypeError_(
+                                    f"switch on enum '{sty.name}' requires '{sty.name}.Variant' case labels, got integer {item}",
+                                    case.span,
+                                )
+                            v = item
                         if v in seen_vals:
                             raise TypeError_(f"duplicate case value {v} in switch", case.span)
                         seen_vals.add(v)
+                        resolved_vals.append(v)
+                    self.resolved_switch_cases[id(case)] = resolved_vals
                 self._check_block(case.body)
         elif isinstance(stmt, LoopStmt):
             self.loop_depth += 1
@@ -810,7 +896,7 @@ class Checker:
             if op in ("==", "!=", "<", "<=", ">", ">="):
                 if isinstance(lt, VecType):
                     return MaskType(lt.lanes)
-                if not isinstance(lt, (IntType, FloatType, BoolType, PtrType)):
+                if not isinstance(lt, (IntType, FloatType, BoolType, PtrType, EnumType)):
                     raise TypeError_(f"cannot compare type {lt.pretty()}", expr.span)
                 return BOOL
 
@@ -831,6 +917,16 @@ class Checker:
             raise TypeError_(f"unknown binary op {op}", expr.span)
 
         if isinstance(expr, FieldExpr):
+            if (
+                isinstance(expr.base, IdentExpr)
+                and expr.base.name in self.enums
+                and not any(expr.base.name in sc for sc in self.scopes)
+                and expr.base.name not in self.consts
+            ):
+                et = self.enums[expr.base.name]
+                if et.get_variant(expr.field) is None:
+                    raise TypeError_(f"enum '{et.name}' has no variant '{expr.field}'", expr.span)
+                return et
             bty = self._check_expr(expr.base)
             if isinstance(bty, PtrType):
                 bty = bty.elem

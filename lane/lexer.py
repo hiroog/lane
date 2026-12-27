@@ -20,6 +20,7 @@ KEYWORDS = {
     "import",
     "struct",
     "union",
+    "enum",
     "align",
     "let",
     "var",
@@ -148,6 +149,33 @@ def tokenize(source: str, filename: str = "") -> list[Token]:
             continue
 
         start_span = Span(line, col, filename)
+
+        # Char literal ('a', '\n', '\0', '\'', '\\', '\t', '\r') -> exact byte INT token (0..255)
+        if ch == "'":
+            advance()
+            if i >= n:
+                raise LexError("unterminated character literal", start_span)
+            c = advance()
+            if c == "'":
+                raise LexError("empty character literal", start_span)
+            if c == "\\":
+                if i >= n:
+                    raise LexError("unterminated escape sequence in character literal", start_span)
+                esc = advance()
+                esc_map = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\", "'": "'", '"': '"', "0": "\0"}
+                if esc not in esc_map:
+                    raise LexError(f"unknown escape \\{esc} in character literal", Span(line, col, filename))
+                val_ch = esc_map[esc]
+            else:
+                val_ch = c
+            if i >= n or source[i] != "'":
+                raise LexError("unterminated or multi-character literal", start_span)
+            advance()  # closing single quote
+            code = ord(val_ch)
+            if code > 255:
+                raise LexError("character literal must be a single ASCII/byte value (0..255)", start_span)
+            tokens.append(Token("INT", str(code), start_span))
+            continue
 
         # String literal
         if ch == '"':

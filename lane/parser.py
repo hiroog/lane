@@ -17,6 +17,8 @@ from .ast_nodes import (
     CompoundAssignStmt,
     ConstDecl,
     ContinueStmt,
+    EnumDecl,
+    EnumVariantDecl,
     Expr,
     ExprStmt,
     ExternFnDecl,
@@ -139,42 +141,45 @@ class Parser:
 
     # --- Top level ---
 
+    def _validate_non_fn_attrs(self, attrs: list[Attr], kind: str) -> None:
+        for a in attrs:
+            if a.name != "cfg":
+                raise ParseError(f"attribute @{a.name} is not allowed before {kind} (only @cfg is allowed)", a.span)
+
     def parse_program(self) -> Program:
         prog = Program()
         while self.cur().kind != "EOF":
             attrs = self.parse_attrs()
             tok = self.cur()
             if tok.kind == "IMPORT":
-                if attrs:
-                    raise ParseError("attributes are not allowed before import", attrs[0].span)
-                prog.imports.append(self.parse_import())
+                self._validate_non_fn_attrs(attrs, "import")
+                prog.imports.append(self.parse_import(attrs))
             elif tok.kind == "STRUCT":
-                if attrs:
-                    raise ParseError("attributes are not allowed before struct", attrs[0].span)
-                prog.structs.append(self.parse_struct())
+                self._validate_non_fn_attrs(attrs, "struct")
+                prog.structs.append(self.parse_struct(attrs))
             elif tok.kind == "UNION":
-                if attrs:
-                    raise ParseError("attributes are not allowed before union", attrs[0].span)
-                prog.unions.append(self.parse_union())
+                self._validate_non_fn_attrs(attrs, "union")
+                prog.unions.append(self.parse_union(attrs))
+            elif tok.kind == "ENUM":
+                self._validate_non_fn_attrs(attrs, "enum")
+                prog.enums.append(self.parse_enum(attrs))
             elif tok.kind == "CONST":
-                if attrs:
-                    raise ParseError("attributes are not allowed before const", attrs[0].span)
-                prog.consts.append(self.parse_const_decl())
+                self._validate_non_fn_attrs(attrs, "const")
+                prog.consts.append(self.parse_const_decl(attrs))
             elif tok.kind == "EXTERN":
-                if attrs:
-                    raise ParseError("attributes are not allowed before extern fn", attrs[0].span)
-                prog.extern_fns.append(self.parse_extern_fn())
+                self._validate_non_fn_attrs(attrs, "extern fn")
+                prog.extern_fns.append(self.parse_extern_fn(attrs))
             elif tok.kind == "FN":
                 prog.fns.append(self.parse_fn(attrs))
             else:
                 raise ParseError(f"expected top-level declaration, got {tok.kind} ({tok.value!r})", tok.span)
         return prog
 
-    def parse_import(self) -> ImportDecl:
+    def parse_import(self, attrs: list[Attr]) -> ImportDecl:
         imp_tok = self.expect("IMPORT")
         path_tok = self.expect("STRING", "import path string")
         self.expect("SEMI", "';'")
-        return ImportDecl(path=path_tok.value, span=imp_tok.span)
+        return ImportDecl(path=path_tok.value, span=imp_tok.span, attrs=attrs)
 
     def parse_attrs(self) -> list[Attr]:
         attrs: list[Attr] = []
@@ -186,10 +191,12 @@ class Parser:
                 arg_tok = self.expect("IDENT", "attribute argument")
                 arg = arg_tok.value
                 self.expect("RPAREN", "')'")
+            if name_tok.value == "cfg" and not arg:
+                raise ParseError("@cfg requires a target predicate, e.g. @cfg(windows) or @cfg(posix)", at_tok.span)
             attrs.append(Attr(name=name_tok.value, arg=arg, span=at_tok.span))
         return attrs
 
-    def parse_struct(self) -> StructDecl:
+    def parse_struct(self, attrs: list[Attr]) -> StructDecl:
         st_tok = self.expect("STRUCT")
         explicit_align: Optional[int] = None
         if self.match("ALIGN"):
@@ -208,9 +215,9 @@ class Parser:
             if not self.match("COMMA"):
                 break
         self.expect("RBRACE")
-        return StructDecl(name=name_tok.value, align=explicit_align, fields=fields, span=st_tok.span)
+        return StructDecl(name=name_tok.value, align=explicit_align, fields=fields, span=st_tok.span, attrs=attrs)
 
-    def parse_union(self) -> UnionDecl:
+    def parse_union(self, attrs: list[Attr]) -> UnionDecl:
         un_tok = self.expect("UNION")
         explicit_align: Optional[int] = None
         if self.match("ALIGN"):
@@ -229,9 +236,31 @@ class Parser:
             if not self.match("COMMA"):
                 break
         self.expect("RBRACE")
-        return UnionDecl(name=name_tok.value, align=explicit_align, fields=fields, span=un_tok.span)
+        return UnionDecl(name=name_tok.value, align=explicit_align, fields=fields, span=un_tok.span, attrs=attrs)
 
-    def parse_const_decl(self) -> ConstDecl:
+    def parse_enum(self, attrs: list[Attr]) -> EnumDecl:
+        en_tok = self.expect("ENUM")
+        name_tok = self.expect("IDENT", "enum name")
+        underlying: Optional[TypeNode] = None
+        if self.match("COLON"):
+            underlying = self.parse_type()
+        self.expect("LBRACE")
+        variants: list[EnumVariantDecl] = []
+        while self.cur().kind != "RBRACE":
+            v_tok = self.expect("IDENT", "enum variant name")
+            val: Optional[int] = None
+            if self.match("ASSIGN"):
+                neg = bool(self.match("MINUS"))
+                num_tok = self.expect("INT", "enum variant integer value")
+                n = int(num_tok.value, 0)
+                val = -n if neg else n
+            variants.append(EnumVariantDecl(name=v_tok.value, value=val, span=v_tok.span))
+            if not self.match("COMMA"):
+                break
+        self.expect("RBRACE")
+        return EnumDecl(name=name_tok.value, underlying_type=underlying, variants=variants, span=en_tok.span, attrs=attrs)
+
+    def parse_const_decl(self, attrs: list[Attr]) -> ConstDecl:
         c_tok = self.expect("CONST")
         name_tok = self.expect("IDENT", "const name")
         self.expect("COLON")
@@ -239,9 +268,9 @@ class Parser:
         self.expect("ASSIGN", "'='")
         init = self.parse_expr()
         self.expect("SEMI", "';'")
-        return ConstDecl(name=name_tok.value, type_node=ty, init=init, span=c_tok.span)
+        return ConstDecl(name=name_tok.value, type_node=ty, init=init, span=c_tok.span, attrs=attrs)
 
-    def parse_extern_fn(self) -> ExternFnDecl:
+    def parse_extern_fn(self, attrs: list[Attr]) -> ExternFnDecl:
         ex_tok = self.expect("EXTERN")
         abi_tok = self.expect("STRING", 'ABI string (e.g. "C")')
         self.expect("FN")
@@ -257,6 +286,7 @@ class Parser:
             ret_type=ret_type,
             span=ex_tok.span,
             is_variadic=is_variadic,
+            attrs=attrs,
         )
 
     def parse_fn(self, attrs: list[Attr]) -> FnDecl:
@@ -457,12 +487,18 @@ class Parser:
             tok = self.cur()
             if tok.kind == "CASE":
                 self.advance()
-                vals: list[int] = []
+                vals: list[int | tuple[str, str]] = []
                 while True:
-                    neg = bool(self.match("MINUS"))
-                    v_tok = self.expect("INT", "integer case label")
-                    v = int(v_tok.value, 0)
-                    vals.append(-v if neg else v)
+                    if self.cur().kind == "IDENT":
+                        enum_tok = self.advance()
+                        self.expect("DOT", "'.'")
+                        var_tok = self.expect("IDENT", "enum variant name")
+                        vals.append((enum_tok.value, var_tok.value))
+                    else:
+                        neg = bool(self.match("MINUS"))
+                        v_tok = self.expect("INT", "integer or enum case label")
+                        v = int(v_tok.value, 0)
+                        vals.append(-v if neg else v)
                     if not self.match("COMMA"):
                         break
                 self.expect("COLON")

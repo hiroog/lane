@@ -1,0 +1,49 @@
+// Lane Standard Library: std/io.lane — Minimal Cross-Platform File Read/Write Helpers
+import "std/mem.lane";
+
+extern "C" fn fopen(path: *const u8, mode: *const u8) -> *u8;
+extern "C" fn fseek(stream: *u8, offset: i64, whence: i32) -> i32;
+extern "C" fn ftell(stream: *u8) -> i64;
+extern "C" fn fread(ptr: *u8, size: u64, nmemb: u64, stream: *u8) -> u64;
+extern "C" fn fwrite(ptr: *const u8, size: u64, nmemb: u64, stream: *u8) -> u64;
+extern "C" fn fclose(stream: *u8) -> i32;
+
+const STD_SEEK_SET: i32 = 0;
+const STD_SEEK_END: i32 = 2;
+
+// Reads entire file into a newly allocated null-terminated buffer (free with free_bytes).
+fn io_read_file(path: *const u8, out_len: *u64) -> *u8 {
+    let fp: *u8 = fopen(path, "rb");
+    if fp == null {
+        if out_len != null { *out_len = 0; }
+        return null;
+    }
+    fseek(fp, 0, STD_SEEK_END);
+    let sz_i: i64 = ftell(fp);
+    if sz_i < 0 {
+        fclose(fp);
+        if out_len != null { *out_len = 0; }
+        return null;
+    }
+    fseek(fp, 0, STD_SEEK_SET);
+    let sz: u64 = cast(sz_i, u64);
+    let buf: *u8 = alloc_bytes(sz + 1);
+    if buf == null {
+        fclose(fp);
+        if out_len != null { *out_len = 0; }
+        return null;
+    }
+    let got: u64 = fread(buf, 1, sz, fp);
+    buf[got] = '\0';
+    fclose(fp);
+    if out_len != null { *out_len = got; }
+    return buf;
+}
+
+fn io_write_file(path: *const u8, data: *const u8, len: u64) -> bool {
+    let fp: *u8 = fopen(path, "wb");
+    if fp == null { return false; }
+    let written: u64 = fwrite(data, 1, len, fp);
+    fclose(fp);
+    return written == len;
+}

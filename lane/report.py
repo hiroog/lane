@@ -542,12 +542,25 @@ def build_report(
             }
         )
 
+    enums_out: list[dict[str, Any]] = []
+    for et in checked.enums.values():
+        enums_out.append(
+            {
+                "name": et.name,
+                "underlying_type": et.underlying.pretty(),
+                "size_bytes": et.size(),
+                "align_bytes": et.align(),
+                "variants": [{"name": vn, "value": vv} for vn, vv in et.variants],
+            }
+        )
+
     return {
-        "compiler": "lane 0.7.0",
+        "compiler": "lane 0.8.0",
         "source": source_path,
         "backend": backend_info or {},
         "timings_ms": timings_ms or {},
         "structs": structs_out,
         "unions": unions_out,
+        "enums": enums_out,
         "functions": fns_out,
     }

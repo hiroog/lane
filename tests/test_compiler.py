@@ -12,6 +12,7 @@ from pathlib import Path
 
 from lane.checker import TypeError_
 from lane.cli import compile_source, invoke_clang
+from lane.parser import ParseError
 from lane.report import build_report
 
 
@@ -1553,7 +1554,7 @@ fn main() -> i32 {
                 check=True,
             )
             rep = json.loads(rep_proc.stdout)
-            self.assertEqual(rep["compiler"], "lane 0.7.0")
+            self.assertEqual(rep["compiler"], "lane 0.8.0")
             fn_m = [f for f in rep["functions"] if f["name"] == "saxpy16"][0]
             cg = fn_m["codegen"]
             self.assertGreaterEqual(cg["loop_count"], 1)
@@ -1585,6 +1586,205 @@ fn main() -> i32 {
             self.assertIn("[PASS] max_loop_spills(saxpy16): 0 <= 0", eval_proc.stdout)
             self.assertIn("inloop=0", eval_proc.stdout)
             self.assertIn("zmm=", eval_proc.stdout)
+
+    def test_v08_char_literals_enum_switch_const_and_casts(self) -> None:
+        src = """
+enum TokenKind: u16 {
+    Eof = 0,
+    Ident,
+    Number = 10,
+    Plus,
+}
+
+enum Status: i8 {
+    Ok = 0,
+    Err = -1,
+}
+
+const DEFAULT_TOK: TokenKind = TokenKind.Ident;
+const TAG_CHARS: [u8; 4] = ['L', 'a', 'n', 'e'];
+
+struct Tok {
+    kind: TokenKind,
+    ch: u8,
+}
+
+fn classify_char(c: u8) -> TokenKind {
+    switch c {
+        case '\\0': { return TokenKind.Eof; }
+        case '+': { return TokenKind.Plus; }
+        case '0', '1', '2', '3', '4', '5', '6', '7', '8', '9': { return TokenKind.Number; }
+        default: { return TokenKind.Ident; }
+    }
+}
+
+fn token_weight(k: TokenKind) -> i32 {
+    switch k {
+        case TokenKind.Eof: { return 0; }
+        case TokenKind.Ident: { return 1; }
+        case TokenKind.Number, TokenKind.Plus: { return cast(k, i32); }
+    }
+    return -99;
+}
+
+fn main() -> i32 {
+    if sizeof(TokenKind) != 2 { return 1; }
+    if sizeof(Status) != 1 { return 2; }
+    if DEFAULT_TOK != TokenKind.Ident { return 3; }
+    if TAG_CHARS[0] != 'L' || TAG_CHARS[3] != 'e' { return 4; }
+    if '\\n' != 10 || '\\t' != 9 || '\\'' != 39 || '\\\\' != 92 { return 5; }
+
+    let t: Tok = Tok { kind: classify_char('7'), ch: '7' };
+    if t.kind != TokenKind.Number { return 6; }
+    if token_weight(t.kind) != 10 { return 7; }
+    if token_weight(classify_char('+')) != 11 { return 8; }
+    if token_weight(classify_char('\\0')) != 0 { return 9; }
+
+    let st: Status = Status.Err;
+    if !(st < Status.Ok) { return 10; }
+    if cast(st, i32) != -1 { return 11; }
+    let roundtrip: TokenKind = cast(cast(11, u16), TokenKind);
+    if roundtrip != TokenKind.Plus { return 12; }
+    return 0;
+}
+"""
+        bad_switch = """
+enum A: u32 { X = 0 }
+enum B: u32 { Y = 0 }
+fn main() -> i32 {
+    let a: A = A.X;
+    switch a {
+        case B.Y: { return 1; }
+    }
+    return 0;
+}
+"""
+        with self.assertRaises(TypeError_):
+            compile_source(bad_switch)
+
+        with tempfile.TemporaryDirectory() as td:
+            src_path = Path(td) / "v08_enum.lane"
+            src_path.write_text(src, encoding="utf-8")
+            proc = self._run_lane("run", str(src_path))
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+
+            chk = self._run_lane("check", "--report=json", str(src_path), check=True)
+            rep = json.loads(chk.stdout)
+            self.assertEqual(rep["compiler"], "lane 0.8.0")
+            enum_names = {e["name"]: e for e in rep["enums"]}
+            self.assertIn("TokenKind", enum_names)
+            self.assertEqual(enum_names["TokenKind"]["size_bytes"], 2)
+
+    def test_v08_cfg_target_conditional_compilation(self) -> None:
+        src = """
+@cfg(windows)
+const OS_TAG: i32 = 100;
+
+@cfg(posix)
+const OS_TAG: i32 = 200;
+
+@cfg(x86_64)
+fn arch_tag() -> i32 { return 64; }
+
+@cfg(aarch64)
+fn arch_tag() -> i32 { return 86; }
+
+fn main() -> i32 {
+    return OS_TAG + arch_tag();
+}
+"""
+        _, ir_win, _ = compile_source(src, target_triple="x86_64-pc-windows-msvc")
+        self.assertIn("add i32 100, %call", ir_win)
+        self.assertIn("ret i32 64", ir_win)
+
+        _, ir_arm_lin, _ = compile_source(src, target_triple="aarch64-unknown-linux-gnu")
+        self.assertIn("add i32 200, %call", ir_arm_lin)
+        self.assertIn("ret i32 86", ir_arm_lin)
+
+        with self.assertRaises(ParseError):
+            compile_source("@cfg(not_a_real_os)\nfn main() -> i32 { return 0; }\n")
+
+    def test_v08_std_modules_mem_io_time_rand_and_multicore_threadpool(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            out_file = (td_path / "std_test_out.txt").as_posix()
+            src = f"""
+import "std/mem.lane";
+import "std/io.lane";
+import "std/time.lane";
+import "std/rand";
+import "std/thread.lane";
+
+struct align(64) SumCtx {{
+    acc: u64,
+    next_task: u64,
+    total_tasks: u64,
+}}
+
+fn sum_worker(raw: *u8, wid: u64) -> void {{
+    let ctx: *SumCtx = cast(raw, *SumCtx);
+    loop {{
+        let idx: u64 = atomic_add(&ctx.next_task, 1, relaxed);
+        if idx >= ctx.total_tasks {{ break; }}
+        atomic_add(&ctx.acc, idx + 1, relaxed);
+    }}
+}}
+
+fn main() -> i32 {{
+    // 1. std/mem: Arena + ByteBuf
+    var arena: Arena = arena_create(4096);
+    let p1: *u64 = cast(arena_alloc(&arena, 8, 8), *u64);
+    let p2: *u64 = cast(arena_alloc(&arena, 8, 64), *u64);
+    if p1 == null || p2 == null {{ return 1; }}
+    if (cast(p2, uptr) & 63) != 0 {{ return 2; }}
+    *p1 = 123; *p2 = 456;
+    if *p1 + *p2 != 579 {{ return 3; }}
+    arena_destroy(&arena);
+
+    var bb: ByteBuf = bytebuf_create(16);
+    bytebuf_append_cstr(&bb, "Lane=");
+    bytebuf_append_i64(&bb, -42);
+    bytebuf_push(&bb, ',');
+    bytebuf_append_u64(&bb, 2026);
+
+    // 2. std/io: write + read round-trip
+    if !io_write_file("{out_file}", bb.data, bb.len) {{ return 4; }}
+    var read_len: u64 = 0;
+    let rbuf: *u8 = io_read_file("{out_file}", &read_len);
+    if rbuf == null || read_len != bb.len {{ return 5; }}
+    if !mem_eq(rbuf, "Lane=-42,2026", 13) {{ return 6; }}
+    free_bytes(rbuf);
+    bytebuf_destroy(&bb);
+
+    // 3. std/time + std/rand
+    let t0: f64 = time_now_ms();
+    var rng: u32 = 0x1234_5678;
+    let rf: f32 = rand_f32(&rng);
+    if rf < 0.0 || rf >= 1.0 {{ return 7; }}
+
+    // 4. std/thread: cross-platform persistent ThreadPool across 4 threads (2 dispatches!)
+    if thread_cpu_count() < 1 {{ return 8; }}
+    var pool: ThreadPool = thread_pool_create(4);
+    var ctx: SumCtx = SumCtx {{ acc: 0, next_task: 0, total_tasks: 1000 }};
+    thread_pool_run(&pool, sum_worker, cast(&ctx, *u8));
+    // Sum 1..1000 = 500500
+    if ctx.acc != 500500 {{ return 9; }}
+    ctx.acc = 0;
+    ctx.next_task = 0;
+    thread_pool_run(&pool, sum_worker, cast(&ctx, *u8));
+    if ctx.acc != 500500 {{ return 10; }}
+    thread_pool_destroy(&pool);
+
+    let t1: f64 = time_now_ms();
+    if t1 < t0 {{ return 11; }}
+    return 0;
+}}
+"""
+            src_path = td_path / "test_std.lane"
+            src_path.write_text(src, encoding="utf-8")
+            # Run WITH --check-alias to verify all std modules are alias-clean too!
+            proc = self._run_lane("run", "--check-alias", str(src_path))
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
 
 
 if __name__ == "__main__":

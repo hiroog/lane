@@ -19,7 +19,7 @@ from .checker import Checker, TypeError_
 from .codegen import CodeGen, host_target_triple
 from .diagnostics import format_diagnostic_json, format_diagnostic_text
 from .lexer import LexError
-from .loader import ImportError_, load_program_from_file
+from .loader import ImportError_, filter_program_cfg, load_program_from_file
 from .parser import ParseError, parse_source
 from .report import build_report
 
@@ -35,8 +35,9 @@ def compile_source(
     check_alias: bool = False,
     target_triple: str | None = None,
 ) -> tuple[object, str, dict[str, float]]:
+    eff_target = target_triple or host_target_triple()
     t0 = time.perf_counter()
-    prog = parse_source(source, filename=source_path)
+    prog = filter_program_cfg(parse_source(source, filename=source_path), eff_target)
     t1 = time.perf_counter()
     checked = Checker(prog).check()
     t2 = time.perf_counter()
@@ -44,7 +45,7 @@ def compile_source(
         checked,
         faithful_loops=faithful_loops,
         check_alias=check_alias,
-        target_triple=target_triple,
+        target_triple=eff_target,
     ).generate()
     t3 = time.perf_counter()
     timings = {
@@ -61,9 +62,16 @@ def compile_file(
     check_alias: bool = False,
     target_triple: str | None = None,
     sources_out: dict[str, str] | None = None,
+    search_dirs: list[Path] | None = None,
 ) -> tuple[object, str, dict[str, float]]:
+    eff_target = target_triple or host_target_triple()
     t0 = time.perf_counter()
-    prog = load_program_from_file(src_path, sources_out=sources_out)
+    prog = load_program_from_file(
+        src_path,
+        sources_out=sources_out,
+        target_triple=eff_target,
+        search_dirs=search_dirs,
+    )
     t1 = time.perf_counter()
     checked = Checker(prog).check()
     t2 = time.perf_counter()
@@ -71,7 +79,7 @@ def compile_file(
         checked,
         faithful_loops=faithful_loops,
         check_alias=check_alias,
-        target_triple=target_triple,
+        target_triple=eff_target,
     ).generate()
     t3 = time.perf_counter()
     timings = {
@@ -314,7 +322,7 @@ def _emit_report(rep: dict, report_file: str | None) -> None:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="lane", description="Lane v0.7 — AI-native performance language compiler")
+    p = argparse.ArgumentParser(prog="lane", description="Lane v0.8 — AI-native performance language compiler")
     sub = p.add_subparsers(dest="command", required=True)
 
     def add_common(sp: argparse.ArgumentParser) -> None:

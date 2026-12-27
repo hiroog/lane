@@ -57,6 +57,7 @@ class FnPtrTypeNode(TypeNode):
 class ImportDecl:
     path: str
     span: Span
+    attrs: list[Attr] = field(default_factory=list)
 
 
 @dataclass
@@ -79,6 +80,7 @@ class StructDecl:
     align: Optional[int]
     fields: list[FieldDecl]
     span: Span
+    attrs: list[Attr] = field(default_factory=list)
 
 
 @dataclass
@@ -87,6 +89,23 @@ class UnionDecl:
     align: Optional[int]
     fields: list[FieldDecl]
     span: Span
+    attrs: list[Attr] = field(default_factory=list)
+
+
+@dataclass
+class EnumVariantDecl:
+    name: str
+    value: Optional[int]
+    span: Span
+
+
+@dataclass
+class EnumDecl:
+    name: str
+    underlying_type: Optional[TypeNode]
+    variants: list[EnumVariantDecl]
+    span: Span
+    attrs: list[Attr] = field(default_factory=list)
 
 
 @dataclass
@@ -114,6 +133,7 @@ class ExternFnDecl:
     ret_type: TypeNode
     span: Span
     is_variadic: bool = False
+    attrs: list[Attr] = field(default_factory=list)
 
 
 @dataclass
@@ -122,6 +142,7 @@ class ConstDecl:
     type_node: TypeNode
     init: Expr
     span: Span
+    attrs: list[Attr] = field(default_factory=list)
 
 
 @dataclass
@@ -129,6 +150,7 @@ class Program:
     imports: list[ImportDecl] = field(default_factory=list)
     structs: list[StructDecl] = field(default_factory=list)
     unions: list[UnionDecl] = field(default_factory=list)
+    enums: list[EnumDecl] = field(default_factory=list)
     consts: list[ConstDecl] = field(default_factory=list)
     extern_fns: list[ExternFnDecl] = field(default_factory=list)
     fns: list[FnDecl] = field(default_factory=list)
@@ -178,7 +200,7 @@ class IfStmt(Stmt):
 
 @dataclass
 class SwitchCase:
-    values: list[int]  # empty list means `default`
+    values: list[int | tuple[str, str]]  # empty list means `default`; tuple is (EnumName, VariantName)
     body: BlockStmt
     span: Span
 

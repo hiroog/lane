@@ -1,0 +1,314 @@
+// Lane Standard Library: std/thread.lane — Cross-Platform Persistent Multi-Core ThreadPool
+// Works identically on Windows (Win32 CreateThread/Event) and POSIX (pthreads) via @cfg!
+import "std/mem.lane";
+
+const STD_MAX_THREADS: u64 = 64;
+
+// --- Shared dispatch state (heap-allocated so ThreadPool can be moved by value cleanly) ---
+
+struct align(64) StdPoolShared {
+    work_fn: fn(*u8, u64) -> void,
+    work_ctx: *u8,
+    epoch: u64,
+    done_count: u64,
+    quit: u32,
+    num_threads: u64,
+    // OS-specific synchronization objects live inside heap-allocated shared state
+    win_go_evs: [*u8; 64],
+    win_done_evs: [*u8; 64],
+    win_handles: [*u8; 64],
+    posix_threads: [u64; 64],
+    posix_mutex: [u64; 8],
+    posix_cond_go: [u64; 8],
+    posix_cond_done: [u64; 8],
+}
+
+struct align(64) StdWorkerArg {
+    shared: *StdPoolShared,
+    worker_id: u64,
+}
+
+struct ThreadPool {
+    shared: *StdPoolShared,
+    args: *StdWorkerArg,
+    num_threads: u64,
+}
+
+// ==================== Windows Implementation ====================
+
+@cfg(windows)
+const STD_INFINITE: u32 = 0xFFFF_FFFF;
+
+@cfg(windows)
+extern "C" fn GetActiveProcessorCount(group: u16) -> u32;
+@cfg(windows)
+extern "C" fn CreateThread(
+    attr: *const u8, stack_size: u64, start: fn(*u8) -> u32, arg: *u8, flags: u32, tid_out: *u32,
+) -> *u8;
+@cfg(windows)
+extern "C" fn CreateEventA(attr: *u8, manual_reset: i32, initial_state: i32, name: *const u8) -> *u8;
+@cfg(windows)
+extern "C" fn SetEvent(handle: *u8) -> i32;
+@cfg(windows)
+extern "C" fn WaitForSingleObject(handle: *u8, ms: u32) -> u32;
+@cfg(windows)
+extern "C" fn CloseHandle(handle: *u8) -> i32;
+
+@cfg(windows)
+fn thread_cpu_count() -> u64 {
+    let n: u32 = GetActiveProcessorCount(0xFFFF);
+    return select(n > 1, cast(n, u64), 1);
+}
+
+@cfg(windows)
+fn std_win_worker(raw: *u8) -> u32 {
+    let warg: *StdWorkerArg = cast(raw, *StdWorkerArg);
+    let sh: *StdPoolShared = warg.shared;
+    let wid: u64 = warg.worker_id;
+    let slot: u64 = wid - 1;
+    let go_ev: *u8 = sh.win_go_evs[slot];
+    let done_ev: *u8 = sh.win_done_evs[slot];
+    loop {
+        WaitForSingleObject(go_ev, STD_INFINITE);
+        fence(acquire);
+        if atomic_load(&sh.quit, relaxed) != 0 {
+            SetEvent(done_ev);
+            break;
+        }
+        let f: fn(*u8, u64) -> void = sh.work_fn;
+        f(sh.work_ctx, wid);
+        fence(release);
+        SetEvent(done_ev);
+    }
+    return 0;
+}
+
+@cfg(windows)
+fn thread_pool_create(requested_threads: u64) -> ThreadPool {
+    var nt: u64 = select(requested_threads == 0, thread_cpu_count(), requested_threads);
+    if nt < 1 { nt = 1; }
+    if nt > STD_MAX_THREADS { nt = STD_MAX_THREADS; }
+
+    let sh: *StdPoolShared = cast(alloc_aligned64(sizeof(StdPoolShared)), *StdPoolShared);
+    mem_zero(cast(sh, *u8), sizeof(StdPoolShared));
+    sh.num_threads = nt;
+
+    let workers: u64 = nt - 1;
+    let args: *StdWorkerArg = cast(alloc_aligned64(sizeof(StdWorkerArg) * max(workers, 1)), *StdWorkerArg);
+    var t: u64 = 0;
+    while t < workers {
+        sh.win_go_evs[t] = CreateEventA(null, 0, 0, null);
+        sh.win_done_evs[t] = CreateEventA(null, 0, 0, null);
+        args[t].shared = sh;
+        args[t].worker_id = t + 1;
+        sh.win_handles[t] = CreateThread(null, 0, std_win_worker, cast(&args[t], *u8), 0, null);
+        t += 1;
+    }
+    return ThreadPool { shared: sh, args: args, num_threads: nt };
+}
+
+@cfg(windows)
+fn thread_pool_run(pool: *ThreadPool, work_fn: fn(*u8, u64) -> void, ctx: *alias u8) -> void {
+    let sh: *StdPoolShared = pool.shared;
+    let workers: u64 = pool.num_threads - 1;
+    sh.work_fn = work_fn;
+    sh.work_ctx = ctx;
+    fence(release);
+    var t: u64 = 0;
+    while t < workers {
+        SetEvent(sh.win_go_evs[t]);
+        t += 1;
+    }
+    work_fn(ctx, 0);
+    t = 0;
+    while t < workers {
+        WaitForSingleObject(sh.win_done_evs[t], STD_INFINITE);
+        t += 1;
+    }
+    sh.work_ctx = null;
+}
+
+@cfg(windows)
+fn thread_pool_destroy(pool: *ThreadPool) -> void {
+    let sh: *StdPoolShared = pool.shared;
+    if sh == null { return; }
+    let workers: u64 = pool.num_threads - 1;
+    atomic_store(&sh.quit, 1, release);
+    var t: u64 = 0;
+    while t < workers {
+        SetEvent(sh.win_go_evs[t]);
+        t += 1;
+    }
+    t = 0;
+    while t < workers {
+        WaitForSingleObject(sh.win_handles[t], STD_INFINITE);
+        CloseHandle(sh.win_handles[t]);
+        CloseHandle(sh.win_go_evs[t]);
+        CloseHandle(sh.win_done_evs[t]);
+        t += 1;
+    }
+    free_aligned64(cast(pool.args, *u8));
+    free_aligned64(cast(sh, *u8));
+    pool.shared = null;
+    pool.args = null;
+}
+
+// ==================== POSIX Implementation ====================
+
+@cfg(posix)
+extern "C" fn sysconf(name: i32) -> i64;
+@cfg(posix)
+extern "C" fn pthread_create(tid: *u64, attr: *const u8, start: fn(*u8) -> *u8, arg: *u8) -> i32;
+@cfg(posix)
+extern "C" fn pthread_join(tid: u64, retval: *u8) -> i32;
+@cfg(posix)
+extern "C" fn pthread_mutex_init(mtx: *u8, attr: *const u8) -> i32;
+@cfg(posix)
+extern "C" fn pthread_mutex_destroy(mtx: *u8) -> i32;
+@cfg(posix)
+extern "C" fn pthread_mutex_lock(mtx: *u8) -> i32;
+@cfg(posix)
+extern "C" fn pthread_mutex_unlock(mtx: *u8) -> i32;
+@cfg(posix)
+extern "C" fn pthread_cond_init(cv: *u8, attr: *const u8) -> i32;
+@cfg(posix)
+extern "C" fn pthread_cond_destroy(cv: *u8) -> i32;
+@cfg(posix)
+extern "C" fn pthread_cond_wait(cv: *u8, mtx: *u8) -> i32;
+@cfg(posix)
+extern "C" fn pthread_cond_broadcast(cv: *u8) -> i32;
+@cfg(posix)
+extern "C" fn pthread_cond_signal(cv: *u8) -> i32;
+
+@cfg(linux)
+fn thread_cpu_count() -> u64 {
+    let n: i64 = sysconf(84); // _SC_NPROCESSORS_ONLN on Linux
+    return select(n > 1, cast(n, u64), 1);
+}
+
+@cfg(macos)
+fn thread_cpu_count() -> u64 {
+    let n: i64 = sysconf(58); // _SC_NPROCESSORS_ONLN on macOS
+    return select(n > 1, cast(n, u64), 1);
+}
+
+@cfg(posix)
+fn std_posix_worker(raw: *u8) -> *u8 {
+    let warg: *StdWorkerArg = cast(raw, *StdWorkerArg);
+    let sh: *StdPoolShared = warg.shared;
+    let wid: u64 = warg.worker_id;
+    let mtx: *u8 = cast(&sh.posix_mutex[0], *u8);
+    let cv_go: *u8 = cast(&sh.posix_cond_go[0], *u8);
+    let cv_done: *u8 = cast(&sh.posix_cond_done[0], *u8);
+    let workers: u64 = sh.num_threads - 1;
+    var seen_epoch: u64 = 0;
+
+    loop {
+        pthread_mutex_lock(mtx);
+        while sh.epoch == seen_epoch && sh.quit == 0 {
+            pthread_cond_wait(cv_go, mtx);
+        }
+        if sh.quit != 0 {
+            pthread_mutex_unlock(mtx);
+            break;
+        }
+        seen_epoch = sh.epoch;
+        let f: fn(*u8, u64) -> void = sh.work_fn;
+        let ctx: *u8 = sh.work_ctx;
+        pthread_mutex_unlock(mtx);
+
+        f(ctx, wid);
+
+        pthread_mutex_lock(mtx);
+        sh.done_count += 1;
+        if sh.done_count >= workers {
+            pthread_cond_signal(cv_done);
+        }
+        pthread_mutex_unlock(mtx);
+    }
+    return null;
+}
+
+@cfg(posix)
+fn thread_pool_create(requested_threads: u64) -> ThreadPool {
+    var nt: u64 = select(requested_threads == 0, thread_cpu_count(), requested_threads);
+    if nt < 1 { nt = 1; }
+    if nt > STD_MAX_THREADS { nt = STD_MAX_THREADS; }
+
+    let sh: *StdPoolShared = cast(alloc_aligned64(sizeof(StdPoolShared)), *StdPoolShared);
+    mem_zero(cast(sh, *u8), sizeof(StdPoolShared));
+    sh.num_threads = nt;
+
+    pthread_mutex_init(cast(&sh.posix_mutex[0], *u8), null);
+    pthread_cond_init(cast(&sh.posix_cond_go[0], *u8), null);
+    pthread_cond_init(cast(&sh.posix_cond_done[0], *u8), null);
+
+    let workers: u64 = nt - 1;
+    let args: *StdWorkerArg = cast(alloc_aligned64(sizeof(StdWorkerArg) * max(workers, 1)), *StdWorkerArg);
+    var t: u64 = 0;
+    while t < workers {
+        args[t].shared = sh;
+        args[t].worker_id = t + 1;
+        pthread_create(&sh.posix_threads[t], null, std_posix_worker, cast(&args[t], *u8));
+        t += 1;
+    }
+    return ThreadPool { shared: sh, args: args, num_threads: nt };
+}
+
+@cfg(posix)
+fn thread_pool_run(pool: *ThreadPool, work_fn: fn(*u8, u64) -> void, ctx: *alias u8) -> void {
+    let sh: *StdPoolShared = pool.shared;
+    let workers: u64 = pool.num_threads - 1;
+    if workers == 0 {
+        work_fn(ctx, 0);
+        return;
+    }
+    let mtx: *u8 = cast(&sh.posix_mutex[0], *u8);
+    let cv_go: *u8 = cast(&sh.posix_cond_go[0], *u8);
+    let cv_done: *u8 = cast(&sh.posix_cond_done[0], *u8);
+
+    pthread_mutex_lock(mtx);
+    sh.work_fn = work_fn;
+    sh.work_ctx = ctx;
+    sh.done_count = 0;
+    sh.epoch += 1;
+    pthread_cond_broadcast(cv_go);
+    pthread_mutex_unlock(mtx);
+
+    work_fn(ctx, 0);
+
+    pthread_mutex_lock(mtx);
+    while sh.done_count < workers {
+        pthread_cond_wait(cv_done, mtx);
+    }
+    sh.work_ctx = null;
+    pthread_mutex_unlock(mtx);
+}
+
+@cfg(posix)
+fn thread_pool_destroy(pool: *ThreadPool) -> void {
+    let sh: *StdPoolShared = pool.shared;
+    if sh == null { return; }
+    let workers: u64 = pool.num_threads - 1;
+    let mtx: *u8 = cast(&sh.posix_mutex[0], *u8);
+    let cv_go: *u8 = cast(&sh.posix_cond_go[0], *u8);
+    let cv_done: *u8 = cast(&sh.posix_cond_done[0], *u8);
+
+    pthread_mutex_lock(mtx);
+    sh.quit = 1;
+    pthread_cond_broadcast(cv_go);
+    pthread_mutex_unlock(mtx);
+
+    var t: u64 = 0;
+    while t < workers {
+        pthread_join(sh.posix_threads[t], null);
+        t += 1;
+    }
+    pthread_cond_destroy(cv_done);
+    pthread_cond_destroy(cv_go);
+    pthread_mutex_destroy(mtx);
+    free_aligned64(cast(pool.args, *u8));
+    free_aligned64(cast(sh, *u8));
+    pool.shared = null;
+    pool.args = null;
+}

@@ -270,6 +270,37 @@ class UnionType(LaneType):
         return None
 
 
+@dataclass(frozen=True)
+class EnumType(LaneType):
+    name: str
+    underlying: IntType
+    variants: tuple[tuple[str, int], ...] = ()
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, EnumType) and self.name == other.name
+
+    def __hash__(self) -> int:
+        return hash(("EnumType", self.name))
+
+    def llvm_ir(self) -> str:
+        return self.underlying.llvm_ir()
+
+    def size(self) -> int:
+        return self.underlying.size()
+
+    def align(self) -> int:
+        return self.underlying.align()
+
+    def pretty(self) -> str:
+        return self.name
+
+    def get_variant(self, name: str) -> int | None:
+        for vname, val in self.variants:
+            if vname == name:
+                return val
+        return None
+
+
 def compute_union_layout(
     name: str,
     raw_fields: list[tuple[str, LaneType]],
