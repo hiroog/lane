@@ -125,6 +125,34 @@ def find_windows_msvc_lib_dirs() -> tuple[str, ...]:
     return tuple(dirs)
 
 
+@lru_cache(maxsize=1)
+def find_windows_msvc_include_dirs() -> tuple[str, ...]:
+    """Auto-discover MSVC + Windows Kits include directories for compiling C harnesses without vcvarsall."""
+    if platform.system() != "Windows":
+        return ()
+    dirs: list[str] = []
+
+    msvc_candidates: list[Path] = []
+    for base in (Path(r"C:\Program Files\Microsoft Visual Studio"), Path(r"C:\Program Files (x86)\Microsoft Visual Studio")):
+        if base.is_dir():
+            msvc_candidates.extend(base.glob("*/*/VC/Tools/MSVC/*/include"))
+    if msvc_candidates:
+        msvc_candidates.sort(key=lambda p: p.parts)
+        dirs.append(str(msvc_candidates[-1]))
+
+    kits_base = Path(r"C:\Program Files (x86)\Windows Kits\10\Include")
+    if kits_base.is_dir():
+        versions = sorted([p for p in kits_base.iterdir() if p.is_dir()], key=lambda p: p.name)
+        if versions:
+            latest = versions[-1]
+            for sub in ("ucrt", "um", "shared"):
+                p = latest / sub
+                if p.is_dir():
+                    dirs.append(str(p))
+
+    return tuple(dirs)
+
+
 def invoke_clang(
     ir_text: str,
     output_path: Path,

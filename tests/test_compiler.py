@@ -1019,6 +1019,171 @@ fn portable_kernel4(px: *f32, vx: *const f32, out: *f32, count: u64, dt: f32) ->
             self.assertGreater(x86_fn["codegen"]["simd_instruction_count"], 5)
             self.assertGreater(x86_fn["codegen"]["fma_instruction_count"], 0)
 
+    def test_lane_eval_pure_lane_baseline_diff_guards_and_ppm(self) -> None:
+        src = """
+extern "C" fn printf(fmt: *const u8, ...) -> i32;
+
+@inline(never)
+fn scale_add4(a: *const f32, b: *const f32, out: *f32) -> void {
+    let va: f32x4 = load_unaligned(f32x4, a);
+    let vb: f32x4 = load_unaligned(f32x4, b);
+    store_unaligned(out, fma(va, splat(f32x4, 2.0), vb));
+}
+
+fn main(argc: i32, argv: **u8) -> i32 {
+    var a: [f32; 4];
+    var b: [f32; 4];
+    var o: [f32; 4];
+    a[0] = 1.0; a[1] = 2.0; a[2] = 3.0; a[3] = 4.0;
+    b[0] = 0.5; b[1] = 0.5; b[2] = 0.5; b[3] = 0.5;
+    scale_add4(&a[0], &b[0], &o[0]);
+    if argc > 1 {
+        printf("  Kernel pass : 1.25 ms ( 800.0 FPS)\\n");
+        printf("sum=%.1f status=EXACT\\n", cast(o[0] + o[1] + o[2] + o[3], f64));
+    }
+    return 0;
+}
+"""
+        eval_script = ROOT / "tools" / "lane_eval.py"
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            src_path = td_p / "eval_demo.lane"
+            base_path = td_p / "base.json"
+            log_path = td_p / "history.jsonl"
+            ref_ppm = td_p / "ref.ppm"
+            out_ppm = td_p / "out.ppm"
+            bad_ppm = td_p / "bad.ppm"
+            src_path.write_text(src, encoding="utf-8")
+            ref_ppm.write_bytes(b"P6\n2 1\n255\n\x10\x20\x30\x40\x50\x60")
+            out_ppm.write_bytes(b"P6\n2 1\n255\n\x10\x20\x30\x41\x50\x60")
+            bad_ppm.write_bytes(b"P6\n2 1\n255\n\xff\xff\xff\x00\x00\x00")
+
+            # 1. Pure-Lane eval with --save-baseline, --expect, --max-spills, --verify-ppm, --asm, --log, --json
+            p1 = subprocess.run(
+                [
+                    sys.executable,
+                    str(eval_script),
+                    str(src_path),
+                    "--expect",
+                    "status=EXACT",
+                    "--max-spills",
+                    "scale_add4=0",
+                    "--verify-ppm",
+                    f"{out_ppm}:{ref_ppm}:1.0",
+                    "--asm",
+                    "scale_add4",
+                    "--save-baseline",
+                    str(base_path),
+                    "--log",
+                    str(log_path),
+                    "--label",
+                    "v1",
+                    "--json",
+                    "--",
+                    "--bench",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            res1 = json.loads(p1.stdout)
+            self.assertTrue(res1["ok"])
+            self.assertAlmostEqual(res1["metrics"]["Kernel pass [ms]"], 1.25, places=3)
+            self.assertAlmostEqual(res1["metrics"]["Kernel pass [FPS]"], 800.0, places=2)
+            self.assertIn("scale_add4", res1["asm"])
+            self.assertTrue(base_path.is_file())
+            self.assertEqual(len(log_path.read_text(encoding="utf-8").splitlines()), 1)
+
+            # 2. Compare against saved baseline
+            p2 = subprocess.run(
+                [
+                    sys.executable,
+                    str(eval_script),
+                    str(src_path),
+                    "--compare",
+                    str(base_path),
+                    "--json",
+                    "--",
+                    "--bench",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            res2 = json.loads(p2.stdout)
+            self.assertTrue(res2["ok"])
+            self.assertIn("diff", res2)
+            self.assertGreaterEqual(len(res2["diff"]["metrics"]), 2)
+
+            # 3. Verify PPM regression guard fails when diff exceeds threshold
+            p3 = subprocess.run(
+                [
+                    sys.executable,
+                    str(eval_script),
+                    str(src_path),
+                    "--verify-ppm",
+                    f"{bad_ppm}:{ref_ppm}:1.0",
+                    "--json",
+                    "--",
+                    "--bench",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(p3.returncode, 0)
+            res3 = json.loads(p3.stdout)
+            self.assertFalse(res3["ok"])
+            self.assertEqual(res3["stage"], "verify")
+
+    def test_lane_eval_c_harness_cross_platform(self) -> None:
+        lane_src = """
+@inline(never)
+fn lane_dot4(a: *const f32, b: *const f32) -> f32 {
+    let va: f32x4 = load_unaligned(f32x4, a);
+    let vb: f32x4 = load_unaligned(f32x4, b);
+    var p: [f32; 4];
+    store_unaligned(&p[0], va * vb);
+    return (p[0] + p[1]) + (p[2] + p[3]);
+}
+"""
+        c_src = """
+#include <stdio.h>
+extern float lane_dot4(const float *a, const float *b);
+int main(void) {
+    float a[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+    float b[4] = {10.0f, 20.0f, 30.0f, 40.0f};
+    float d = lane_dot4(a, b);
+    printf("dot=%.1f exact=%s\\n", d, (d == 300.0f) ? "OK" : "FAIL");
+    return (d == 300.0f) ? 0 : 1;
+}
+"""
+        eval_script = ROOT / "tools" / "lane_eval.py"
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            l_path = td_p / "dot4.lane"
+            c_path = td_p / "bench.c"
+            l_path.write_text(lane_src, encoding="utf-8")
+            c_path.write_text(c_src, encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(eval_script),
+                    str(l_path),
+                    str(c_path),
+                    "--expect",
+                    "exact=OK",
+                    "--max-spills",
+                    "lane_dot4=0",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            res = json.loads(proc.stdout)
+            self.assertTrue(res["ok"])
+            self.assertIn("dot=300.0", res["bench_stdout"])
+
 
 if __name__ == "__main__":
     unittest.main()

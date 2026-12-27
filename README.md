@@ -81,7 +81,8 @@ bin\lane.cmd run examples\vm_demo\main.lane
 bin\lane.cmd run examples\raytracer\main_win.lane                           # 100% Lane 3D レイトレーサー（Win32 並列・130 FPS）
 bin\lane.cmd run examples\raytracer\realtime_win.lane -l user32 -l gdi32        # 100% Lane リアルタイム 3D ウィンドウ（64球・133〜480 FPS）
 bin\lane.cmd run examples\bvh_raytracer\realtime_win.lane -l user32 -l gdi32    # 4,096球 BVH16 + クリスタルガラス屈折 リアルタイムウィンドウ
-python -m unittest discover -s tests -v                                         # 全 23 テスト PASS（ARM64 NEON / Wasm SIMD128 クロス検証含む）
+python tools\lane_eval.py examples\bvh_raytracer\realtime_win.lane -l user32 -l gdi32 --top 8 --max-spills bvh16_trace_shadow=0 -- --bench
+python -m unittest discover -s tests -v                                         # 全 25 テスト PASS（ARM64/Wasm クロス検証 & lane_eval 含む）
 ```
 
 ```bash
@@ -132,7 +133,7 @@ fn integrate_x(px: *f32, vx: *const f32, count: u64, dt: f32) -> void {
 - [docs/LANGUAGE.md](docs/LANGUAGE.md) — **Lane v0.5 言語リファレンス**（型・`union`・SIMD・`compress_store`・`@fastmath`・Atomic/Fence・CLI・JSONレポート仕様）
 - `lane/` — コンパイラ本体（Python フロントエンド → LLVM IR → `clang` ネイティブ化・x86_64 / ARM64 / Wasm 対応）
 - `bin/lane` — CLI エントリポイント
-- `tools/lane_eval.py` — AI 最適化ループ用のビルド・レポート・ベンチマーク評価ツール
+- `tools/lane_eval.py` — AI 最適化ループ用のクロスプラットフォーム評価ハーネス（Windows/POSIX対応・Pure-Lane & Cハーネス両対応・ベースライン差分比較・PPM/スピル回帰ガード・アセンブリ表示・JSONL実験ログ）
 - `examples/` — デモおよび C (`clang -O3`) 比較ベンチマーク集
   - `examples/bvh_raytracer/` — **100% Lane 4,096球 BVH16 + クリスタルガラス屈折リアルタイム 3D レイトレーサー**（16-wide AVX-512 パケット BVH16 動的再構築 0.035 ms、1280×720 6反射 **153.0 FPS** / 4xAA **41.4 FPS**）
   - `examples/raytracer/` — **100% Lane マルチファイル 3D レイトレーサー**（1280×720 4xAA、16T Win 7.61 ms / 131 FPS、リアルタイム版 133〜480 FPS）
