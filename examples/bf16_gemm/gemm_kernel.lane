@@ -1,0 +1,295 @@
+// examples/bf16_gemm/gemm_kernel.lane
+// Ultra-Optimized 100% Pure-Lane BF16 GEMM Microkernel (MR=6 x NR=64, 24 ZMM accumulators, 0 spills!)
+// Uses portable `dot_bf16` -> lowers to 1-instruction `vdpbf16ps` on Zen 4/5 AVX-512 BF16 (64 FLOPs/insn!).
+
+const MR: u64 = 6;
+const NR: u64 = 64;
+const KC_BLK: u64 = 256; // 256*64*2B = 32 KB -> fits cleanly inside Zen 5 48 KB L1D with 16 KB headroom for A!
+const MC_BLK: u64 = 96;  // multiple of MR=6
+
+// Pack a KC x NR panel of B (row-major [K, N], bf16) into VNNI layout:
+// Uses 16-wide SIMD (u16x16 -> u32x16 interleave) to pack 16 columns (64 bytes) per iteration!
+@hot
+fn pack_b_panel(
+    b_src: *const bf16,
+    ldb: u64,
+    k0: u64,
+    kc: u64,
+    n0: u64,
+    nc: u64,
+    b_dst: *bf16,
+) -> void {
+    var dst_bf: *bf16 = b_dst;
+    let k_pairs: u64 = kc >> 1;
+
+    var nb: u64 = 0;
+    while nb < nc {
+        let cur_n: u64 = min(NR, nc - nb);
+        var kp: u64 = 0;
+        while kp < k_pairs {
+            let r0: *const bf16 = ptr_add(b_src, (k0 + (kp << 1)) * ldb + n0 + nb);
+            let r1: *const bf16 = ptr_add(r0, ldb);
+            if @likely(cur_n == NR) {
+                // Vectorized 64-column VNNI interleave using bf16x16 shuffle (vpunpcklwd / vpunpckhwd!)
+                var blk: u64 = 0;
+                while blk < 64 {
+                    let v0: bf16x16 = load_unaligned(bf16x16, ptr_add(r0, blk));
+                    let v1: bf16x16 = load_unaligned(bf16x16, ptr_add(r1, blk));
+                    let lo: bf16x16 = shuffle(v0, v1, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+                    let hi: bf16x16 = shuffle(v0, v1, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31);
+                    store_aligned(ptr_add(dst_bf, blk * 2), lo);
+                    store_aligned(ptr_add(dst_bf, blk * 2 + 16), hi);
+                    blk += 16;
+                }
+            } else {
+                let r0u: *const u16 = cast(r0, *const u16);
+                let r1u: *const u16 = cast(r1, *const u16);
+                let du: *u32 = cast(dst_bf, *u32);
+                var j: u64 = 0;
+                while j < cur_n {
+                    du[j] = cast(r0u[j], u32) | (cast(r1u[j], u32) << 16);
+                    j += 1;
+                }
+                while j < NR {
+                    du[j] = 0;
+                    j += 1;
+                }
+            }
+            dst_bf = ptr_add(dst_bf, NR * 2);
+            kp += 1;
+        }
+        nb += NR;
+    }
+}
+
+// Pack an MR (=6) x KC micropanel of A (row-major [M, K], bf16) into broadcast-ready u32 pairs:
+// For each k_pair in 0..(kc/2), stores 6 contiguous u32 words (one [a(r,2*kp), a(r,2*kp+1)] pair per row).
+@hot
+fn pack_a_strip(
+    a_src: *const bf16,
+    lda: u64,
+    m0: u64,
+    mc: u64,
+    k0: u64,
+    kc: u64,
+    a_dst: *u32,
+) -> void {
+    let src_u32: *const u32 = cast(a_src, *const u32);
+    let lda_u32: u64 = lda >> 1;
+    let k0_u32: u64 = k0 >> 1;
+    let k_pairs: u64 = kc >> 1;
+
+    var dst: *u32 = a_dst;
+    var mb: u64 = 0;
+    while mb < mc {
+        let cur_m: u64 = min(MR, mc - mb);
+        if @likely(cur_m == MR) {
+            let r0: *const u32 = ptr_add(src_u32, (m0 + mb + 0) * lda_u32 + k0_u32);
+            let r1: *const u32 = ptr_add(src_u32, (m0 + mb + 1) * lda_u32 + k0_u32);
+            let r2: *const u32 = ptr_add(src_u32, (m0 + mb + 2) * lda_u32 + k0_u32);
+            let r3: *const u32 = ptr_add(src_u32, (m0 + mb + 3) * lda_u32 + k0_u32);
+            let r4: *const u32 = ptr_add(src_u32, (m0 + mb + 4) * lda_u32 + k0_u32);
+            let r5: *const u32 = ptr_add(src_u32, (m0 + mb + 5) * lda_u32 + k0_u32);
+            var kp: u64 = 0;
+            while kp < k_pairs {
+                dst[0] = r0[kp];
+                dst[1] = r1[kp];
+                dst[2] = r2[kp];
+                dst[3] = r3[kp];
+                dst[4] = r4[kp];
+                dst[5] = r5[kp];
+                dst = ptr_add(dst, 6);
+                kp += 1;
+            }
+        } else {
+            var kp: u64 = 0;
+            while kp < k_pairs {
+                var r: u64 = 0;
+                while r < cur_m {
+                    let rp: *const u32 = ptr_add(src_u32, (m0 + mb + r) * lda_u32 + k0_u32);
+                    dst[r] = rp[kp];
+                    r += 1;
+                }
+                while r < MR {
+                    dst[r] = 0;
+                    r += 1;
+                }
+                dst = ptr_add(dst, 6);
+                kp += 1;
+            }
+        }
+        mb += MR;
+    }
+}
+
+// 6 x 64 BF16 GEMM Microkernel (@cc(fast) -> ZERO callee-saved XMM spills, 0 total spills!):
+//   24 x f32x16 accumulators (24 ZMM) + 4 x bf16x32 B loads (4 ZMM) + 1 x A broadcast (1 ZMM) = 29 ZMM <= 32 ZMM!
+//   2x K-unrolled: 48 vdpbf16ps (3,072 FLOPs) per loop iteration!
+@inline(never)
+@cc(fast)
+@hot
+@fastmath
+fn gemm_bf16_microkernel_6x64(
+    k_pairs: u64,
+    ap_in: *const u32,
+    bp_in: *const bf16,
+    cp: *f32,
+    ldc: u64,
+    accumulate: bool,
+) -> void {
+    var c00: f32x16 = splat(f32x16, 0.0); var c01: f32x16 = splat(f32x16, 0.0);
+    var c02: f32x16 = splat(f32x16, 0.0); var c03: f32x16 = splat(f32x16, 0.0);
+    var c10: f32x16 = splat(f32x16, 0.0); var c11: f32x16 = splat(f32x16, 0.0);
+    var c12: f32x16 = splat(f32x16, 0.0); var c13: f32x16 = splat(f32x16, 0.0);
+    var c20: f32x16 = splat(f32x16, 0.0); var c21: f32x16 = splat(f32x16, 0.0);
+    var c22: f32x16 = splat(f32x16, 0.0); var c23: f32x16 = splat(f32x16, 0.0);
+    var c30: f32x16 = splat(f32x16, 0.0); var c31: f32x16 = splat(f32x16, 0.0);
+    var c32: f32x16 = splat(f32x16, 0.0); var c33: f32x16 = splat(f32x16, 0.0);
+    var c40: f32x16 = splat(f32x16, 0.0); var c41: f32x16 = splat(f32x16, 0.0);
+    var c42: f32x16 = splat(f32x16, 0.0); var c43: f32x16 = splat(f32x16, 0.0);
+    var c50: f32x16 = splat(f32x16, 0.0); var c51: f32x16 = splat(f32x16, 0.0);
+    var c52: f32x16 = splat(f32x16, 0.0); var c53: f32x16 = splat(f32x16, 0.0);
+
+    var ap: *const u32 = ap_in;
+    var bp: *const bf16 = bp_in;
+    var k: u64 = 0;
+    let k_even: u64 = k_pairs & (~cast(1, u64));
+    while k < k_even {
+        // Step 0 (1 lightweight L1 prefetch per 256B B-stride hides L2->L1 latency on first pass)
+        prefetch_r(ptr_add(bp, 512), 3);
+        let b0: bf16x32 = load_aligned(bf16x32, ptr_add(bp, 0));
+        let b1: bf16x32 = load_aligned(bf16x32, ptr_add(bp, 32));
+        let b2: bf16x32 = load_aligned(bf16x32, ptr_add(bp, 64));
+        let b3: bf16x32 = load_aligned(bf16x32, ptr_add(bp, 96));
+
+        let a0: bf16x32 = bitcast(splat(u32x16, ap[0]), bf16x32);
+        c00 = dot_bf16(c00, a0, b0); c01 = dot_bf16(c01, a0, b1);
+        c02 = dot_bf16(c02, a0, b2); c03 = dot_bf16(c03, a0, b3);
+        let a1: bf16x32 = bitcast(splat(u32x16, ap[1]), bf16x32);
+        c10 = dot_bf16(c10, a1, b0); c11 = dot_bf16(c11, a1, b1);
+        c12 = dot_bf16(c12, a1, b2); c13 = dot_bf16(c13, a1, b3);
+        let a2: bf16x32 = bitcast(splat(u32x16, ap[2]), bf16x32);
+        c20 = dot_bf16(c20, a2, b0); c21 = dot_bf16(c21, a2, b1);
+        c22 = dot_bf16(c22, a2, b2); c23 = dot_bf16(c23, a2, b3);
+        let a3: bf16x32 = bitcast(splat(u32x16, ap[3]), bf16x32);
+        c30 = dot_bf16(c30, a3, b0); c31 = dot_bf16(c31, a3, b1);
+        c32 = dot_bf16(c32, a3, b2); c33 = dot_bf16(c33, a3, b3);
+        let a4: bf16x32 = bitcast(splat(u32x16, ap[4]), bf16x32);
+        c40 = dot_bf16(c40, a4, b0); c41 = dot_bf16(c41, a4, b1);
+        c42 = dot_bf16(c42, a4, b2); c43 = dot_bf16(c43, a4, b3);
+        let a5: bf16x32 = bitcast(splat(u32x16, ap[5]), bf16x32);
+        c50 = dot_bf16(c50, a5, b0); c51 = dot_bf16(c51, a5, b1);
+        c52 = dot_bf16(c52, a5, b2); c53 = dot_bf16(c53, a5, b3);
+
+        // Step 1
+        let b4: bf16x32 = load_aligned(bf16x32, ptr_add(bp, 128));
+        let b5: bf16x32 = load_aligned(bf16x32, ptr_add(bp, 160));
+        let b6: bf16x32 = load_aligned(bf16x32, ptr_add(bp, 192));
+        let b7: bf16x32 = load_aligned(bf16x32, ptr_add(bp, 224));
+
+        let a6: bf16x32 = bitcast(splat(u32x16, ap[6]), bf16x32);
+        c00 = dot_bf16(c00, a6, b4); c01 = dot_bf16(c01, a6, b5);
+        c02 = dot_bf16(c02, a6, b6); c03 = dot_bf16(c03, a6, b7);
+        let a7: bf16x32 = bitcast(splat(u32x16, ap[7]), bf16x32);
+        c10 = dot_bf16(c10, a7, b4); c11 = dot_bf16(c11, a7, b5);
+        c12 = dot_bf16(c12, a7, b6); c13 = dot_bf16(c13, a7, b7);
+        let a8: bf16x32 = bitcast(splat(u32x16, ap[8]), bf16x32);
+        c20 = dot_bf16(c20, a8, b4); c21 = dot_bf16(c21, a8, b5);
+        c22 = dot_bf16(c22, a8, b6); c23 = dot_bf16(c23, a8, b7);
+        let a9: bf16x32 = bitcast(splat(u32x16, ap[9]), bf16x32);
+        c30 = dot_bf16(c30, a9, b4); c31 = dot_bf16(c31, a9, b5);
+        c32 = dot_bf16(c32, a9, b6); c33 = dot_bf16(c33, a9, b7);
+        let a10: bf16x32 = bitcast(splat(u32x16, ap[10]), bf16x32);
+        c40 = dot_bf16(c40, a10, b4); c41 = dot_bf16(c41, a10, b5);
+        c42 = dot_bf16(c42, a10, b6); c43 = dot_bf16(c43, a10, b7);
+        let a11: bf16x32 = bitcast(splat(u32x16, ap[11]), bf16x32);
+        c50 = dot_bf16(c50, a11, b4); c51 = dot_bf16(c51, a11, b5);
+        c52 = dot_bf16(c52, a11, b6); c53 = dot_bf16(c53, a11, b7);
+
+        ap = ptr_add(ap, 12);
+        bp = ptr_add(bp, 256);
+        k += 2;
+    }
+    if @unlikely(k < k_pairs) {
+        let b0: bf16x32 = load_aligned(bf16x32, ptr_add(bp, 0));
+        let b1: bf16x32 = load_aligned(bf16x32, ptr_add(bp, 32));
+        let b2: bf16x32 = load_aligned(bf16x32, ptr_add(bp, 64));
+        let b3: bf16x32 = load_aligned(bf16x32, ptr_add(bp, 96));
+
+        let a0: bf16x32 = bitcast(splat(u32x16, ap[0]), bf16x32);
+        c00 = dot_bf16(c00, a0, b0); c01 = dot_bf16(c01, a0, b1);
+        c02 = dot_bf16(c02, a0, b2); c03 = dot_bf16(c03, a0, b3);
+        let a1: bf16x32 = bitcast(splat(u32x16, ap[1]), bf16x32);
+        c10 = dot_bf16(c10, a1, b0); c11 = dot_bf16(c11, a1, b1);
+        c12 = dot_bf16(c12, a1, b2); c13 = dot_bf16(c13, a1, b3);
+        let a2: bf16x32 = bitcast(splat(u32x16, ap[2]), bf16x32);
+        c20 = dot_bf16(c20, a2, b0); c21 = dot_bf16(c21, a2, b1);
+        c22 = dot_bf16(c22, a2, b2); c23 = dot_bf16(c23, a2, b3);
+        let a3: bf16x32 = bitcast(splat(u32x16, ap[3]), bf16x32);
+        c30 = dot_bf16(c30, a3, b0); c31 = dot_bf16(c31, a3, b1);
+        c32 = dot_bf16(c32, a3, b2); c33 = dot_bf16(c33, a3, b3);
+        let a4: bf16x32 = bitcast(splat(u32x16, ap[4]), bf16x32);
+        c40 = dot_bf16(c40, a4, b0); c41 = dot_bf16(c41, a4, b1);
+        c42 = dot_bf16(c42, a4, b2); c43 = dot_bf16(c43, a4, b3);
+        let a5: bf16x32 = bitcast(splat(u32x16, ap[5]), bf16x32);
+        c50 = dot_bf16(c50, a5, b0); c51 = dot_bf16(c51, a5, b1);
+        c52 = dot_bf16(c52, a5, b2); c53 = dot_bf16(c53, a5, b3);
+    }
+
+    let r0: *f32 = cp;
+    let r1: *f32 = ptr_add(r0, ldc);
+    let r2: *f32 = ptr_add(r1, ldc);
+    let r3: *f32 = ptr_add(r2, ldc);
+    let r4: *f32 = ptr_add(r3, ldc);
+    let r5: *f32 = ptr_add(r4, ldc);
+
+    if accumulate {
+        store_unaligned(ptr_add(r0, 0),  load_unaligned(f32x16, ptr_add(r0, 0))  + c00);
+        store_unaligned(ptr_add(r0, 16), load_unaligned(f32x16, ptr_add(r0, 16)) + c01);
+        store_unaligned(ptr_add(r0, 32), load_unaligned(f32x16, ptr_add(r0, 32)) + c02);
+        store_unaligned(ptr_add(r0, 48), load_unaligned(f32x16, ptr_add(r0, 48)) + c03);
+
+        store_unaligned(ptr_add(r1, 0),  load_unaligned(f32x16, ptr_add(r1, 0))  + c10);
+        store_unaligned(ptr_add(r1, 16), load_unaligned(f32x16, ptr_add(r1, 16)) + c11);
+        store_unaligned(ptr_add(r1, 32), load_unaligned(f32x16, ptr_add(r1, 32)) + c12);
+        store_unaligned(ptr_add(r1, 48), load_unaligned(f32x16, ptr_add(r1, 48)) + c13);
+
+        store_unaligned(ptr_add(r2, 0),  load_unaligned(f32x16, ptr_add(r2, 0))  + c20);
+        store_unaligned(ptr_add(r2, 16), load_unaligned(f32x16, ptr_add(r2, 16)) + c21);
+        store_unaligned(ptr_add(r2, 32), load_unaligned(f32x16, ptr_add(r2, 32)) + c22);
+        store_unaligned(ptr_add(r2, 48), load_unaligned(f32x16, ptr_add(r2, 48)) + c23);
+
+        store_unaligned(ptr_add(r3, 0),  load_unaligned(f32x16, ptr_add(r3, 0))  + c30);
+        store_unaligned(ptr_add(r3, 16), load_unaligned(f32x16, ptr_add(r3, 16)) + c31);
+        store_unaligned(ptr_add(r3, 32), load_unaligned(f32x16, ptr_add(r3, 32)) + c32);
+        store_unaligned(ptr_add(r3, 48), load_unaligned(f32x16, ptr_add(r3, 48)) + c33);
+
+        store_unaligned(ptr_add(r4, 0),  load_unaligned(f32x16, ptr_add(r4, 0))  + c40);
+        store_unaligned(ptr_add(r4, 16), load_unaligned(f32x16, ptr_add(r4, 16)) + c41);
+        store_unaligned(ptr_add(r4, 32), load_unaligned(f32x16, ptr_add(r4, 32)) + c42);
+        store_unaligned(ptr_add(r4, 48), load_unaligned(f32x16, ptr_add(r4, 48)) + c43);
+
+        store_unaligned(ptr_add(r5, 0),  load_unaligned(f32x16, ptr_add(r5, 0))  + c50);
+        store_unaligned(ptr_add(r5, 16), load_unaligned(f32x16, ptr_add(r5, 16)) + c51);
+        store_unaligned(ptr_add(r5, 32), load_unaligned(f32x16, ptr_add(r5, 32)) + c52);
+        store_unaligned(ptr_add(r5, 48), load_unaligned(f32x16, ptr_add(r5, 48)) + c53);
+    } else {
+        store_unaligned(ptr_add(r0, 0),  c00); store_unaligned(ptr_add(r0, 16), c01);
+        store_unaligned(ptr_add(r0, 32), c02); store_unaligned(ptr_add(r0, 48), c03);
+
+        store_unaligned(ptr_add(r1, 0),  c10); store_unaligned(ptr_add(r1, 16), c11);
+        store_unaligned(ptr_add(r1, 32), c12); store_unaligned(ptr_add(r1, 48), c13);
+
+        store_unaligned(ptr_add(r2, 0),  c20); store_unaligned(ptr_add(r2, 16), c21);
+        store_unaligned(ptr_add(r2, 32), c22); store_unaligned(ptr_add(r2, 48), c23);
+
+        store_unaligned(ptr_add(r3, 0),  c30); store_unaligned(ptr_add(r3, 16), c31);
+        store_unaligned(ptr_add(r3, 32), c32); store_unaligned(ptr_add(r3, 48), c33);
+
+        store_unaligned(ptr_add(r4, 0),  c40); store_unaligned(ptr_add(r4, 16), c41);
+        store_unaligned(ptr_add(r4, 32), c42); store_unaligned(ptr_add(r4, 48), c43);
+
+        store_unaligned(ptr_add(r5, 0),  c50); store_unaligned(ptr_add(r5, 16), c51);
+        store_unaligned(ptr_add(r5, 32), c52); store_unaligned(ptr_add(r5, 48), c53);
+    }
+}

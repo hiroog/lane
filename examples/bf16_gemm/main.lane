@@ -1,0 +1,264 @@
+// examples/bf16_gemm/main.lane
+// 100% Pure-Lane AVX-512 BF16 GEMM Benchmark (1T / 8T / 16T via std/thread.lane)
+// Compiles cleanly with BOTH standalone `lanec` (zero Python!) AND `lane` CLI!
+import "std/mem.lane";
+import "std/io.lane";
+import "std/time.lane";
+import "std/rand.lane";
+import "std/thread.lane";
+import "gemm_kernel.lane";
+
+extern "C" fn printf(fmt: *const u8, ...) -> i32;
+
+struct GemmJob {
+    m: u64,
+    n: u64,
+    k: u64,
+    a: *const bf16,
+    b_packed: *const bf16,
+    b_raw: *const bf16,
+    c: *f32,
+    a_packs: *u32,
+    b_pack_buf: *bf16,
+    num_threads: u64,
+    next_tile: u64,
+    n_blocks: u64,
+    k_blocks: u64,
+}
+
+fn pack_b_all_worker(ctx: *u8, wid: u64) -> void {
+    let job: *alias GemmJob = cast(ctx, *alias GemmJob);
+    let total: u64 = job.k_blocks * job.n_blocks;
+    let blk_elems: u64 = KC_BLK * NR;
+    loop {
+        let idx: u64 = atomic_add(&job.next_tile, 1, relaxed);
+        if idx >= total { break; }
+        let kb: u64 = idx / job.n_blocks;
+        let nb: u64 = idx - kb * job.n_blocks;
+        let k0: u64 = kb * KC_BLK;
+        let kc: u64 = min(KC_BLK, job.k - k0);
+        let n0: u64 = nb * NR;
+        let nc: u64 = min(NR, job.n - n0);
+        let dst: *bf16 = ptr_add(job.b_pack_buf, idx * blk_elems);
+        pack_b_panel(job.b_raw, job.n, k0, kc, n0, nc, dst);
+    }
+}
+
+const NC_BLOCKS_PER_TILE: u64 = 24; // 24 * 64 = 1536 cols -> C tile (96x1536 f32 = 576 KB) fits in 1 MB L2 with zero redundant A-pack on 1536!
+
+@cfg(windows)
+extern "C" fn GetCurrentThread() -> *u8;
+@cfg(windows)
+extern "C" fn SetThreadAffinityMask(thread: *u8, mask: u64) -> u64;
+
+@cfg(windows)
+fn pin_physical_core(wid: u64, nt: u64) -> void {
+    if nt <= 8 && wid < 8 {
+        SetThreadAffinityMask(GetCurrentThread(), cast(1, u64) << (wid * 2));
+    }
+}
+
+@cfg(posix)
+fn pin_physical_core(wid: u64, nt: u64) -> void {
+}
+
+fn pin_worker(ctx: *u8, wid: u64) -> void {
+    let job: *alias GemmJob = cast(ctx, *alias GemmJob);
+    pin_physical_core(wid, job.num_threads);
+}
+
+fn gemm_worker(ctx: *u8, wid: u64) -> void {
+    let job: *alias GemmJob = cast(ctx, *alias GemmJob);
+    let m: u64 = job.m;
+    let n: u64 = job.n;
+    let k_tot: u64 = job.k;
+    let m_tiles: u64 = (m + MC_BLK - 1) / MC_BLK;
+    let n_tiles: u64 = job.n_blocks;
+    let nc_tiles: u64 = (n_tiles + NC_BLOCKS_PER_TILE - 1) / NC_BLOCKS_PER_TILE;
+    let total_tiles: u64 = m_tiles * nc_tiles;
+    let blk_b_elems: u64 = KC_BLK * NR;
+    let a_stride_per_t: u64 = (MC_BLK * KC_BLK) >> 1;
+    let my_a_pack: *u32 = ptr_add(job.a_packs, wid * a_stride_per_t);
+
+    // 2D dynamic work-stealing over (mt, nct):
+    //   - C tile (96 x 512 f32 = 192 KB) stays 100% hot in each core's 1 MB L2 across ALL K blocks!
+    //   - B slab (8 x 32 KB = 256 KB) stays hot in L2/L3; each 32 KB B panel stays hot in 48 KB L1D!
+    loop {
+        let tidx: u64 = atomic_add(&job.next_tile, 1, relaxed);
+        if tidx >= total_tiles { break; }
+        let nct: u64 = tidx / m_tiles;
+        let mt: u64 = tidx - nct * m_tiles;
+        let m0: u64 = mt * MC_BLK;
+        let mc: u64 = min(MC_BLK, m - m0);
+        let nb0: u64 = nct * NC_BLOCKS_PER_TILE;
+        let nb1: u64 = min(nb0 + NC_BLOCKS_PER_TILE, n_tiles);
+
+        var kb: u64 = 0;
+        while kb < job.k_blocks {
+            let k0: u64 = kb * KC_BLK;
+            let kc: u64 = min(KC_BLK, k_tot - k0);
+            let k_pairs: u64 = kc >> 1;
+            let accum: bool = (kb > 0);
+
+            pack_a_strip(job.a, k_tot, m0, mc, k0, kc, my_a_pack);
+
+            var nb: u64 = nb0;
+            while nb < nb1 {
+                let n0: u64 = nb * NR;
+                let bp: *const bf16 = ptr_add(job.b_packed, (kb * n_tiles + nb) * blk_b_elems);
+                var mb: u64 = 0;
+                while mb < mc {
+                    let ap: *const u32 = ptr_add(my_a_pack, (mb / MR) * k_pairs * MR);
+                    let cp: *f32 = ptr_add(job.c, (m0 + mb) * n + n0);
+                    gemm_bf16_microkernel_6x64(k_pairs, ap, bp, cp, n, accum);
+                    mb += MR;
+                }
+                nb += 1;
+            }
+            kb += 1;
+        }
+    }
+}
+
+fn gemm_reference_check(
+    a: *const bf16, b: *const bf16, c: *const f32,
+    m: u64, n: u64, k: u64,
+) -> f32 {
+    var max_err: f32 = 0.0;
+    var rng: u64 = 0xC0FFEE1234;
+    var s: u64 = 0;
+    while s < 64 {
+        let i: u64 = xorshift64(&rng) % m;
+        let j: u64 = xorshift64(&rng) % n;
+        var acc: f32 = 0.0;
+        var p: u64 = 0;
+        while p < k {
+            let av: f32 = cast(a[i * k + p], f32);
+            let bv: f32 = cast(b[p * n + j], f32);
+            acc = acc + av * bv;
+            p += 1;
+        }
+        let err: f32 = abs(c[i * n + j] - acc);
+        if err > max_err { max_err = err; }
+        s += 1;
+    }
+    return max_err;
+}
+
+fn run_size(M: u64, N: u64, K: u64, iters_mt: u64, run_1t: bool, pool_phys: *ThreadPool, pool_all: *ThreadPool, nt_phys: u64, nt_all: u64) -> bool {
+    let flops: f64 = 2.0 * cast(M, f64) * cast(N, f64) * cast(K, f64);
+    let k_blocks: u64 = (K + KC_BLK - 1) / KC_BLK;
+    let n_blocks: u64 = (N + NR - 1) / NR;
+
+    let a_raw: *bf16 = cast(alloc_aligned64(M * K * 2), *bf16);
+    let b_raw: *bf16 = cast(alloc_aligned64(K * N * 2), *bf16);
+    let b_packed: *bf16 = cast(alloc_aligned64(k_blocks * n_blocks * KC_BLK * NR * 2), *bf16);
+    let c_out: *f32 = cast(alloc_aligned64(M * N * 4), *f32);
+    let a_packs: *u32 = cast(alloc_aligned64(nt_all * ((MC_BLK * KC_BLK) >> 1) * 4), *u32);
+
+    var rng: u32 = 42;
+    var idx: u64 = 0;
+    while idx < M * K { a_raw[idx] = cast(rand_f32(&rng) * 2.0 - 1.0, bf16); idx += 1; }
+    idx = 0;
+    while idx < K * N { b_raw[idx] = cast(rand_f32(&rng) * 2.0 - 1.0, bf16); idx += 1; }
+    mem_zero(cast(c_out, *u8), M * N * 4);
+
+    var job: GemmJob;
+    mem_zero(cast(&job, *u8), sizeof(GemmJob));
+    job.m = M; job.n = N; job.k = K;
+    job.a = a_raw; job.b_raw = b_raw; job.b_packed = b_packed; job.b_pack_buf = b_packed;
+    job.c = c_out; job.a_packs = a_packs;
+    job.num_threads = nt_all;
+    job.n_blocks = n_blocks;
+    job.k_blocks = k_blocks;
+
+    job.next_tile = 0;
+    thread_pool_run(pool_all, pack_b_all_worker, cast(&job, *alias u8));
+
+    printf("Lane v1.2 AVX-512 BF16 GEMM (M=%llu N=%llu K=%llu, MR=6xNR=64, 2xK-unroll)\n", M, N, K);
+
+    var ok: bool = true;
+    if run_1t {
+        job.next_tile = 0;
+        gemm_worker(cast(&job, *u8), 0);
+        let max_err_1t: f32 = gemm_reference_check(a_raw, b_raw, c_out, M, N, K);
+        if max_err_1t >= 1e-2 { ok = false; }
+        var best_1t: f64 = 1e9;
+        var it: u64 = 0;
+        while it < 3 {
+            job.next_tile = 0;
+            let t0: f64 = time_now_ms();
+            gemm_worker(cast(&job, *u8), 0);
+            let dt: f64 = time_now_ms() - t0;
+            if dt < best_1t { best_1t = dt; }
+            it += 1;
+        }
+        let g1: f64 = (flops / (best_1t * 1e-3)) / 1e9;
+        printf("  1T  Prepacked : %7.3f ms | %8.1f GFLOP/s | max_err=%.6f\n", best_1t, g1, cast(max_err_1t, f64));
+    }
+
+    // Physical-core count (8T on 8C/16T Zen 5 — zero L1D/FMA SMT contention!)
+    job.next_tile = 0;
+    thread_pool_run(pool_phys, gemm_worker, cast(&job, *alias u8));
+    let max_err_mt: f32 = gemm_reference_check(a_raw, b_raw, c_out, M, N, K);
+    if max_err_mt >= 1e-2 { ok = false; }
+
+    var best_phys: f64 = 1e9;
+    var it: u64 = 0;
+    while it < iters_mt {
+        job.next_tile = 0;
+        let t0: f64 = time_now_ms();
+        thread_pool_run(pool_phys, gemm_worker, cast(&job, *alias u8));
+        let dt: f64 = time_now_ms() - t0;
+        if dt < best_phys { best_phys = dt; }
+        it += 1;
+    }
+    let gp: f64 = (flops / (best_phys * 1e-3)) / 1e9;
+
+    // End-to-End (parallel SIMD B pack + 8T GEMM)
+    var best_e2e: f64 = 1e9;
+    it = 0;
+    while it < iters_mt {
+        let t0: f64 = time_now_ms();
+        job.next_tile = 0;
+        thread_pool_run(pool_all, pack_b_all_worker, cast(&job, *alias u8));
+        job.next_tile = 0;
+        thread_pool_run(pool_phys, gemm_worker, cast(&job, *alias u8));
+        let dt: f64 = time_now_ms() - t0;
+        if dt < best_e2e { best_e2e = dt; }
+        it += 1;
+    }
+    let ge: f64 = (flops / (best_e2e * 1e-3)) / 1e9;
+
+    printf("  %lluT  Prepacked : %7.3f ms | %8.1f GFLOP/s (%.2f TFLOP/s) | max_err=%.6f\n",
+        nt_phys, best_phys, gp, gp / 1000.0, cast(max_err_mt, f64));
+    printf("  %lluT  End-to-End: %7.3f ms | %8.1f GFLOP/s (%.2f TFLOP/s) [incl. SIMD B pack]\n",
+        nt_phys, best_e2e, ge, ge / 1000.0);
+
+    free_aligned64(cast(a_raw, *u8));
+    free_aligned64(cast(b_raw, *u8));
+    free_aligned64(cast(b_packed, *u8));
+    free_aligned64(cast(c_out, *u8));
+    free_aligned64(cast(a_packs, *u8));
+    return ok;
+}
+
+fn main() -> i32 {
+    let nt_all: u64 = thread_cpu_count();
+    let nt_phys: u64 = max(nt_all >> 1, 1);
+    var pool_phys: ThreadPool = thread_pool_create(nt_phys);
+    var pool_all: ThreadPool = thread_pool_create(nt_all);
+
+    // Pin the 8 physical-core pool threads 1-per-core (logical CPUs 0, 2, 4, ..., 14) on Windows!
+    var pjob: GemmJob;
+    mem_zero(cast(&pjob, *u8), sizeof(GemmJob));
+    pjob.num_threads = nt_phys;
+    thread_pool_run(&pool_phys, pin_worker, cast(&pjob, *alias u8));
+
+    let ok1: bool = run_size(1536, 1536, 1536, 20, true, &pool_phys, &pool_all, nt_phys, nt_all);
+    let ok2: bool = run_size(3072, 3072, 3072, 8, false, &pool_phys, &pool_all, nt_phys, nt_all);
+
+    thread_pool_destroy(&pool_phys);
+    thread_pool_destroy(&pool_all);
+    return select(ok1 && ok2, 0, 1);
+}

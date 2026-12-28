@@ -58,6 +58,7 @@
 | **100% Lane 3D N-Body 銀河衝突（16,384星・厳密 $O(N^2)$・16T Win）** | — | **2.82 ms** (**354.4 FPS**) | 物理 **2.37 ms** (**113.1 Gpairs/s**) | v0.6 `rsqrt_approx`（1命令 `vrsqrt14ps`）+ `32×2` AVX-512（換算 **2.26 TFLOP/s**）＋16T HDR Bloom & ACES |
 | **100% Lane リアルタイム・パストレーサー（1280×720 7反射 GI, 16T Win）** | — | **18.67 ms** (**53.6 FPS**, 1spp+Denoise) | 128 spp 収束 **1.92 秒** | 1-ZMM 16球交差＋NEE 面光源サンプリング＋16-wide G-Buffer エッジ保持 À-Trous デノイザ（**60.5M パス/秒**） |
 | **100% Lane リアルタイム粒子流体シミュレータ（20,480粒子・720p, 16T Win）** | — | **3.70 ms** (**270.3 FPS**) | 物理 **1.47 ms** + 描画 **2.23 ms** | O(N) 空間ハッシュ連続ソート＋2サブステップ DDR 流体物理＋表面張力＋染料混合＋720p メタボール透明液体シェーダー |
+| **100% Lane AVX-512 BF16 GEMM（`1536³` / `3072³`, 8物理コア Win）** | 39.03 ms (185.7 GFLOP/s) | **1.466 ms** (**4.94 TFLOP/s**!) | **26.6x**（1T: **673.4 GFLOP/s** / **19.0x**） | `dot_bf16`（`vdpbf16ps` 64 FLOPs/命令）+ `6×64` 24-ZMM ループ内 0スピル＋`bf16x16` SIMD VNNI パック（パック込み **4.28 TFLOP/s**、`3072³` 持続 **4.09 TFLOP/s**、Pythonゼロ `lanec` 単体ビルド実行！） |
 | **100% Lane 完全スタンドアロン・コンパイラ `lanec` v1.2** | — | **2.3〜5.6 ms**（全4デモ・**14〜16x 高速化**） | 自己ビルド **7.8 ms**（1.41MB IR） | **Python 完全不要！** `lanec build / run / check`＋Win32/MSVC SDK 自動検出内蔵。Stage 2 `lanec2` 単体で自分自身と全4大 AVX-512 デモ（流体 268 FPS / 銀河 364 FPS / パストレーサ 53 FPS / BVH16 152 FPS）を直接ビルド＆実行可能 |
 
 ### 100% Lane v0.6 製 リアルタイム粒子流体シミュレータ（20,480〜32,768粒子・表面張力・染料混合・270 FPS）
@@ -108,6 +109,7 @@ bin\lane.cmd run examples\pathtracer\realtime_win.lane -l user32 -l gdi32       
 bin\lane.cmd run examples\fluid_sim\realtime_win.lane -l user32 -l gdi32        # リアルタイム粒子流体シミュレータ（20,480粒子・メタボール液体・270 FPS）
 bin\lane.cmd build lanec\main.lane -o lanec.exe                                # セルフホストコンパイラをビルド → 以降は Python 不要！
 .\lanec.exe build lanec\main.lane -o lanec2.exe                                # Python ゼロで自分自身を直接ネイティブビルド（フロントエンド 7.8 ms!）
+.\lanec.exe run examples\bf16_gemm\main.lane --march znver5                    # Python ゼロで AVX-512 BF16 GEMM ビルド＆実行（4.94 TFLOP/s・C比 26.6x!）
 .\lanec.exe run examples\galaxy_sim\realtime_win.lane -l user32 -l gdi32 -- --bench   # Python ゼロで3D銀河衝突デモをビルド＆実行（364 FPS / 2.34 TFLOPS!）
 python tools\lane_eval.py examples\bvh_raytracer\realtime_win.lane -l user32 -l gdi32 --top 8 --max-spills bvh16_trace_shadow=0 -- --bench
 python -m unittest discover -s tests -v                                         # 全 42 テスト PASS（v1.2 スタンドアロン lanec・v1.1 フル機能 lanec2・v1.0 Stage1->2->3 不動点・v0.9 f16/bf16/gather/DLL・v0.8 std/enum・v0.7 診断/alias v2 含む）
@@ -165,6 +167,7 @@ fn integrate_x(px: *f32, vx: *const f32, count: u64, dt: f32) -> void {
 - `bin/lane` — CLI エントリポイント
 - `tools/lane_eval.py` — AI 最適化ループ用のクロスプラットフォーム評価ハーネス（Windows/POSIX対応・Pure-Lane & Cハーネス両対応・ベースライン差分比較・PPM/スピル回帰ガード・アセンブリ表示・JSONL実験ログ）
 - `examples/` — デモおよび C (`clang -O3`) 比較ベンチマーク集
+  - `examples/bf16_gemm/` — **100% Lane AVX-512 BF16 GEMM（`vdpbf16ps`・4.94 TFLOP/s）**（`6×64` 24-ZMM マイクロカーネル＋`bf16x16` SIMD VNNI パック＋`std/thread.lane` 並列、C `-O3 -march=znver5 -ffast-math` 比 **26.6x**、スタンドアロン `lanec` 単体ビルド対応）
   - `examples/fluid_sim/` — **100% Lane v0.6 リアルタイム粒子流体シミュレータ**（20,480〜32,768粒子・O(N) 空間ハッシュソート＋2サブステップ DDR 流体物理 1.47 ms＋1280×720 メタボール透明液体シェーダー 2.23 ms＝**270.3 FPS**・左かき混ぜ／右渦ジェット／4シナリオ）
   - `examples/pathtracer/` — **100% Lane v0.6 リアルタイム・モンテカルロ・パストレーサー**（コーネルギャラリー GI・色移り・ガラス集光・NEE・16-wide G-Buffer エッジ保持デノイザ **53.6 FPS**・128 spp 1.92 秒収束）
   - `examples/galaxy_sim/` — **100% Lane 3D 銀河衝突 N-Body シミュレーション**（16,384〜32,768星・厳密 $O(N^2)$ 重力 **113 Gpairs/s / 354 FPS**・HDR グロー＋ACES トーンマップ・右ドラッグでブラックホール操作）
