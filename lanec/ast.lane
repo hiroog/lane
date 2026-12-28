@@ -1,0 +1,374 @@
+// lanec/ast.lane — Arena-Allocated AST & Type System for Self-Hosted Lane Compiler
+import "std/mem.lane";
+import "tokens.lane";
+
+// ==================== Type Representation ====================
+
+enum TypeKind: u16 {
+    Void = 0,
+    Bool,
+    Int,
+    Float,
+    Ptr,
+    Array,
+    Vec,
+    Mask,
+    Struct,
+    Enum,
+    FnPtr,
+    Named, // unresolved type reference before layout pass
+}
+
+struct Type {
+    kind: TypeKind,
+    bits: u32,       // Int/Float bits (8,16,32,64) or Mask/Vec lanes
+    is_signed: bool,
+    is_bfloat: bool,
+    is_const: bool,  // Ptr
+    is_alias: bool,  // Ptr
+    array_len: u64,  // Array
+    elem: *Type,     // Ptr / Array / Vec element type
+    name: StrView,   // Struct / Enum / Named
+    // Resolved links
+    struct_def: *StructDef,
+    enum_def: *EnumDef,
+    // FnPtr signature
+    param_head: *TypeList,
+    ret_type: *Type,
+}
+
+struct TypeList {
+    ty: *Type,
+    next: *TypeList,
+}
+
+struct FieldLayout {
+    name: StrView,
+    ty: *Type,
+    offset: u64,
+    size: u64,
+    padding_before: u64,
+    llvm_index: u32,
+    next: *FieldLayout,
+}
+
+struct StructDef {
+    name: StrView,
+    explicit_align: u64,
+    fields: *FieldLayout,
+    field_count: u32,
+    total_size: u64,
+    alignment: u64,
+    tail_padding: u64,
+    resolved: bool,
+    next: *StructDef,
+}
+
+struct EnumVariant {
+    name: StrView,
+    has_val: bool,
+    value: i64,
+    next: *EnumVariant,
+}
+
+struct EnumDef {
+    name: StrView,
+    underlying: *Type,
+    variants: *EnumVariant,
+    resolved: bool,
+    next: *EnumDef,
+}
+
+struct ConstDef {
+    name: StrView,
+    ty: *Type,
+    init: *Expr,
+    int_val: i64,
+    float_val: f64,
+    bool_val: bool,
+    resolved: bool,
+    next: *ConstDef,
+}
+
+// ==================== Expressions ====================
+
+enum ExprKind: u16 {
+    IntLit = 0,
+    FloatLit,
+    BoolLit,
+    StrLit,
+    NullLit,
+    Ident,
+    Unary,
+    Binary,
+    Call,
+    Field,
+    Index,
+    StructLit,
+    ArrayLit,
+    TypeArg, // type passed as builtin arg (cast, sizeof, load_aligned, etc.)
+}
+
+struct ExprList {
+    expr: *Expr,
+    field_name: StrView, // used for StructLit fields
+    next: *ExprList,
+}
+
+struct Expr {
+    kind: ExprKind,
+    op: TokKind,
+    text: StrView,
+    int_val: i64,
+    float_val: f64,
+    bool_val: bool,
+    left: *Expr,
+    right: *Expr,
+    args: *ExprList,
+    arg_count: u32,
+    ty_arg: *Type,     // TypeArg or resolved expr type
+    resolved_ty: *Type,
+    line: u32,
+    col: u32,
+}
+
+// ==================== Statements ====================
+
+enum StmtKind: u16 {
+    Block = 0,
+    VarDecl,
+    Assign,
+    CompoundAssign,
+    If,
+    While,
+    Loop,
+    Switch,
+    Break,
+    Continue,
+    Return,
+    ExprStmt,
+}
+
+struct CaseLabel {
+    is_enum: bool,
+    int_val: i64,
+    enum_name: StrView,
+    var_name: StrView,
+    next: *CaseLabel,
+}
+
+struct SwitchArm {
+    is_default: bool,
+    labels: *CaseLabel,
+    body: *Stmt,
+    next: *SwitchArm,
+}
+
+struct Stmt {
+    kind: StmtKind,
+    // Block
+    first_stmt: *Stmt,
+    next: *Stmt,
+    // VarDecl
+    name: StrView,
+    is_mut: bool,
+    var_ty: *Type,
+    init: *Expr,
+    // Assign / CompoundAssign / ExprStmt / Return
+    op: TokKind,
+    target: *Expr,
+    expr: *Expr,
+    is_musttail: bool,
+    // If / While / Loop
+    then_stmt: *Stmt,
+    else_stmt: *Stmt,
+    // Switch
+    arms: *SwitchArm,
+    line: u32,
+    col: u32,
+}
+
+// ==================== Functions & Program ====================
+
+struct Param {
+    name: StrView,
+    ty: *Type,
+    next: *Param,
+}
+
+struct FnDef {
+    name: StrView,
+    params: *Param,
+    param_count: u32,
+    ret_ty: *Type,
+    body: *Stmt,
+    is_extern: bool,
+    is_variadic: bool,
+    is_fastcc: bool,
+    is_fastmath: bool,
+    is_inline_always: bool,
+    is_inline_never: bool,
+    is_hot: bool,
+    is_exported: bool,
+    next: *FnDef,
+}
+
+struct ImportNode {
+    path: StrView,
+    next: *ImportNode,
+}
+
+struct Program {
+    imports: *ImportNode,
+    structs: *StructDef,
+    enums: *EnumDef,
+    consts: *ConstDef,
+    externs: *FnDef,
+    fns: *FnDef,
+}
+
+// ==================== Arena Constructors & Helpers ====================
+
+fn alloc_type(a: *Arena, kind: TypeKind) -> *Type {
+    let t: *Type = cast(arena_alloc(a, sizeof(Type), alignof(Type)), *Type);
+    mem_zero(cast(t, *u8), sizeof(Type));
+    t.kind = kind;
+    return t;
+}
+
+fn alloc_expr(a: *Arena, kind: ExprKind, line: u32, col: u32) -> *Expr {
+    let e: *Expr = cast(arena_alloc(a, sizeof(Expr), alignof(Expr)), *Expr);
+    mem_zero(cast(e, *u8), sizeof(Expr));
+    e.kind = kind;
+    e.line = line;
+    e.col = col;
+    return e;
+}
+
+fn alloc_stmt(a: *Arena, kind: StmtKind, line: u32, col: u32) -> *Stmt {
+    let s: *Stmt = cast(arena_alloc(a, sizeof(Stmt), alignof(Stmt)), *Stmt);
+    mem_zero(cast(s, *u8), sizeof(Stmt));
+    s.kind = kind;
+    s.line = line;
+    s.col = col;
+    return s;
+}
+
+fn align_up(off: u64, al: u64) -> u64 {
+    if al <= 1 { return off; }
+    let rem: u64 = off % al;
+    if rem == 0 { return off; }
+    return off + (al - rem);
+}
+
+fn type_size(t: *const Type) -> u64 {
+    switch t.kind {
+        case TypeKind.Void: { return 0; }
+        case TypeKind.Bool: { return 1; }
+        case TypeKind.Int: { return cast(t.bits / 8, u64); }
+        case TypeKind.Float: { return cast(t.bits / 8, u64); }
+        case TypeKind.Ptr, TypeKind.FnPtr: { return 8; }
+        case TypeKind.Array: { return type_size(t.elem) * t.array_len; }
+        case TypeKind.Vec: { return type_size(t.elem) * cast(t.bits, u64); }
+        case TypeKind.Mask: { return max(cast((t.bits + 7) / 8, u64), 1); }
+        case TypeKind.Struct: {
+            if t.struct_def != null { return t.struct_def.total_size; }
+            return 0;
+        }
+        case TypeKind.Enum: {
+            if t.enum_def != null { return type_size(t.enum_def.underlying); }
+            return 4;
+        }
+        default: { return 0; }
+    }
+}
+
+fn type_align(t: *const Type) -> u64 {
+    switch t.kind {
+        case TypeKind.Void, TypeKind.Bool: { return 1; }
+        case TypeKind.Int, TypeKind.Float: { return max(cast(t.bits / 8, u64), 1); }
+        case TypeKind.Ptr, TypeKind.FnPtr: { return 8; }
+        case TypeKind.Array: { return type_align(t.elem); }
+        case TypeKind.Vec: { return type_size(t); }
+        case TypeKind.Mask: { return type_size(t); }
+        case TypeKind.Struct: {
+            if t.struct_def != null { return t.struct_def.alignment; }
+            return 1;
+        }
+        case TypeKind.Enum: {
+            if t.enum_def != null { return type_align(t.enum_def.underlying); }
+            return 4;
+        }
+        default: { return 1; }
+    }
+}
+
+fn type_eq(a: *const Type, b: *const Type) -> bool {
+    if a == b { return true; }
+    if a == null || b == null { return false; }
+    if a.kind != b.kind { return false; }
+    switch a.kind {
+        case TypeKind.Void, TypeKind.Bool: { return true; }
+        case TypeKind.Int: { return a.bits == b.bits && a.is_signed == b.is_signed; }
+        case TypeKind.Float: { return a.bits == b.bits && a.is_bfloat == b.is_bfloat; }
+        case TypeKind.Mask: { return a.bits == b.bits; }
+        case TypeKind.Ptr: { return type_eq(a.elem, b.elem); }
+        case TypeKind.Array: { return a.array_len == b.array_len && type_eq(a.elem, b.elem); }
+        case TypeKind.Vec: { return a.bits == b.bits && type_eq(a.elem, b.elem); }
+        case TypeKind.Struct: { return sv_eq(a.name, b.name); }
+        case TypeKind.Enum: { return sv_eq(a.name, b.name); }
+        case TypeKind.FnPtr: { return true; }
+        case TypeKind.Named: { return sv_eq(a.name, b.name); }
+    }
+    return false;
+}
+
+fn make_builtin_type(a: *Arena, name: StrView) -> *Type {
+    if sv_eq_cstr(name, "void") { return alloc_type(a, TypeKind.Void); }
+    if sv_eq_cstr(name, "bool") { return alloc_type(a, TypeKind.Bool); }
+    var bits: u32 = 0;
+    var signed: bool = false;
+    if sv_eq_cstr(name, "i8") { bits = 8; signed = true; }
+    else if sv_eq_cstr(name, "i16") { bits = 16; signed = true; }
+    else if sv_eq_cstr(name, "i32") { bits = 32; signed = true; }
+    else if sv_eq_cstr(name, "i64") { bits = 64; signed = true; }
+    else if sv_eq_cstr(name, "u8") { bits = 8; signed = false; }
+    else if sv_eq_cstr(name, "u16") { bits = 16; signed = false; }
+    else if sv_eq_cstr(name, "u32") { bits = 32; signed = false; }
+    else if sv_eq_cstr(name, "u64") || sv_eq_cstr(name, "uptr") { bits = 64; signed = false; }
+    if bits != 0 {
+        let t: *Type = alloc_type(a, TypeKind.Int);
+        t.bits = bits; t.is_signed = signed;
+        return t;
+    }
+    if sv_eq_cstr(name, "f16") { let t: *Type = alloc_type(a, TypeKind.Float); t.bits = 16; return t; }
+    if sv_eq_cstr(name, "bf16") { let t: *Type = alloc_type(a, TypeKind.Float); t.bits = 16; t.is_bfloat = true; return t; }
+    if sv_eq_cstr(name, "f32") { let t: *Type = alloc_type(a, TypeKind.Float); t.bits = 32; return t; }
+    if sv_eq_cstr(name, "f64") { let t: *Type = alloc_type(a, TypeKind.Float); t.bits = 64; return t; }
+    if sv_eq_cstr(name, "f32x4") || sv_eq_cstr(name, "f32x8") || sv_eq_cstr(name, "f32x16") {
+        let t: *Type = alloc_type(a, TypeKind.Vec);
+        t.elem = alloc_type(a, TypeKind.Float); t.elem.bits = 32;
+        t.bits = select(sv_eq_cstr(name, "f32x4"), cast(4, u32), select(sv_eq_cstr(name, "f32x8"), cast(8, u32), cast(16, u32)));
+        return t;
+    }
+    if sv_eq_cstr(name, "i32x4") || sv_eq_cstr(name, "i32x8") || sv_eq_cstr(name, "i32x16") {
+        let t: *Type = alloc_type(a, TypeKind.Vec);
+        t.elem = alloc_type(a, TypeKind.Int); t.elem.bits = 32; t.elem.is_signed = true;
+        t.bits = select(sv_eq_cstr(name, "i32x4"), cast(4, u32), select(sv_eq_cstr(name, "i32x8"), cast(8, u32), cast(16, u32)));
+        return t;
+    }
+    if sv_eq_cstr(name, "u32x4") || sv_eq_cstr(name, "u32x8") || sv_eq_cstr(name, "u32x16") {
+        let t: *Type = alloc_type(a, TypeKind.Vec);
+        t.elem = alloc_type(a, TypeKind.Int); t.elem.bits = 32; t.elem.is_signed = false;
+        t.bits = select(sv_eq_cstr(name, "u32x4"), cast(4, u32), select(sv_eq_cstr(name, "u32x8"), cast(8, u32), cast(16, u32)));
+        return t;
+    }
+    if sv_eq_cstr(name, "mask4") || sv_eq_cstr(name, "mask8") || sv_eq_cstr(name, "mask16") {
+        let t: *Type = alloc_type(a, TypeKind.Mask);
+        t.bits = select(sv_eq_cstr(name, "mask4"), cast(4, u32), select(sv_eq_cstr(name, "mask8"), cast(8, u32), cast(16, u32)));
+        return t;
+    }
+    let nt: *Type = alloc_type(a, TypeKind.Named);
+    nt.name = name;
+    return nt;
+}

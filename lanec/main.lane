@@ -1,0 +1,269 @@
+// lanec/main.lane — Self-Hosted Lane-to-LLVM-IR Compiler (Stage 1 -> Stage 2 -> Stage 3 Bootstrap!)
+// Usage: lanec <input.lane> [-o <out.ll>] [--target <triple>] [--std-dir <dir>]
+import "std/mem.lane";
+import "std/io.lane";
+import "std/time.lane";
+import "tokens.lane";
+import "ast.lane";
+import "parser.lane";
+import "codegen.lane";
+
+@cfg(windows)
+fn default_target_triple() -> *const u8 {
+    return "x86_64-pc-windows-msvc";
+}
+
+@cfg(linux)
+fn default_target_triple() -> *const u8 {
+    return "x86_64-pc-linux-gnu";
+}
+
+@cfg(macos)
+fn default_target_triple() -> *const u8 {
+    return "aarch64-apple-darwin";
+}
+
+struct Loader {
+    arena: *Arena,
+    prog: *Program,
+    target: StrView,
+    std_dir: StrView,
+    visited: [StrView; 128],
+    visited_count: u64,
+    files_loaded: u64,
+}
+
+fn normalize_path(arena: *Arena, path: StrView) -> StrView {
+    var bb: ByteBuf = bytebuf_create(path.len + 8);
+    var i: u64 = 0;
+    while i < path.len {
+        var c: u8 = path.ptr[i];
+        if c == '\\' { c = '/'; }
+        // Skip redundant "./" at start
+        if bb.len == 0 && c == '.' && i + 1 < path.len && (path.ptr[i + 1] == '/' || path.ptr[i + 1] == '\\') {
+            i += 2;
+            continue;
+        }
+        bytebuf_push(&bb, c);
+        i += 1;
+    }
+    let dst: *u8 = arena_alloc(arena, bb.len + 1, 1);
+    if bb.len > 0 { mem_copy(dst, bb.data, bb.len); }
+    dst[bb.len] = '\0';
+    let n: u64 = bb.len;
+    bytebuf_destroy(&bb);
+    return sv_make(dst, n);
+}
+
+fn path_dirname(path: StrView) -> StrView {
+    var i: u64 = path.len;
+    while i > 0 {
+        i -= 1;
+        if path.ptr[i] == '/' || path.ptr[i] == '\\' {
+            return sv_make(path.ptr, i);
+        }
+    }
+    return sv_make(path.ptr, 0);
+}
+
+fn sv_ends_with(s: StrView, suffix: *const u8) -> bool {
+    let n: u64 = cstr_len(suffix);
+    if s.len < n { return false; }
+    return mem_eq(ptr_add(s.ptr, s.len - n), suffix, n);
+}
+
+fn resolve_import_file(ldr: *Loader, cur_dir: StrView, imp: StrView) -> StrView {
+    var bb: ByteBuf = bytebuf_create(128);
+    if sv_starts_with(imp, "std/") {
+        bb_sv(&bb, ldr.std_dir);
+        bytebuf_push(&bb, '/');
+        let rest: StrView = sv_make(ptr_add(imp.ptr, 4), imp.len - 4);
+        bb_sv(&bb, rest);
+        if !sv_ends_with(rest, ".lane") {
+            bytebuf_append_cstr(&bb, ".lane");
+        }
+    } else {
+        if cur_dir.len > 0 {
+            bb_sv(&bb, cur_dir);
+            bytebuf_push(&bb, '/');
+        }
+        bb_sv(&bb, imp);
+        if !sv_ends_with(imp, ".lane") {
+            bytebuf_append_cstr(&bb, ".lane");
+        }
+    }
+    let raw: StrView = sv_make(bb.data, bb.len);
+    let norm: StrView = normalize_path(ldr.arena, raw);
+    bytebuf_destroy(&bb);
+    return norm;
+}
+
+fn load_file_recursive(ldr: *Loader, raw_path: StrView) -> void {
+    let path: StrView = normalize_path(ldr.arena, raw_path);
+    var k: u64 = 0;
+    while k < ldr.visited_count {
+        if sv_eq(ldr.visited[k], path) { return; }
+        k += 1;
+    }
+    if ldr.visited_count < 128 {
+        ldr.visited[ldr.visited_count] = path;
+        ldr.visited_count += 1;
+    }
+
+    let cpath: *u8 = sv_to_cstr(path, ldr.arena);
+    var src_len: u64 = 0;
+    let src: *u8 = io_read_file(cpath, &src_len);
+    if src == null {
+        printf("lanec error: cannot open file '%s'\n", cpath);
+        exit(1);
+    }
+
+    // Copy source into arena so zero-copy StrViews live for entire compilation
+    let src_copy: *u8 = arena_alloc(ldr.arena, src_len + 1, 1);
+    if src_len > 0 { mem_copy(src_copy, src, src_len); }
+    src_copy[src_len] = '\0';
+    free_bytes(src);
+
+    let toks: TokList = lex_source(src_copy, src_len, cpath, ldr.arena);
+
+    // Parse into a temporary module to discover imports first, then merge
+    var mod_prog: Program;
+    mem_zero(cast(&mod_prog, *u8), sizeof(Program));
+    var parser: Parser = Parser {
+        toks: toks.items,
+        count: toks.len,
+        pos: 0,
+        arena: ldr.arena,
+        file: cpath,
+        target: ldr.target,
+    };
+    parse_module(&parser, &mod_prog);
+    free_bytes(cast(toks.items, *u8));
+
+    let cur_dir: StrView = path_dirname(path);
+    var imp: *ImportNode = mod_prog.imports;
+    while imp != null {
+        let dep_path: StrView = resolve_import_file(ldr, cur_dir, imp.path);
+        load_file_recursive(ldr, dep_path);
+        imp = imp.next;
+    }
+
+    // Append module declarations into merged program
+    if mod_prog.structs != null {
+        if ldr.prog.structs == null { ldr.prog.structs = mod_prog.structs; }
+        else {
+            var c: *StructDef = ldr.prog.structs;
+            while c.next != null { c = c.next; }
+            c.next = mod_prog.structs;
+        }
+    }
+    if mod_prog.enums != null {
+        if ldr.prog.enums == null { ldr.prog.enums = mod_prog.enums; }
+        else {
+            var c: *EnumDef = ldr.prog.enums;
+            while c.next != null { c = c.next; }
+            c.next = mod_prog.enums;
+        }
+    }
+    if mod_prog.consts != null {
+        if ldr.prog.consts == null { ldr.prog.consts = mod_prog.consts; }
+        else {
+            var c: *ConstDef = ldr.prog.consts;
+            while c.next != null { c = c.next; }
+            c.next = mod_prog.consts;
+        }
+    }
+    if mod_prog.externs != null {
+        if ldr.prog.externs == null { ldr.prog.externs = mod_prog.externs; }
+        else {
+            var c: *FnDef = ldr.prog.externs;
+            while c.next != null { c = c.next; }
+            c.next = mod_prog.externs;
+        }
+    }
+    if mod_prog.fns != null {
+        if ldr.prog.fns == null { ldr.prog.fns = mod_prog.fns; }
+        else {
+            var c: *FnDef = ldr.prog.fns;
+            while c.next != null { c = c.next; }
+            c.next = mod_prog.fns;
+        }
+    }
+    ldr.files_loaded += 1;
+}
+
+fn cstr_eq(a: *const u8, b: *const u8) -> bool {
+    let na: u64 = cstr_len(a);
+    let nb: u64 = cstr_len(b);
+    if na != nb { return false; }
+    return mem_eq(a, b, na);
+}
+
+fn main(argc: i32, argv: **u8) -> i32 {
+    if argc < 2 {
+        printf("Usage: lanec <input.lane> [-o <out.ll>] [--target <triple>] [--std-dir <dir>]\n");
+        return 1;
+    }
+
+    var in_path: *const u8 = null;
+    var out_path: *const u8 = "out.ll";
+    var target_str: *const u8 = default_target_triple();
+    var std_str: *const u8 = "std";
+
+    var i: i32 = 1;
+    while i < argc {
+        let arg: *const u8 = argv[i];
+        if cstr_eq(arg, "-o") && i + 1 < argc {
+            i += 1;
+            out_path = argv[i];
+        } else if cstr_eq(arg, "--target") && i + 1 < argc {
+            i += 1;
+            target_str = argv[i];
+        } else if cstr_eq(arg, "--std-dir") && i + 1 < argc {
+            i += 1;
+            std_str = argv[i];
+        } else {
+            in_path = arg;
+        }
+        i += 1;
+    }
+
+    if in_path == null {
+        printf("lanec error: missing input .lane file\n");
+        return 1;
+    }
+
+    let t0: f64 = time_now_ms();
+
+    // 16 MiB linear arena for AST, strings, and source slices (O(1) bump alloc!)
+    var arena: Arena = arena_create(16 * 1024 * 1024);
+    var prog: Program;
+    mem_zero(cast(&prog, *u8), sizeof(Program));
+
+    var ldr: Loader;
+    mem_zero(cast(&ldr, *u8), sizeof(Loader));
+    ldr.arena = &arena;
+    ldr.prog = &prog;
+    ldr.target = sv_from_cstr(target_str);
+    ldr.std_dir = sv_from_cstr(std_str);
+
+    load_file_recursive(&ldr, sv_from_cstr(in_path));
+
+    var ir: ByteBuf = generate_llvm_ir(&prog, &arena, sv_from_cstr(target_str));
+    if !io_write_file(out_path, ir.data, ir.len) {
+        printf("lanec error: failed to write '%s'\n", out_path);
+        bytebuf_destroy(&ir);
+        arena_destroy(&arena);
+        return 1;
+    }
+
+    let dt_ms: f64 = time_now_ms() - t0;
+    printf(
+        "lanec: compiled %llu files -> %s (%llu bytes IR) in %.2f ms\n",
+        ldr.files_loaded, out_path, ir.len, dt_ms,
+    );
+
+    bytebuf_destroy(&ir);
+    arena_destroy(&arena);
+    return 0;
+}

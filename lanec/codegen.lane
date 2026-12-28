@@ -1,0 +1,1837 @@
+// lanec/codegen.lane — Self-Hosted Layout Solver, Type Resolver & Faithful LLVM IR Generator
+import "std/mem.lane";
+import "tokens.lane";
+import "ast.lane";
+
+// ==================== Symbol & CodeGen State ====================
+
+struct LocalVar {
+    name: StrView,
+    reg: StrView, // pointer to stack alloca slot (e.g. %slot.x.1)
+    ty: *Type,
+    depth: u32,
+}
+
+struct StrLitEntry {
+    gname: StrView,
+    data: *const u8,
+    len: u64,
+}
+
+struct IntrEntry {
+    key: StrView,
+    decl: StrView,
+}
+
+struct Val {
+    reg: StrView,
+    ty: *Type,
+}
+
+struct CodeGen {
+    prog: *Program,
+    arena: *Arena,
+    target: StrView,
+    // Output buffers
+    out_fns: ByteBuf,
+    fn_allocas: ByteBuf,
+    fn_body: ByteBuf,
+    // Per-function state
+    cur_fn: *FnDef,
+    reg_id: u32,
+    lbl_id: u32,
+    terminated: bool,
+    cur_label: StrView,
+    // Locals stack
+    locals: *LocalVar,
+    local_count: u64,
+    local_cap: u64,
+    scope_depth: u32,
+    // Loop stack (continue / break labels)
+    cont_lbls: [StrView; 64],
+    brk_lbls: [StrView; 64],
+    loop_depth: u32,
+    // Module globals
+    strs: *StrLitEntry,
+    str_count: u64,
+    str_cap: u64,
+    intrs: *IntrEntry,
+    intr_count: u64,
+    intr_cap: u64,
+    // Cached common types
+    ty_void: *Type,
+    ty_bool: *Type,
+    ty_i32: *Type,
+    ty_i64: *Type,
+    ty_u8: *Type,
+    ty_u64: *Type,
+    ty_f32: *Type,
+    ty_f64: *Type,
+    ty_cstr: *Type,
+}
+
+fn cg_err(msg: *const u8) -> void {
+    printf("lanec codegen error: %s\n", msg);
+    exit(1);
+}
+
+fn cg_err_sv(prefix: *const u8, name: StrView) -> void {
+    printf("lanec codegen error: %s '", prefix);
+    var i: u64 = 0;
+    while i < name.len { printf("%c", cast(name.ptr[i], i32)); i += 1; }
+    printf("'\n");
+    exit(1);
+}
+
+// ==================== Lookups ====================
+
+fn find_struct(prog: *Program, name: StrView) -> *StructDef {
+    var s: *StructDef = prog.structs;
+    while s != null {
+        if sv_eq(s.name, name) { return s; }
+        s = s.next;
+    }
+    return null;
+}
+
+fn find_enum(prog: *Program, name: StrView) -> *EnumDef {
+    var e: *EnumDef = prog.enums;
+    while e != null {
+        if sv_eq(e.name, name) { return e; }
+        e = e.next;
+    }
+    return null;
+}
+
+fn find_enum_val(ed: *EnumDef, vname: StrView, found: *bool) -> i64 {
+    var v: *EnumVariant = ed.variants;
+    while v != null {
+        if sv_eq(v.name, vname) { *found = true; return v.value; }
+        v = v.next;
+    }
+    *found = false;
+    return 0;
+}
+
+fn find_const(prog: *Program, name: StrView) -> *ConstDef {
+    var c: *ConstDef = prog.consts;
+    while c != null {
+        if sv_eq(c.name, name) { return c; }
+        c = c.next;
+    }
+    return null;
+}
+
+fn find_fn(prog: *Program, name: StrView) -> *FnDef {
+    var f: *FnDef = prog.fns;
+    while f != null {
+        if sv_eq(f.name, name) { return f; }
+        f = f.next;
+    }
+    f = prog.externs;
+    while f != null {
+        if sv_eq(f.name, name) { return f; }
+        f = f.next;
+    }
+    return null;
+}
+
+fn find_field(sd: *StructDef, name: StrView) -> *FieldLayout {
+    var f: *FieldLayout = sd.fields;
+    while f != null {
+        if sv_eq(f.name, name) { return f; }
+        f = f.next;
+    }
+    return null;
+}
+
+// ==================== Type & Layout Resolution ====================
+
+fn resolve_type(prog: *alias Program, t: *alias Type, by_value: bool) -> void {
+    if t == null { return; }
+    if t.kind == TypeKind.Named {
+        let sd: *StructDef = find_struct(prog, t.name);
+        if sd != null {
+            t.kind = TypeKind.Struct;
+            t.struct_def = sd;
+            if by_value && !sd.resolved { resolve_struct(prog, sd); }
+            return;
+        }
+        let ed: *EnumDef = find_enum(prog, t.name);
+        if ed != null {
+            t.kind = TypeKind.Enum;
+            t.enum_def = ed;
+            return;
+        }
+        cg_err_sv("unknown type", t.name);
+    } else if t.kind == TypeKind.Ptr {
+        resolve_type(prog, t.elem, false);
+    } else if t.kind == TypeKind.Array {
+        resolve_type(prog, t.elem, by_value);
+    } else if t.kind == TypeKind.FnPtr {
+        var pl: *TypeList = t.param_head;
+        while pl != null {
+            resolve_type(prog, pl.ty, false);
+            pl = pl.next;
+        }
+        resolve_type(prog, t.ret_type, false);
+    } else if t.kind == TypeKind.Struct {
+        if by_value && t.struct_def != null && !t.struct_def.resolved {
+            resolve_struct(prog, t.struct_def);
+        }
+    }
+}
+
+fn resolve_struct(prog: *alias Program, sd: *alias StructDef) -> void {
+    if sd.resolved { return; }
+    var off: u64 = 0;
+    var max_al: u64 = 1;
+    var llvm_idx: u32 = 0;
+    var fl: *FieldLayout = sd.fields;
+    while fl != null {
+        resolve_type(prog, fl.ty, true);
+        let fa: u64 = type_align(fl.ty);
+        let fs: u64 = type_size(fl.ty);
+        if fa > max_al { max_al = fa; }
+        let al_off: u64 = align_up(off, fa);
+        let pad: u64 = al_off - off;
+        if pad > 0 { llvm_idx += 1; }
+        fl.offset = al_off;
+        fl.size = fs;
+        fl.padding_before = pad;
+        fl.llvm_index = llvm_idx;
+        llvm_idx += 1;
+        off = al_off + fs;
+        fl = fl.next;
+    }
+    var fin_al: u64 = max_al;
+    if sd.explicit_align > fin_al { fin_al = sd.explicit_align; }
+    var tot: u64 = align_up(off, fin_al);
+    let tail_pad: u64 = tot - off;
+    if sd.fields == null && tot == 0 { tot = 1; }
+    sd.total_size = tot;
+    sd.alignment = fin_al;
+    sd.tail_padding = tail_pad;
+    sd.resolved = true;
+}
+
+fn eval_const_i64(prog: *alias Program, e: *alias Expr) -> i64 {
+    if e.kind == ExprKind.IntLit { return e.int_val; }
+    if e.kind == ExprKind.BoolLit { return select(e.bool_val, cast(1, i64), cast(0, i64)); }
+    if e.kind == ExprKind.Ident {
+        let cd: *ConstDef = find_const(prog, e.text);
+        if cd != null { return cd.int_val; }
+        cg_err_sv("unknown const", e.text);
+    }
+    if e.kind == ExprKind.Field && e.left.kind == ExprKind.Ident {
+        let ed: *EnumDef = find_enum(prog, e.left.text);
+        if ed != null {
+            var ok: bool = false;
+            let v: i64 = find_enum_val(ed, e.text, &ok);
+            if ok { return v; }
+        }
+    }
+    if e.kind == ExprKind.Unary {
+        let v: i64 = eval_const_i64(prog, e.left);
+        if e.op == TokKind.Minus { return -v; }
+        if e.op == TokKind.Tilde { return ~v; }
+    }
+    if e.kind == ExprKind.Binary {
+        let a: i64 = eval_const_i64(prog, e.left);
+        let b: i64 = eval_const_i64(prog, e.right);
+        switch e.op {
+            case TokKind.Plus: { return a + b; }
+            case TokKind.Minus: { return a - b; }
+            case TokKind.Star: { return a * b; }
+            case TokKind.Slash: { return a / b; }
+            case TokKind.Percent: { return a % b; }
+            case TokKind.Amp: { return a & b; }
+            case TokKind.Pipe: { return a | b; }
+            case TokKind.Caret: { return a ^ b; }
+            case TokKind.Shl: { return a << b; }
+            case TokKind.Shr: { return a >> b; }
+            default: {}
+        }
+    }
+    if e.kind == ExprKind.Call {
+        if sv_eq_cstr(e.text, "sizeof") && e.args != null {
+            resolve_type(prog, e.args.expr.ty_arg, true);
+            return cast(type_size(e.args.expr.ty_arg), i64);
+        }
+        if sv_eq_cstr(e.text, "alignof") && e.args != null {
+            resolve_type(prog, e.args.expr.ty_arg, true);
+            return cast(type_align(e.args.expr.ty_arg), i64);
+        }
+        if sv_eq_cstr(e.text, "cast") && e.args != null {
+            return eval_const_i64(prog, e.args.expr);
+        }
+    }
+    cg_err("unsupported const integer expression");
+    return 0;
+}
+
+fn eval_const_f64(prog: *alias Program, e: *alias Expr) -> f64 {
+    if e.kind == ExprKind.FloatLit { return e.float_val; }
+    if e.kind == ExprKind.IntLit { return cast(e.int_val, f64); }
+    if e.kind == ExprKind.Ident {
+        let cd: *ConstDef = find_const(prog, e.text);
+        if cd != null { return cd.float_val; }
+    }
+    if e.kind == ExprKind.Unary && e.op == TokKind.Minus {
+        return -eval_const_f64(prog, e.left);
+    }
+    if e.kind == ExprKind.Binary {
+        let a: f64 = eval_const_f64(prog, e.left);
+        let b: f64 = eval_const_f64(prog, e.right);
+        switch e.op {
+            case TokKind.Plus: { return a + b; }
+            case TokKind.Minus: { return a - b; }
+            case TokKind.Star: { return a * b; }
+            case TokKind.Slash: { return a / b; }
+            default: {}
+        }
+    }
+    return 0.0;
+}
+
+fn resolve_program(prog: *Program) -> void {
+    // 1. Enums
+    var ed: *EnumDef = prog.enums;
+    while ed != null {
+        resolve_type(prog, ed.underlying, true);
+        var next_v: i64 = 0;
+        var ev: *EnumVariant = ed.variants;
+        while ev != null {
+            if ev.has_val { next_v = ev.value; } else { ev.value = next_v; }
+            next_v += 1;
+            ev = ev.next;
+        }
+        ed.resolved = true;
+        ed = ed.next;
+    }
+    // 2. Structs
+    var sd: *StructDef = prog.structs;
+    while sd != null {
+        resolve_struct(prog, sd);
+        sd = sd.next;
+    }
+    // 3. Consts
+    var cd: *ConstDef = prog.consts;
+    while cd != null {
+        resolve_type(prog, cd.ty, true);
+        if cd.ty.kind == TypeKind.Float { cd.float_val = eval_const_f64(prog, cd.init); }
+        else if cd.ty.kind == TypeKind.Bool { cd.bool_val = (eval_const_i64(prog, cd.init) != 0); }
+        else { cd.int_val = eval_const_i64(prog, cd.init); }
+        cd.resolved = true;
+        cd = cd.next;
+    }
+    // 4. Externs & Functions
+    var ef: *FnDef = prog.externs;
+    while ef != null {
+        var pm: *Param = ef.params;
+        while pm != null { resolve_type(prog, pm.ty, true); pm = pm.next; }
+        resolve_type(prog, ef.ret_ty, true);
+        ef = ef.next;
+    }
+    var fn_d: *FnDef = prog.fns;
+    while fn_d != null {
+        var pm: *Param = fn_d.params;
+        while pm != null { resolve_type(prog, pm.ty, true); pm = pm.next; }
+        resolve_type(prog, fn_d.ret_ty, true);
+        fn_d = fn_d.next;
+    }
+}
+
+// ==================== IR Formatting Helpers ====================
+
+fn bb_sv(b: *ByteBuf, s: StrView) -> void {
+    bytebuf_append(b, s.ptr, s.len);
+}
+
+fn bb_hex_u64(b: *ByteBuf, v: u64, digits: u32) -> void {
+    let hex: *const u8 = "0123456789ABCDEF";
+    var d: u32 = digits;
+    while d > 0 {
+        d -= 1;
+        let nib: u64 = (v >> cast(d * 4, u64)) & 15;
+        bytebuf_push(b, hex[nib]);
+    }
+}
+
+fn bb_llvm_float(b: *ByteBuf, val: f64, bits: u32) -> void {
+    if bits == 32 {
+        let f32v: f32 = cast(val, f32);
+        let f64v: f64 = cast(f32v, f64);
+        let raw: u64 = bitcast(f64v, u64);
+        bytebuf_append_cstr(b, "0x");
+        bb_hex_u64(b, raw, 16);
+    } else {
+        let raw: u64 = bitcast(val, u64);
+        bytebuf_append_cstr(b, "0x");
+        bb_hex_u64(b, raw, 16);
+    }
+}
+
+fn bb_llvm_type(b: *ByteBuf, t: *const Type, storage: bool) -> void {
+    switch t.kind {
+        case TypeKind.Void: { bytebuf_append_cstr(b, "void"); }
+        case TypeKind.Bool: {
+            if storage { bytebuf_append_cstr(b, "i8"); }
+            else { bytebuf_append_cstr(b, "i1"); }
+        }
+        case TypeKind.Int: {
+            bytebuf_push(b, 'i');
+            bytebuf_append_u64(b, cast(t.bits, u64));
+        }
+        case TypeKind.Float: {
+            if t.is_bfloat { bytebuf_append_cstr(b, "bfloat"); }
+            else if t.bits == 16 { bytebuf_append_cstr(b, "half"); }
+            else if t.bits == 32 { bytebuf_append_cstr(b, "float"); }
+            else { bytebuf_append_cstr(b, "double"); }
+        }
+        case TypeKind.Ptr, TypeKind.FnPtr: { bytebuf_append_cstr(b, "ptr"); }
+        case TypeKind.Array: {
+            bytebuf_push(b, '[');
+            bytebuf_append_u64(b, t.array_len);
+            bytebuf_append_cstr(b, " x ");
+            bb_llvm_type(b, t.elem, true);
+            bytebuf_push(b, ']');
+        }
+        case TypeKind.Vec: {
+            bytebuf_push(b, '<');
+            bytebuf_append_u64(b, cast(t.bits, u64));
+            bytebuf_append_cstr(b, " x ");
+            bb_llvm_type(b, t.elem, false);
+            bytebuf_push(b, '>');
+        }
+        case TypeKind.Mask: {
+            bytebuf_push(b, '<');
+            bytebuf_append_u64(b, cast(t.bits, u64));
+            bytebuf_append_cstr(b, " x i1>");
+        }
+        case TypeKind.Struct: {
+            bytebuf_append_cstr(b, "%struct.");
+            bb_sv(b, t.name);
+        }
+        case TypeKind.Enum: {
+            bb_llvm_type(b, t.enum_def.underlying, false);
+        }
+        default: { bytebuf_append_cstr(b, "i64"); }
+    }
+}
+
+fn fresh_reg(g: *CodeGen, prefix: *const u8) -> StrView {
+    g.reg_id += 1;
+    var tmp: ByteBuf = bytebuf_create(24);
+    bytebuf_push(&tmp, '%');
+    bytebuf_append_cstr(&tmp, prefix);
+    bytebuf_append_u64(&tmp, cast(g.reg_id, u64));
+    let dst: *u8 = arena_alloc(g.arena, tmp.len + 1, 1);
+    mem_copy(dst, tmp.data, tmp.len);
+    dst[tmp.len] = '\0';
+    let n: u64 = tmp.len;
+    bytebuf_destroy(&tmp);
+    return sv_make(dst, n);
+}
+
+fn fresh_label(g: *CodeGen, prefix: *const u8) -> StrView {
+    g.lbl_id += 1;
+    var tmp: ByteBuf = bytebuf_create(24);
+    bytebuf_append_cstr(&tmp, prefix);
+    bytebuf_push(&tmp, '.');
+    bytebuf_append_u64(&tmp, cast(g.lbl_id, u64));
+    let dst: *u8 = arena_alloc(g.arena, tmp.len + 1, 1);
+    mem_copy(dst, tmp.data, tmp.len);
+    dst[tmp.len] = '\0';
+    let n: u64 = tmp.len;
+    bytebuf_destroy(&tmp);
+    return sv_make(dst, n);
+}
+
+fn emit_label(g: *CodeGen, lbl: StrView) -> void {
+    bb_sv(&g.fn_body, lbl);
+    bytebuf_append_cstr(&g.fn_body, ":\n");
+    g.cur_label = lbl;
+    g.terminated = false;
+}
+
+fn add_str_global(g: *CodeGen, data: *const u8, len: u64) -> StrView {
+    if g.str_count >= g.str_cap {
+        let nc: u64 = max(g.str_cap * 2, 64);
+        g.strs = cast(realloc_bytes(cast(g.strs, *u8), nc * sizeof(StrLitEntry)), *StrLitEntry);
+        g.str_cap = nc;
+    }
+    var tmp: ByteBuf = bytebuf_create(24);
+    bytebuf_append_cstr(&tmp, "@.str.");
+    bytebuf_append_u64(&tmp, g.str_count);
+    let gn: *u8 = arena_alloc(g.arena, tmp.len + 1, 1);
+    mem_copy(gn, tmp.data, tmp.len);
+    gn[tmp.len] = '\0';
+    let sv: StrView = sv_make(gn, tmp.len);
+    bytebuf_destroy(&tmp);
+    g.strs[g.str_count] = StrLitEntry { gname: sv, data: data, len: len };
+    g.str_count += 1;
+    return sv;
+}
+
+fn add_intrinsic(g: *CodeGen, key: *const u8, decl: *const u8) -> void {
+    let ksv: StrView = sv_from_cstr(key);
+    var i: u64 = 0;
+    while i < g.intr_count {
+        if sv_eq(g.intrs[i].key, ksv) { return; }
+        i += 1;
+    }
+    if g.intr_count >= g.intr_cap {
+        let nc: u64 = max(g.intr_cap * 2, 32);
+        g.intrs = cast(realloc_bytes(cast(g.intrs, *u8), nc * sizeof(IntrEntry)), *IntrEntry);
+        g.intr_cap = nc;
+    }
+    let kd: *u8 = sv_to_cstr(ksv, g.arena);
+    let dsv: StrView = sv_from_cstr(decl);
+    let dd: *u8 = sv_to_cstr(dsv, g.arena);
+    g.intrs[g.intr_count] = IntrEntry { key: sv_make(kd, ksv.len), decl: sv_make(dd, dsv.len) };
+    g.intr_count += 1;
+}
+
+fn push_local(g: *CodeGen, name: StrView, reg: StrView, ty: *Type) -> void {
+    if g.local_count >= g.local_cap {
+        let nc: u64 = max(g.local_cap * 2, 64);
+        g.locals = cast(realloc_bytes(cast(g.locals, *u8), nc * sizeof(LocalVar)), *LocalVar);
+        g.local_cap = nc;
+    }
+    g.locals[g.local_count] = LocalVar { name: name, reg: reg, ty: ty, depth: g.scope_depth };
+    g.local_count += 1;
+}
+
+fn lookup_local(g: *CodeGen, name: StrView) -> *LocalVar {
+    var i: u64 = g.local_count;
+    while i > 0 {
+        i -= 1;
+        if sv_eq(g.locals[i].name, name) {
+            return &g.locals[i];
+        }
+    }
+    return null;
+}
+
+fn pop_scope(g: *CodeGen) -> void {
+    while g.local_count > 0 && g.locals[g.local_count - 1].depth == g.scope_depth {
+        g.local_count -= 1;
+    }
+    g.scope_depth -= 1;
+}
+
+// ==================== Memory Helpers ====================
+
+fn emit_alloca(g: *CodeGen, name_prefix: *const u8, ty: *const Type) -> StrView {
+    let slot: StrView = fresh_reg(g, name_prefix);
+    bytebuf_append_cstr(&g.fn_allocas, "  ");
+    bb_sv(&g.fn_allocas, slot);
+    bytebuf_append_cstr(&g.fn_allocas, " = alloca ");
+    bb_llvm_type(&g.fn_allocas, ty, true);
+    bytebuf_append_cstr(&g.fn_allocas, ", align ");
+    bytebuf_append_u64(&g.fn_allocas, type_align(ty));
+    bytebuf_push(&g.fn_allocas, '\n');
+    return slot;
+}
+
+fn emit_store(g: *CodeGen, ptr_reg: StrView, val: StrView, ty: *const Type) -> void {
+    var vreg: StrView = val;
+    if ty.kind == TypeKind.Bool {
+        let ext: StrView = fresh_reg(g, "bext");
+        bytebuf_append_cstr(&g.fn_body, "  ");
+        bb_sv(&g.fn_body, ext);
+        bytebuf_append_cstr(&g.fn_body, " = zext i1 ");
+        bb_sv(&g.fn_body, val);
+        bytebuf_append_cstr(&g.fn_body, " to i8\n");
+        vreg = ext;
+    }
+    bytebuf_append_cstr(&g.fn_body, "  store ");
+    bb_llvm_type(&g.fn_body, ty, true);
+    bytebuf_push(&g.fn_body, ' ');
+    bb_sv(&g.fn_body, vreg);
+    bytebuf_append_cstr(&g.fn_body, ", ptr ");
+    bb_sv(&g.fn_body, ptr_reg);
+    bytebuf_append_cstr(&g.fn_body, ", align ");
+    bytebuf_append_u64(&g.fn_body, type_align(ty));
+    bytebuf_push(&g.fn_body, '\n');
+}
+
+fn emit_load(g: *CodeGen, ptr_reg: StrView, ty: *Type) -> StrView {
+    let ld: StrView = fresh_reg(g, "ld");
+    bytebuf_append_cstr(&g.fn_body, "  ");
+    bb_sv(&g.fn_body, ld);
+    bytebuf_append_cstr(&g.fn_body, " = load ");
+    bb_llvm_type(&g.fn_body, ty, true);
+    bytebuf_append_cstr(&g.fn_body, ", ptr ");
+    bb_sv(&g.fn_body, ptr_reg);
+    bytebuf_append_cstr(&g.fn_body, ", align ");
+    bytebuf_append_u64(&g.fn_body, type_align(ty));
+    bytebuf_push(&g.fn_body, '\n');
+    if ty.kind == TypeKind.Bool {
+        let tr: StrView = fresh_reg(g, "bval");
+        bytebuf_append_cstr(&g.fn_body, "  ");
+        bb_sv(&g.fn_body, tr);
+        bytebuf_append_cstr(&g.fn_body, " = trunc i8 ");
+        bb_sv(&g.fn_body, ld);
+        bytebuf_append_cstr(&g.fn_body, " to i1\n");
+        return tr;
+    }
+    return ld;
+}
+
+fn to_i64(g: *CodeGen, v: Val) -> StrView {
+    if v.ty.kind == TypeKind.Int && v.ty.bits == 64 { return v.reg; }
+    let r: StrView = fresh_reg(g, "idx64");
+    bytebuf_append_cstr(&g.fn_body, "  ");
+    bb_sv(&g.fn_body, r);
+    if v.ty.is_signed { bytebuf_append_cstr(&g.fn_body, " = sext "); }
+    else { bytebuf_append_cstr(&g.fn_body, " = zext "); }
+    bb_llvm_type(&g.fn_body, v.ty, false);
+    bytebuf_push(&g.fn_body, ' ');
+    bb_sv(&g.fn_body, v.reg);
+    bytebuf_append_cstr(&g.fn_body, " to i64\n");
+    return r;
+}
+
+fn emit_cast(g: *CodeGen, val: StrView, src_in: *Type, dst_in: *Type) -> StrView {
+    var src: *Type = src_in;
+    var dst: *Type = dst_in;
+    if src.kind == TypeKind.Enum { src = src.enum_def.underlying; }
+    if dst.kind == TypeKind.Enum { dst = dst.enum_def.underlying; }
+    if type_eq(src, dst) { return val; }
+    if src.kind == TypeKind.Ptr && dst.kind == TypeKind.Ptr { return val; }
+    if src.kind == TypeKind.Int && dst.kind == TypeKind.Int && src.bits == dst.bits { return val; }
+
+    let r: StrView = fresh_reg(g, "cast");
+    bytebuf_append_cstr(&g.fn_body, "  ");
+    bb_sv(&g.fn_body, r);
+    bytebuf_append_cstr(&g.fn_body, " = ");
+
+    if src.kind == TypeKind.Int && dst.kind == TypeKind.Int {
+        if dst.bits < src.bits { bytebuf_append_cstr(&g.fn_body, "trunc "); }
+        else if src.is_signed { bytebuf_append_cstr(&g.fn_body, "sext "); }
+        else { bytebuf_append_cstr(&g.fn_body, "zext "); }
+    } else if src.kind == TypeKind.Bool && dst.kind == TypeKind.Int {
+        bytebuf_append_cstr(&g.fn_body, "zext ");
+    } else if src.kind == TypeKind.Int && dst.kind == TypeKind.Bool {
+        bytebuf_append_cstr(&g.fn_body, "icmp ne ");
+        bb_llvm_type(&g.fn_body, src, false);
+        bytebuf_push(&g.fn_body, ' ');
+        bb_sv(&g.fn_body, val);
+        bytebuf_append_cstr(&g.fn_body, ", 0\n");
+        return r;
+    } else if src.kind == TypeKind.Int && dst.kind == TypeKind.Float {
+        if src.is_signed { bytebuf_append_cstr(&g.fn_body, "sitofp "); }
+        else { bytebuf_append_cstr(&g.fn_body, "uitofp "); }
+    } else if src.kind == TypeKind.Float && dst.kind == TypeKind.Int {
+        if dst.is_signed { bytebuf_append_cstr(&g.fn_body, "fptosi "); }
+        else { bytebuf_append_cstr(&g.fn_body, "fptoui "); }
+    } else if src.kind == TypeKind.Float && dst.kind == TypeKind.Float {
+        if dst.bits > src.bits { bytebuf_append_cstr(&g.fn_body, "fpext "); }
+        else { bytebuf_append_cstr(&g.fn_body, "fptrunc "); }
+    } else if src.kind == TypeKind.Ptr && dst.kind == TypeKind.Int {
+        bytebuf_append_cstr(&g.fn_body, "ptrtoint ");
+    } else if src.kind == TypeKind.Int && dst.kind == TypeKind.Ptr {
+        bytebuf_append_cstr(&g.fn_body, "inttoptr ");
+    } else {
+        cg_err("unsupported cast");
+    }
+
+    bb_llvm_type(&g.fn_body, src, false);
+    bytebuf_push(&g.fn_body, ' ');
+    bb_sv(&g.fn_body, val);
+    bytebuf_append_cstr(&g.fn_body, " to ");
+    bb_llvm_type(&g.fn_body, dst, false);
+    bytebuf_push(&g.fn_body, '\n');
+    return r;
+}
+
+// ==================== LValue & Expression Codegen ====================
+
+fn gen_lvalue(g: *alias CodeGen, e: *alias Expr) -> Val {
+    if e.kind == ExprKind.Ident {
+        let lv: *LocalVar = lookup_local(g, e.text);
+        if lv == null { cg_err_sv("undefined lvalue", e.text); }
+        return Val { reg: lv.reg, ty: lv.ty };
+    }
+    if e.kind == ExprKind.Unary && e.op == TokKind.Star {
+        let pv: Val = gen_expr(g, e.left, null);
+        return Val { reg: pv.reg, ty: pv.ty.elem };
+    }
+    if e.kind == ExprKind.Field {
+        // Check if base is pointer or addressable struct
+        var base_ptr: StrView = sv_make(null, 0);
+        var st_ty: *Type = null;
+        if e.left.kind == ExprKind.Ident {
+            let lv: *LocalVar = lookup_local(g, e.left.text);
+            if lv != null && lv.ty.kind == TypeKind.Ptr {
+                base_ptr = emit_load(g, lv.reg, lv.ty);
+                st_ty = lv.ty.elem;
+            } else {
+                let blv: Val = gen_lvalue(g, e.left);
+                base_ptr = blv.reg;
+                st_ty = blv.ty;
+            }
+        } else {
+            // Try lvalue first; if it's a pointer value, load it!
+            let bv: Val = gen_lvalue(g, e.left);
+            if bv.ty.kind == TypeKind.Ptr {
+                base_ptr = emit_load(g, bv.reg, bv.ty);
+                st_ty = bv.ty.elem;
+            } else {
+                base_ptr = bv.reg;
+                st_ty = bv.ty;
+            }
+        }
+        let fl: *FieldLayout = find_field(st_ty.struct_def, e.text);
+        if fl == null { cg_err_sv("unknown struct field", e.text); }
+        let gep: StrView = fresh_reg(g, "fld");
+        bytebuf_append_cstr(&g.fn_body, "  ");
+        bb_sv(&g.fn_body, gep);
+        bytebuf_append_cstr(&g.fn_body, " = getelementptr inbounds ");
+        bb_llvm_type(&g.fn_body, st_ty, false);
+        bytebuf_append_cstr(&g.fn_body, ", ptr ");
+        bb_sv(&g.fn_body, base_ptr);
+        bytebuf_append_cstr(&g.fn_body, ", i32 0, i32 ");
+        bytebuf_append_u64(&g.fn_body, cast(fl.llvm_index, u64));
+        bytebuf_push(&g.fn_body, '\n');
+        return Val { reg: gep, ty: fl.ty };
+    }
+    if e.kind == ExprKind.Index {
+        let iv: Val = gen_expr(g, e.right, g.ty_u64);
+        let idx64: StrView = to_i64(g, iv);
+        // Check if base is an Array lvalue or a Ptr value
+        var is_arr: bool = false;
+        var base_val: Val = Val { reg: sv_make(null, 0), ty: null };
+        if e.left.kind == ExprKind.Ident {
+            let lv: *LocalVar = lookup_local(g, e.left.text);
+            if lv != null && lv.ty.kind == TypeKind.Array {
+                is_arr = true;
+                base_val = Val { reg: lv.reg, ty: lv.ty };
+            }
+        } else if e.left.kind == ExprKind.Field {
+            let flv: Val = gen_lvalue(g, e.left);
+            if flv.ty.kind == TypeKind.Array {
+                is_arr = true;
+                base_val = flv;
+            } else {
+                base_val = Val { reg: emit_load(g, flv.reg, flv.ty), ty: flv.ty };
+            }
+        }
+        if is_arr {
+            let gep: StrView = fresh_reg(g, "aidx");
+            bytebuf_append_cstr(&g.fn_body, "  ");
+            bb_sv(&g.fn_body, gep);
+            bytebuf_append_cstr(&g.fn_body, " = getelementptr inbounds ");
+            bb_llvm_type(&g.fn_body, base_val.ty, false);
+            bytebuf_append_cstr(&g.fn_body, ", ptr ");
+            bb_sv(&g.fn_body, base_val.reg);
+            bytebuf_append_cstr(&g.fn_body, ", i64 0, i64 ");
+            bb_sv(&g.fn_body, idx64);
+            bytebuf_push(&g.fn_body, '\n');
+            return Val { reg: gep, ty: base_val.ty.elem };
+        }
+        if base_val.ty == null {
+            base_val = gen_expr(g, e.left, null);
+        }
+        let gep: StrView = fresh_reg(g, "pidx");
+        bytebuf_append_cstr(&g.fn_body, "  ");
+        bb_sv(&g.fn_body, gep);
+        bytebuf_append_cstr(&g.fn_body, " = getelementptr inbounds ");
+        bb_llvm_type(&g.fn_body, base_val.ty.elem, true);
+        bytebuf_append_cstr(&g.fn_body, ", ptr ");
+        bb_sv(&g.fn_body, base_val.reg);
+        bytebuf_append_cstr(&g.fn_body, ", i64 ");
+        bb_sv(&g.fn_body, idx64);
+        bytebuf_push(&g.fn_body, '\n');
+        return Val { reg: gep, ty: base_val.ty.elem };
+    }
+    cg_err("expression is not an addressable lvalue");
+    return Val { reg: sv_make(null, 0), ty: g.ty_i32 };
+}
+
+fn emit_binop(g: *CodeGen, op: TokKind, lhs: StrView, rhs: StrView, lty: *Type) -> Val {
+    let res: StrView = fresh_reg(g, "bin");
+    let is_flt: bool = (lty.kind == TypeKind.Float) || (lty.kind == TypeKind.Vec && lty.elem.kind == TypeKind.Float);
+    var is_sgn: bool = false;
+    if lty.kind == TypeKind.Int { is_sgn = lty.is_signed; }
+    else if lty.kind == TypeKind.Enum { is_sgn = lty.enum_def.underlying.is_signed; }
+    else if lty.kind == TypeKind.Vec && lty.elem.kind == TypeKind.Int { is_sgn = lty.elem.is_signed; }
+
+    bytebuf_append_cstr(&g.fn_body, "  ");
+    bb_sv(&g.fn_body, res);
+    bytebuf_append_cstr(&g.fn_body, " = ");
+
+    if op == TokKind.Eq || op == TokKind.Ne || op == TokKind.Lt || op == TokKind.Le || op == TokKind.Gt || op == TokKind.Ge {
+        if is_flt {
+            bytebuf_append_cstr(&g.fn_body, "fcmp ");
+            if g.cur_fn.is_fastmath { bytebuf_append_cstr(&g.fn_body, "fast "); }
+            switch op {
+                case TokKind.Eq: { bytebuf_append_cstr(&g.fn_body, "oeq "); }
+                case TokKind.Ne: { bytebuf_append_cstr(&g.fn_body, "one "); }
+                case TokKind.Lt: { bytebuf_append_cstr(&g.fn_body, "olt "); }
+                case TokKind.Le: { bytebuf_append_cstr(&g.fn_body, "ole "); }
+                case TokKind.Gt: { bytebuf_append_cstr(&g.fn_body, "ogt "); }
+                case TokKind.Ge: { bytebuf_append_cstr(&g.fn_body, "oge "); }
+                default: {}
+            }
+        } else {
+            bytebuf_append_cstr(&g.fn_body, "icmp ");
+            if op == TokKind.Eq { bytebuf_append_cstr(&g.fn_body, "eq "); }
+            else if op == TokKind.Ne { bytebuf_append_cstr(&g.fn_body, "ne "); }
+            else if is_sgn {
+                switch op {
+                    case TokKind.Lt: { bytebuf_append_cstr(&g.fn_body, "slt "); }
+                    case TokKind.Le: { bytebuf_append_cstr(&g.fn_body, "sle "); }
+                    case TokKind.Gt: { bytebuf_append_cstr(&g.fn_body, "sgt "); }
+                    case TokKind.Ge: { bytebuf_append_cstr(&g.fn_body, "sge "); }
+                    default: {}
+                }
+            } else {
+                switch op {
+                    case TokKind.Lt: { bytebuf_append_cstr(&g.fn_body, "ult "); }
+                    case TokKind.Le: { bytebuf_append_cstr(&g.fn_body, "ule "); }
+                    case TokKind.Gt: { bytebuf_append_cstr(&g.fn_body, "ugt "); }
+                    case TokKind.Ge: { bytebuf_append_cstr(&g.fn_body, "uge "); }
+                    default: {}
+                }
+            }
+        }
+        bb_llvm_type(&g.fn_body, lty, false);
+        bytebuf_push(&g.fn_body, ' ');
+        bb_sv(&g.fn_body, lhs);
+        bytebuf_append_cstr(&g.fn_body, ", ");
+        bb_sv(&g.fn_body, rhs);
+        bytebuf_push(&g.fn_body, '\n');
+        return Val { reg: res, ty: g.ty_bool };
+    }
+
+    if is_flt {
+        switch op {
+            case TokKind.Plus: { bytebuf_append_cstr(&g.fn_body, "fadd "); }
+            case TokKind.Minus: { bytebuf_append_cstr(&g.fn_body, "fsub "); }
+            case TokKind.Star: { bytebuf_append_cstr(&g.fn_body, "fmul "); }
+            case TokKind.Slash: { bytebuf_append_cstr(&g.fn_body, "fdiv "); }
+            case TokKind.Percent: { bytebuf_append_cstr(&g.fn_body, "frem "); }
+            default: {}
+        }
+        if g.cur_fn.is_fastmath { bytebuf_append_cstr(&g.fn_body, "fast "); }
+    } else {
+        switch op {
+            case TokKind.Plus: { bytebuf_append_cstr(&g.fn_body, "add "); }
+            case TokKind.Minus: { bytebuf_append_cstr(&g.fn_body, "sub "); }
+            case TokKind.Star: { bytebuf_append_cstr(&g.fn_body, "mul "); }
+            case TokKind.Slash: {
+                if is_sgn { bytebuf_append_cstr(&g.fn_body, "sdiv "); }
+                else { bytebuf_append_cstr(&g.fn_body, "udiv "); }
+            }
+            case TokKind.Percent: {
+                if is_sgn { bytebuf_append_cstr(&g.fn_body, "srem "); }
+                else { bytebuf_append_cstr(&g.fn_body, "urem "); }
+            }
+            case TokKind.Amp: { bytebuf_append_cstr(&g.fn_body, "and "); }
+            case TokKind.Pipe: { bytebuf_append_cstr(&g.fn_body, "or "); }
+            case TokKind.Caret: { bytebuf_append_cstr(&g.fn_body, "xor "); }
+            case TokKind.Shl: { bytebuf_append_cstr(&g.fn_body, "shl "); }
+            case TokKind.Shr: {
+                if is_sgn { bytebuf_append_cstr(&g.fn_body, "ashr "); }
+                else { bytebuf_append_cstr(&g.fn_body, "lshr "); }
+            }
+            default: {}
+        }
+    }
+    bb_llvm_type(&g.fn_body, lty, false);
+    bytebuf_push(&g.fn_body, ' ');
+    bb_sv(&g.fn_body, lhs);
+    bytebuf_append_cstr(&g.fn_body, ", ");
+    bb_sv(&g.fn_body, rhs);
+    bytebuf_push(&g.fn_body, '\n');
+    return Val { reg: res, ty: lty };
+}
+
+fn format_i64_sv(g: *CodeGen, v: i64) -> StrView {
+    var tmp: ByteBuf = bytebuf_create(24);
+    bytebuf_append_i64(&tmp, v);
+    let dst: *u8 = arena_alloc(g.arena, tmp.len + 1, 1);
+    mem_copy(dst, tmp.data, tmp.len);
+    dst[tmp.len] = '\0';
+    let n: u64 = tmp.len;
+    bytebuf_destroy(&tmp);
+    return sv_make(dst, n);
+}
+
+fn format_f64_sv(g: *CodeGen, v: f64, bits: u32) -> StrView {
+    var tmp: ByteBuf = bytebuf_create(24);
+    bb_llvm_float(&tmp, v, bits);
+    let dst: *u8 = arena_alloc(g.arena, tmp.len + 1, 1);
+    mem_copy(dst, tmp.data, tmp.len);
+    dst[tmp.len] = '\0';
+    let n: u64 = tmp.len;
+    bytebuf_destroy(&tmp);
+    return sv_make(dst, n);
+}
+
+fn is_literal_expr(e: *Expr) -> bool {
+    return e.kind == ExprKind.IntLit || e.kind == ExprKind.FloatLit || e.kind == ExprKind.NullLit;
+}
+
+fn gen_call(g: *alias CodeGen, e: *alias Expr, expected: *alias Type) -> Val {
+    let nm: StrView = e.text;
+
+    if sv_eq_cstr(nm, "cast") {
+        let src_v: Val = gen_expr(g, e.args.expr, null);
+        let dst_ty: *Type = e.args.next.expr.ty_arg;
+        resolve_type(g.prog, dst_ty, true);
+        let r: StrView = emit_cast(g, src_v.reg, src_v.ty, dst_ty);
+        return Val { reg: r, ty: dst_ty };
+    }
+    if sv_eq_cstr(nm, "bitcast") {
+        let src_v: Val = gen_expr(g, e.args.expr, null);
+        let dst_ty: *Type = e.args.next.expr.ty_arg;
+        resolve_type(g.prog, dst_ty, true);
+        if type_eq(src_v.ty, dst_ty) { return src_v; }
+        let r: StrView = fresh_reg(g, "bc");
+        bytebuf_append_cstr(&g.fn_body, "  ");
+        bb_sv(&g.fn_body, r);
+        bytebuf_append_cstr(&g.fn_body, " = bitcast ");
+        bb_llvm_type(&g.fn_body, src_v.ty, false);
+        bytebuf_push(&g.fn_body, ' ');
+        bb_sv(&g.fn_body, src_v.reg);
+        bytebuf_append_cstr(&g.fn_body, " to ");
+        bb_llvm_type(&g.fn_body, dst_ty, false);
+        bytebuf_push(&g.fn_body, '\n');
+        return Val { reg: r, ty: dst_ty };
+    }
+    if sv_eq_cstr(nm, "sizeof") {
+        let tty: *Type = e.args.expr.ty_arg;
+        resolve_type(g.prog, tty, true);
+        let rty: *Type = select(expected != null && expected.kind == TypeKind.Int, cast(expected, *Type), g.ty_u64);
+        return Val { reg: format_i64_sv(g, cast(type_size(tty), i64)), ty: rty };
+    }
+    if sv_eq_cstr(nm, "alignof") {
+        let tty: *Type = e.args.expr.ty_arg;
+        resolve_type(g.prog, tty, true);
+        let rty: *Type = select(expected != null && expected.kind == TypeKind.Int, cast(expected, *Type), g.ty_u64);
+        return Val { reg: format_i64_sv(g, cast(type_align(tty), i64)), ty: rty };
+    }
+    if sv_eq_cstr(nm, "ptr_add") {
+        let pv: Val = gen_expr(g, e.args.expr, null);
+        let ov: Val = gen_expr(g, e.args.next.expr, g.ty_u64);
+        let off64: StrView = to_i64(g, ov);
+        let r: StrView = fresh_reg(g, "padd");
+        bytebuf_append_cstr(&g.fn_body, "  ");
+        bb_sv(&g.fn_body, r);
+        bytebuf_append_cstr(&g.fn_body, " = getelementptr inbounds ");
+        bb_llvm_type(&g.fn_body, pv.ty.elem, true);
+        bytebuf_append_cstr(&g.fn_body, ", ptr ");
+        bb_sv(&g.fn_body, pv.reg);
+        bytebuf_append_cstr(&g.fn_body, ", i64 ");
+        bb_sv(&g.fn_body, off64);
+        bytebuf_push(&g.fn_body, '\n');
+        return Val { reg: r, ty: pv.ty };
+    }
+    if sv_eq_cstr(nm, "min") || sv_eq_cstr(nm, "max") {
+        let is_min: bool = sv_eq_cstr(nm, "min");
+        let a_e: *Expr = e.args.expr;
+        let b_e: *Expr = e.args.next.expr;
+        var va: Val = Val { reg: sv_make(null, 0), ty: null };
+        var vb: Val = Val { reg: sv_make(null, 0), ty: null };
+        if is_literal_expr(a_e) && !is_literal_expr(b_e) {
+            vb = gen_expr(g, b_e, expected);
+            va = gen_expr(g, a_e, vb.ty);
+        } else {
+            va = gen_expr(g, a_e, expected);
+            vb = gen_expr(g, b_e, va.ty);
+        }
+        let cmp_op: TokKind = select(is_min, TokKind.Lt, TokKind.Gt);
+        let cmp_v: Val = emit_binop(g, cmp_op, va.reg, vb.reg, va.ty);
+        let r: StrView = fresh_reg(g, "mm");
+        bytebuf_append_cstr(&g.fn_body, "  ");
+        bb_sv(&g.fn_body, r);
+        bytebuf_append_cstr(&g.fn_body, " = select i1 ");
+        bb_sv(&g.fn_body, cmp_v.reg);
+        bytebuf_append_cstr(&g.fn_body, ", ");
+        bb_llvm_type(&g.fn_body, va.ty, false);
+        bytebuf_push(&g.fn_body, ' ');
+        bb_sv(&g.fn_body, va.reg);
+        bytebuf_append_cstr(&g.fn_body, ", ");
+        bb_llvm_type(&g.fn_body, va.ty, false);
+        bytebuf_push(&g.fn_body, ' ');
+        bb_sv(&g.fn_body, vb.reg);
+        bytebuf_push(&g.fn_body, '\n');
+        return Val { reg: r, ty: va.ty };
+    }
+    if sv_eq_cstr(nm, "select") {
+        let cond_v: Val = gen_expr(g, e.args.expr, g.ty_bool);
+        let a_e: *Expr = e.args.next.expr;
+        let b_e: *Expr = e.args.next.next.expr;
+        var va: Val = Val { reg: sv_make(null, 0), ty: null };
+        var vb: Val = Val { reg: sv_make(null, 0), ty: null };
+        if is_literal_expr(a_e) && !is_literal_expr(b_e) {
+            vb = gen_expr(g, b_e, expected);
+            va = gen_expr(g, a_e, vb.ty);
+        } else {
+            va = gen_expr(g, a_e, expected);
+            vb = gen_expr(g, b_e, va.ty);
+        }
+        let r: StrView = fresh_reg(g, "sel");
+        bytebuf_append_cstr(&g.fn_body, "  ");
+        bb_sv(&g.fn_body, r);
+        bytebuf_append_cstr(&g.fn_body, " = select ");
+        bb_llvm_type(&g.fn_body, cond_v.ty, false);
+        bytebuf_push(&g.fn_body, ' ');
+        bb_sv(&g.fn_body, cond_v.reg);
+        bytebuf_append_cstr(&g.fn_body, ", ");
+        bb_llvm_type(&g.fn_body, va.ty, false);
+        bytebuf_push(&g.fn_body, ' ');
+        bb_sv(&g.fn_body, va.reg);
+        bytebuf_append_cstr(&g.fn_body, ", ");
+        bb_llvm_type(&g.fn_body, va.ty, false);
+        bytebuf_push(&g.fn_body, ' ');
+        bb_sv(&g.fn_body, vb.reg);
+        bytebuf_push(&g.fn_body, '\n');
+        return Val { reg: r, ty: va.ty };
+    }
+    if sv_eq_cstr(nm, "unreachable") {
+        bytebuf_append_cstr(&g.fn_body, "  unreachable\n");
+        g.terminated = true;
+        return Val { reg: sv_make(null, 0), ty: g.ty_void };
+    }
+
+    // Local function pointer call
+    let lv: *LocalVar = lookup_local(g, nm);
+    if lv != null && lv.ty.kind == TypeKind.FnPtr {
+        let fptr: StrView = emit_load(g, lv.reg, lv.ty);
+        var abuf: ByteBuf = bytebuf_create(64);
+        var al: *ExprList = e.args;
+        var pl: *TypeList = lv.ty.param_head;
+        var first: bool = true;
+        while al != null && pl != null {
+            let av: Val = gen_expr(g, al.expr, pl.ty);
+            if !first { bytebuf_append_cstr(&abuf, ", "); }
+            first = false;
+            bb_llvm_type(&abuf, pl.ty, false);
+            bytebuf_push(&abuf, ' ');
+            bb_sv(&abuf, av.reg);
+            al = al.next; pl = pl.next;
+        }
+        var res_r: StrView = sv_make(null, 0);
+        bytebuf_append_cstr(&g.fn_body, "  ");
+        if lv.ty.ret_type.kind != TypeKind.Void {
+            res_r = fresh_reg(g, "fcall");
+            bb_sv(&g.fn_body, res_r);
+            bytebuf_append_cstr(&g.fn_body, " = ");
+        }
+        bytebuf_append_cstr(&g.fn_body, "call ");
+        bb_llvm_type(&g.fn_body, lv.ty.ret_type, false);
+        bytebuf_push(&g.fn_body, ' ');
+        bb_sv(&g.fn_body, fptr);
+        bytebuf_push(&g.fn_body, '(');
+        bytebuf_append(&g.fn_body, abuf.data, abuf.len);
+        bytebuf_append_cstr(&g.fn_body, ")\n");
+        bytebuf_destroy(&abuf);
+        return Val { reg: res_r, ty: lv.ty.ret_type };
+    }
+
+    // Direct user / extern function call
+    let fd: *FnDef = find_fn(g.prog, nm);
+    if fd == null { cg_err_sv("undefined function", nm); }
+
+    var abuf: ByteBuf = bytebuf_create(64);
+    var al: *ExprList = e.args;
+    var pm: *Param = fd.params;
+    var first: bool = true;
+    while al != null {
+        var av: Val = Val { reg: sv_make(null, 0), ty: null };
+        var arg_ty: *Type = null;
+        if pm != null {
+            av = gen_expr(g, al.expr, pm.ty);
+            arg_ty = pm.ty;
+            pm = pm.next;
+        } else {
+            av = gen_expr(g, al.expr, null);
+            arg_ty = av.ty;
+            if arg_ty.kind == TypeKind.Float && arg_ty.bits < 64 {
+                let pr: StrView = emit_cast(g, av.reg, arg_ty, g.ty_f64);
+                av = Val { reg: pr, ty: g.ty_f64 };
+                arg_ty = g.ty_f64;
+            }
+        }
+        if !first { bytebuf_append_cstr(&abuf, ", "); }
+        first = false;
+        bb_llvm_type(&abuf, arg_ty, false);
+        bytebuf_push(&abuf, ' ');
+        bb_sv(&abuf, av.reg);
+        al = al.next;
+    }
+
+    var res_r: StrView = sv_make(null, 0);
+    bytebuf_append_cstr(&g.fn_body, "  ");
+    if fd.ret_ty.kind != TypeKind.Void {
+        res_r = fresh_reg(g, "call");
+        bb_sv(&g.fn_body, res_r);
+        bytebuf_append_cstr(&g.fn_body, " = ");
+    }
+    bytebuf_append_cstr(&g.fn_body, "call ");
+    if fd.is_fastcc { bytebuf_append_cstr(&g.fn_body, "fastcc "); }
+    bb_llvm_type(&g.fn_body, fd.ret_ty, false);
+    if fd.is_variadic {
+        bytebuf_append_cstr(&g.fn_body, " (");
+        var fp: *Param = fd.params;
+        while fp != null {
+            bb_llvm_type(&g.fn_body, fp.ty, false);
+            bytebuf_append_cstr(&g.fn_body, ", ");
+            fp = fp.next;
+        }
+        bytebuf_append_cstr(&g.fn_body, "...)");
+    }
+    bytebuf_append_cstr(&g.fn_body, " @");
+    bb_sv(&g.fn_body, fd.name);
+    bytebuf_push(&g.fn_body, '(');
+    bytebuf_append(&g.fn_body, abuf.data, abuf.len);
+    bytebuf_append_cstr(&g.fn_body, ")\n");
+    bytebuf_destroy(&abuf);
+    return Val { reg: res_r, ty: fd.ret_ty };
+}
+
+fn gen_expr(g: *alias CodeGen, e: *alias Expr, expected: *alias Type) -> Val {
+    if e.kind == ExprKind.IntLit {
+        var rty: *Type = g.ty_i32;
+        if expected != null && expected.kind == TypeKind.Int { rty = expected; }
+        else if e.int_val > 2147483647 || e.int_val < -2147483648 { rty = g.ty_i64; }
+        return Val { reg: format_i64_sv(g, e.int_val), ty: rty };
+    }
+    if e.kind == ExprKind.FloatLit {
+        var rty: *Type = g.ty_f64;
+        if expected != null && expected.kind == TypeKind.Float { rty = expected; }
+        return Val { reg: format_f64_sv(g, e.float_val, rty.bits), ty: rty };
+    }
+    if e.kind == ExprKind.BoolLit {
+        let s: *const u8 = select(e.bool_val, "true", "false");
+        return Val { reg: sv_from_cstr(s), ty: g.ty_bool };
+    }
+    if e.kind == ExprKind.StrLit {
+        let gn: StrView = add_str_global(g, e.text.ptr, e.text.len);
+        return Val { reg: gn, ty: g.ty_cstr };
+    }
+    if e.kind == ExprKind.NullLit {
+        var rty: *Type = g.ty_cstr;
+        if expected != null && (expected.kind == TypeKind.Ptr || expected.kind == TypeKind.FnPtr) { rty = expected; }
+        return Val { reg: sv_from_cstr("null"), ty: rty };
+    }
+    if e.kind == ExprKind.Ident {
+        let lv: *LocalVar = lookup_local(g, e.text);
+        if lv != null {
+            return Val { reg: emit_load(g, lv.reg, lv.ty), ty: lv.ty };
+        }
+        let cd: *ConstDef = find_const(g.prog, e.text);
+        if cd != null {
+            if cd.ty.kind == TypeKind.Float { return Val { reg: format_f64_sv(g, cd.float_val, cd.ty.bits), ty: cd.ty }; }
+            if cd.ty.kind == TypeKind.Bool { return Val { reg: sv_from_cstr(select(cd.bool_val, "true", "false")), ty: cd.ty }; }
+            return Val { reg: format_i64_sv(g, cd.int_val), ty: cd.ty };
+        }
+        let fd: *FnDef = find_fn(g.prog, e.text);
+        if fd != null {
+            var tmp: ByteBuf = bytebuf_create(32);
+            bytebuf_push(&tmp, '@');
+            bb_sv(&tmp, fd.name);
+            let dst: *u8 = arena_alloc(g.arena, tmp.len + 1, 1);
+            mem_copy(dst, tmp.data, tmp.len); dst[tmp.len] = '\0';
+            let sv: StrView = sv_make(dst, tmp.len);
+            bytebuf_destroy(&tmp);
+            let fty: *Type = alloc_type(g.arena, TypeKind.FnPtr);
+            fty.ret_type = fd.ret_ty;
+            return Val { reg: sv, ty: fty };
+        }
+        cg_err_sv("undefined identifier", e.text);
+    }
+    if e.kind == ExprKind.Unary {
+        if e.op == TokKind.Amp {
+            let lv: Val = gen_lvalue(g, e.left);
+            let pt: *Type = alloc_type(g.arena, TypeKind.Ptr);
+            pt.elem = lv.ty;
+            return Val { reg: lv.reg, ty: pt };
+        }
+        if e.op == TokKind.Star {
+            let pv: Val = gen_expr(g, e.left, null);
+            return Val { reg: emit_load(g, pv.reg, pv.ty.elem), ty: pv.ty.elem };
+        }
+        let ov: Val = gen_expr(g, e.left, expected);
+        let r: StrView = fresh_reg(g, "un");
+        bytebuf_append_cstr(&g.fn_body, "  ");
+        bb_sv(&g.fn_body, r);
+        bytebuf_append_cstr(&g.fn_body, " = ");
+        if e.op == TokKind.Minus {
+            if ov.ty.kind == TypeKind.Float {
+                bytebuf_append_cstr(&g.fn_body, "fneg ");
+                bb_llvm_type(&g.fn_body, ov.ty, false);
+                bytebuf_push(&g.fn_body, ' ');
+                bb_sv(&g.fn_body, ov.reg);
+                bytebuf_push(&g.fn_body, '\n');
+            } else {
+                bytebuf_append_cstr(&g.fn_body, "sub ");
+                bb_llvm_type(&g.fn_body, ov.ty, false);
+                bytebuf_append_cstr(&g.fn_body, " 0, ");
+                bb_sv(&g.fn_body, ov.reg);
+                bytebuf_push(&g.fn_body, '\n');
+            }
+        } else if e.op == TokKind.Bang {
+            bytebuf_append_cstr(&g.fn_body, "xor i1 ");
+            bb_sv(&g.fn_body, ov.reg);
+            bytebuf_append_cstr(&g.fn_body, ", true\n");
+        } else if e.op == TokKind.Tilde {
+            bytebuf_append_cstr(&g.fn_body, "xor ");
+            bb_llvm_type(&g.fn_body, ov.ty, false);
+            bytebuf_push(&g.fn_body, ' ');
+            bb_sv(&g.fn_body, ov.reg);
+            bytebuf_append_cstr(&g.fn_body, ", -1\n");
+        }
+        return Val { reg: r, ty: ov.ty };
+    }
+    if e.kind == ExprKind.Binary {
+        if e.op == TokKind.AndAnd || e.op == TokKind.OrOr {
+            let lv: Val = gen_expr(g, e.left, g.ty_bool);
+            let lhs_bb: StrView = g.cur_label;
+            let rhs_bb: StrView = fresh_label(g, "logic.rhs");
+            let end_bb: StrView = fresh_label(g, "logic.end");
+            var short_v: *const u8 = "false";
+            bytebuf_append_cstr(&g.fn_body, "  br i1 ");
+            bb_sv(&g.fn_body, lv.reg);
+            if e.op == TokKind.AndAnd {
+                bytebuf_append_cstr(&g.fn_body, ", label %");
+                bb_sv(&g.fn_body, rhs_bb);
+                bytebuf_append_cstr(&g.fn_body, ", label %");
+                bb_sv(&g.fn_body, end_bb);
+                bytebuf_push(&g.fn_body, '\n');
+            } else {
+                short_v = "true";
+                bytebuf_append_cstr(&g.fn_body, ", label %");
+                bb_sv(&g.fn_body, end_bb);
+                bytebuf_append_cstr(&g.fn_body, ", label %");
+                bb_sv(&g.fn_body, rhs_bb);
+                bytebuf_push(&g.fn_body, '\n');
+            }
+            g.terminated = true;
+            emit_label(g, rhs_bb);
+            let rv: Val = gen_expr(g, e.right, g.ty_bool);
+            let rhs_end: StrView = g.cur_label;
+            bytebuf_append_cstr(&g.fn_body, "  br label %");
+            bb_sv(&g.fn_body, end_bb);
+            bytebuf_push(&g.fn_body, '\n');
+            g.terminated = true;
+            emit_label(g, end_bb);
+            let res: StrView = fresh_reg(g, "logic");
+            bytebuf_append_cstr(&g.fn_body, "  ");
+            bb_sv(&g.fn_body, res);
+            bytebuf_append_cstr(&g.fn_body, " = phi i1 [ ");
+            bytebuf_append_cstr(&g.fn_body, short_v);
+            bytebuf_append_cstr(&g.fn_body, ", %");
+            bb_sv(&g.fn_body, lhs_bb);
+            bytebuf_append_cstr(&g.fn_body, " ], [ ");
+            bb_sv(&g.fn_body, rv.reg);
+            bytebuf_append_cstr(&g.fn_body, ", %");
+            bb_sv(&g.fn_body, rhs_end);
+            bytebuf_append_cstr(&g.fn_body, " ]\n");
+            return Val { reg: res, ty: g.ty_bool };
+        }
+        let is_cmp: bool = (e.op == TokKind.Eq || e.op == TokKind.Ne || e.op == TokKind.Lt || e.op == TokKind.Le || e.op == TokKind.Gt || e.op == TokKind.Ge);
+        var exp_op: *Type = select(is_cmp, cast(null, *Type), cast(expected, *Type));
+        var lv: Val = Val { reg: sv_make(null, 0), ty: null };
+        var rv: Val = Val { reg: sv_make(null, 0), ty: null };
+        if is_literal_expr(e.left) && !is_literal_expr(e.right) {
+            rv = gen_expr(g, e.right, exp_op);
+            lv = gen_expr(g, e.left, rv.ty);
+        } else {
+            lv = gen_expr(g, e.left, exp_op);
+            rv = gen_expr(g, e.right, lv.ty);
+        }
+        return emit_binop(g, e.op, lv.reg, rv.reg, lv.ty);
+    }
+    if e.kind == ExprKind.Field {
+        // Enum variant constant?
+        if e.left.kind == ExprKind.Ident && lookup_local(g, e.left.text) == null {
+            let ed: *EnumDef = find_enum(g.prog, e.left.text);
+            if ed != null {
+                var ok: bool = false;
+                let v: i64 = find_enum_val(ed, e.text, &ok);
+                if !ok { cg_err_sv("unknown enum variant", e.text); }
+                let et: *Type = alloc_type(g.arena, TypeKind.Enum);
+                et.name = ed.name; et.enum_def = ed;
+                return Val { reg: format_i64_sv(g, v), ty: et };
+            }
+        }
+        // Rvalue struct (e.g. call_fn().field) vs addressable lvalue
+        if e.left.kind == ExprKind.Call || e.left.kind == ExprKind.StructLit {
+            let bv: Val = gen_expr(g, e.left, null);
+            if bv.ty.kind == TypeKind.Ptr {
+                let fl: *FieldLayout = find_field(bv.ty.elem.struct_def, e.text);
+                if fl == null { cg_err_sv("unknown struct field", e.text); }
+                let gep: StrView = fresh_reg(g, "fld");
+                bytebuf_append_cstr(&g.fn_body, "  ");
+                bb_sv(&g.fn_body, gep);
+                bytebuf_append_cstr(&g.fn_body, " = getelementptr inbounds ");
+                bb_llvm_type(&g.fn_body, bv.ty.elem, false);
+                bytebuf_append_cstr(&g.fn_body, ", ptr ");
+                bb_sv(&g.fn_body, bv.reg);
+                bytebuf_append_cstr(&g.fn_body, ", i32 0, i32 ");
+                bytebuf_append_u64(&g.fn_body, cast(fl.llvm_index, u64));
+                bytebuf_push(&g.fn_body, '\n');
+                return Val { reg: emit_load(g, gep, fl.ty), ty: fl.ty };
+            }
+            let fl: *FieldLayout = find_field(bv.ty.struct_def, e.text);
+            if fl == null { cg_err_sv("unknown struct field", e.text); }
+            let ext: StrView = fresh_reg(g, "ext");
+            bytebuf_append_cstr(&g.fn_body, "  ");
+            bb_sv(&g.fn_body, ext);
+            bytebuf_append_cstr(&g.fn_body, " = extractvalue ");
+            bb_llvm_type(&g.fn_body, bv.ty, false);
+            bytebuf_push(&g.fn_body, ' ');
+            bb_sv(&g.fn_body, bv.reg);
+            bytebuf_append_cstr(&g.fn_body, ", ");
+            bytebuf_append_u64(&g.fn_body, cast(fl.llvm_index, u64));
+            bytebuf_push(&g.fn_body, '\n');
+            if fl.ty.kind == TypeKind.Bool {
+                let tr: StrView = fresh_reg(g, "bval");
+                bytebuf_append_cstr(&g.fn_body, "  ");
+                bb_sv(&g.fn_body, tr);
+                bytebuf_append_cstr(&g.fn_body, " = trunc i8 ");
+                bb_sv(&g.fn_body, ext);
+                bytebuf_append_cstr(&g.fn_body, " to i1\n");
+                return Val { reg: tr, ty: fl.ty };
+            }
+            return Val { reg: ext, ty: fl.ty };
+        }
+        let lv: Val = gen_lvalue(g, e);
+        return Val { reg: emit_load(g, lv.reg, lv.ty), ty: lv.ty };
+    }
+    if e.kind == ExprKind.Index {
+        let lv: Val = gen_lvalue(g, e);
+        return Val { reg: emit_load(g, lv.reg, lv.ty), ty: lv.ty };
+    }
+    if e.kind == ExprKind.StructLit {
+        let sd: *StructDef = find_struct(g.prog, e.text);
+        if sd == null { cg_err_sv("unknown struct", e.text); }
+        let st_ty: *Type = alloc_type(g.arena, TypeKind.Struct);
+        st_ty.name = sd.name; st_ty.struct_def = sd;
+        let tmp: StrView = emit_alloca(g, "slit", st_ty);
+        var el: *ExprList = e.args;
+        while el != null {
+            let fl: *FieldLayout = find_field(sd, el.field_name);
+            if fl == null { cg_err_sv("unknown struct literal field", el.field_name); }
+            let fv: Val = gen_expr(g, el.expr, fl.ty);
+            let gep: StrView = fresh_reg(g, "sfld");
+            bytebuf_append_cstr(&g.fn_body, "  ");
+            bb_sv(&g.fn_body, gep);
+            bytebuf_append_cstr(&g.fn_body, " = getelementptr inbounds ");
+            bb_llvm_type(&g.fn_body, st_ty, false);
+            bytebuf_append_cstr(&g.fn_body, ", ptr ");
+            bb_sv(&g.fn_body, tmp);
+            bytebuf_append_cstr(&g.fn_body, ", i32 0, i32 ");
+            bytebuf_append_u64(&g.fn_body, cast(fl.llvm_index, u64));
+            bytebuf_push(&g.fn_body, '\n');
+            emit_store(g, gep, fv.reg, fl.ty);
+            el = el.next;
+        }
+        return Val { reg: emit_load(g, tmp, st_ty), ty: st_ty };
+    }
+    if e.kind == ExprKind.ArrayLit {
+        let aty: *Type = expected;
+        let tmp: StrView = emit_alloca(g, "alit", aty);
+        var el: *ExprList = e.args;
+        var idx: u64 = 0;
+        while el != null {
+            let ev: Val = gen_expr(g, el.expr, aty.elem);
+            let gep: StrView = fresh_reg(g, "ael");
+            bytebuf_append_cstr(&g.fn_body, "  ");
+            bb_sv(&g.fn_body, gep);
+            bytebuf_append_cstr(&g.fn_body, " = getelementptr inbounds ");
+            bb_llvm_type(&g.fn_body, aty, false);
+            bytebuf_append_cstr(&g.fn_body, ", ptr ");
+            bb_sv(&g.fn_body, tmp);
+            bytebuf_append_cstr(&g.fn_body, ", i64 0, i64 ");
+            bytebuf_append_u64(&g.fn_body, idx);
+            bytebuf_push(&g.fn_body, '\n');
+            emit_store(g, gep, ev.reg, aty.elem);
+            idx += 1;
+            el = el.next;
+        }
+        return Val { reg: emit_load(g, tmp, aty), ty: aty };
+    }
+    if e.kind == ExprKind.Call {
+        return gen_call(g, e, expected);
+    }
+    cg_err("unhandled expression kind");
+    return Val { reg: sv_make(null, 0), ty: g.ty_i32 };
+}
+
+// ==================== Statement Codegen ====================
+
+fn gen_block(g: *alias CodeGen, blk: *alias Stmt) -> void {
+    g.scope_depth += 1;
+    var s: *Stmt = blk.first_stmt;
+    while s != null {
+        if g.terminated { break; }
+        gen_stmt(g, s);
+        s = s.next;
+    }
+    pop_scope(g);
+}
+
+fn gen_stmt(g: *alias CodeGen, s: *alias Stmt) -> void {
+    if s.kind == StmtKind.Block {
+        gen_block(g, s);
+        return;
+    }
+    if s.kind == StmtKind.VarDecl {
+        resolve_type(g.prog, s.var_ty, true);
+        let slot: StrView = emit_alloca(g, "var", s.var_ty);
+        if s.init != null {
+            let iv: Val = gen_expr(g, s.init, s.var_ty);
+            emit_store(g, slot, iv.reg, s.var_ty);
+        }
+        push_local(g, s.name, slot, s.var_ty);
+        return;
+    }
+    if s.kind == StmtKind.Assign {
+        let lv: Val = gen_lvalue(g, s.target);
+        let rv: Val = gen_expr(g, s.expr, lv.ty);
+        emit_store(g, lv.reg, rv.reg, lv.ty);
+        return;
+    }
+    if s.kind == StmtKind.CompoundAssign {
+        let lv: Val = gen_lvalue(g, s.target);
+        let cur: StrView = emit_load(g, lv.reg, lv.ty);
+        let rv: Val = gen_expr(g, s.expr, lv.ty);
+        let res: Val = emit_binop(g, s.op, cur, rv.reg, lv.ty);
+        emit_store(g, lv.reg, res.reg, lv.ty);
+        return;
+    }
+    if s.kind == StmtKind.If {
+        let cv: Val = gen_expr(g, s.expr, g.ty_bool);
+        let then_l: StrView = fresh_label(g, "if.then");
+        let end_l: StrView = fresh_label(g, "if.end");
+        let else_l: StrView = select(s.else_stmt != null, fresh_label(g, "if.else"), end_l);
+        bytebuf_append_cstr(&g.fn_body, "  br i1 ");
+        bb_sv(&g.fn_body, cv.reg);
+        bytebuf_append_cstr(&g.fn_body, ", label %");
+        bb_sv(&g.fn_body, then_l);
+        bytebuf_append_cstr(&g.fn_body, ", label %");
+        bb_sv(&g.fn_body, else_l);
+        bytebuf_push(&g.fn_body, '\n');
+        g.terminated = true;
+
+        emit_label(g, then_l);
+        gen_block(g, s.then_stmt);
+        let then_falls: bool = !g.terminated;
+        if then_falls {
+            bytebuf_append_cstr(&g.fn_body, "  br label %");
+            bb_sv(&g.fn_body, end_l);
+            bytebuf_push(&g.fn_body, '\n');
+            g.terminated = true;
+        }
+
+        var else_falls: bool = true;
+        if s.else_stmt != null {
+            emit_label(g, else_l);
+            gen_stmt(g, s.else_stmt);
+            else_falls = !g.terminated;
+            if else_falls {
+                bytebuf_append_cstr(&g.fn_body, "  br label %");
+                bb_sv(&g.fn_body, end_l);
+                bytebuf_push(&g.fn_body, '\n');
+                g.terminated = true;
+            }
+        }
+        if then_falls || else_falls || s.else_stmt == null {
+            emit_label(g, end_l);
+        }
+        return;
+    }
+    if s.kind == StmtKind.Loop {
+        let head_l: StrView = fresh_label(g, "loop.head");
+        let end_l: StrView = fresh_label(g, "loop.end");
+        bytebuf_append_cstr(&g.fn_body, "  br label %");
+        bb_sv(&g.fn_body, head_l);
+        bytebuf_push(&g.fn_body, '\n');
+        g.terminated = true;
+
+        emit_label(g, head_l);
+        g.cont_lbls[g.loop_depth] = head_l;
+        g.brk_lbls[g.loop_depth] = end_l;
+        g.loop_depth += 1;
+        gen_block(g, s.then_stmt);
+        g.loop_depth -= 1;
+        if !g.terminated {
+            bytebuf_append_cstr(&g.fn_body, "  br label %");
+            bb_sv(&g.fn_body, head_l);
+            bytebuf_append_cstr(&g.fn_body, ", !llvm.loop !1\n");
+            g.terminated = true;
+        }
+        emit_label(g, end_l);
+        return;
+    }
+    if s.kind == StmtKind.While {
+        let cond_l: StrView = fresh_label(g, "while.cond");
+        let body_l: StrView = fresh_label(g, "while.body");
+        let end_l: StrView = fresh_label(g, "while.end");
+        bytebuf_append_cstr(&g.fn_body, "  br label %");
+        bb_sv(&g.fn_body, cond_l);
+        bytebuf_push(&g.fn_body, '\n');
+        g.terminated = true;
+
+        emit_label(g, cond_l);
+        let cv: Val = gen_expr(g, s.expr, g.ty_bool);
+        bytebuf_append_cstr(&g.fn_body, "  br i1 ");
+        bb_sv(&g.fn_body, cv.reg);
+        bytebuf_append_cstr(&g.fn_body, ", label %");
+        bb_sv(&g.fn_body, body_l);
+        bytebuf_append_cstr(&g.fn_body, ", label %");
+        bb_sv(&g.fn_body, end_l);
+        bytebuf_push(&g.fn_body, '\n');
+        g.terminated = true;
+
+        emit_label(g, body_l);
+        g.cont_lbls[g.loop_depth] = cond_l;
+        g.brk_lbls[g.loop_depth] = end_l;
+        g.loop_depth += 1;
+        gen_block(g, s.then_stmt);
+        g.loop_depth -= 1;
+        if !g.terminated {
+            bytebuf_append_cstr(&g.fn_body, "  br label %");
+            bb_sv(&g.fn_body, cond_l);
+            bytebuf_append_cstr(&g.fn_body, ", !llvm.loop !1\n");
+            g.terminated = true;
+        }
+        emit_label(g, end_l);
+        return;
+    }
+    if s.kind == StmtKind.Switch {
+        let sv: Val = gen_expr(g, s.expr, null);
+        let end_l: StrView = fresh_label(g, "sw.end");
+        var def_l: StrView = end_l;
+        var arm_lbls: [StrView; 128];
+        var arm_cnt: u64 = 0;
+        var arm: *SwitchArm = s.arms;
+        while arm != null {
+            if arm.is_default {
+                def_l = fresh_label(g, "sw.def");
+                arm_lbls[arm_cnt] = def_l;
+            } else {
+                arm_lbls[arm_cnt] = fresh_label(g, "sw.case");
+            }
+            arm_cnt += 1;
+            arm = arm.next;
+        }
+        bytebuf_append_cstr(&g.fn_body, "  switch ");
+        bb_llvm_type(&g.fn_body, sv.ty, false);
+        bytebuf_push(&g.fn_body, ' ');
+        bb_sv(&g.fn_body, sv.reg);
+        bytebuf_append_cstr(&g.fn_body, ", label %");
+        bb_sv(&g.fn_body, def_l);
+        bytebuf_append_cstr(&g.fn_body, " [ ");
+        arm = s.arms;
+        var ai: u64 = 0;
+        while arm != null {
+            if !arm.is_default {
+                var cl: *CaseLabel = arm.labels;
+                while cl != null {
+                    var cval: i64 = cl.int_val;
+                    if cl.is_enum {
+                        let ed: *EnumDef = find_enum(g.prog, cl.enum_name);
+                        var ok: bool = false;
+                        cval = find_enum_val(ed, cl.var_name, &ok);
+                    }
+                    bb_llvm_type(&g.fn_body, sv.ty, false);
+                    bytebuf_push(&g.fn_body, ' ');
+                    bytebuf_append_i64(&g.fn_body, cval);
+                    bytebuf_append_cstr(&g.fn_body, ", label %");
+                    bb_sv(&g.fn_body, arm_lbls[ai]);
+                    bytebuf_push(&g.fn_body, ' ');
+                    cl = cl.next;
+                }
+            }
+            ai += 1;
+            arm = arm.next;
+        }
+        bytebuf_append_cstr(&g.fn_body, "]\n");
+        g.terminated = true;
+
+        var any_falls: bool = sv_eq(def_l, end_l);
+        arm = s.arms;
+        ai = 0;
+        while arm != null {
+            emit_label(g, arm_lbls[ai]);
+            gen_block(g, arm.body);
+            if !g.terminated {
+                bytebuf_append_cstr(&g.fn_body, "  br label %");
+                bb_sv(&g.fn_body, end_l);
+                bytebuf_push(&g.fn_body, '\n');
+                g.terminated = true;
+                any_falls = true;
+            }
+            ai += 1;
+            arm = arm.next;
+        }
+        if any_falls { emit_label(g, end_l); }
+        return;
+    }
+    if s.kind == StmtKind.Break {
+        bytebuf_append_cstr(&g.fn_body, "  br label %");
+        bb_sv(&g.fn_body, g.brk_lbls[g.loop_depth - 1]);
+        bytebuf_push(&g.fn_body, '\n');
+        g.terminated = true;
+        return;
+    }
+    if s.kind == StmtKind.Continue {
+        bytebuf_append_cstr(&g.fn_body, "  br label %");
+        bb_sv(&g.fn_body, g.cont_lbls[g.loop_depth - 1]);
+        bytebuf_append_cstr(&g.fn_body, ", !llvm.loop !1\n");
+        g.terminated = true;
+        return;
+    }
+    if s.kind == StmtKind.Return {
+        if s.expr == null || g.cur_fn.ret_ty.kind == TypeKind.Void {
+            bytebuf_append_cstr(&g.fn_body, "  ret void\n");
+        } else {
+            let rv: Val = gen_expr(g, s.expr, g.cur_fn.ret_ty);
+            bytebuf_append_cstr(&g.fn_body, "  ret ");
+            bb_llvm_type(&g.fn_body, g.cur_fn.ret_ty, false);
+            bytebuf_push(&g.fn_body, ' ');
+            bb_sv(&g.fn_body, rv.reg);
+            bytebuf_push(&g.fn_body, '\n');
+        }
+        g.terminated = true;
+        return;
+    }
+    if s.kind == StmtKind.ExprStmt {
+        gen_expr(g, s.expr, null);
+        return;
+    }
+}
+
+// ==================== Module Emission ====================
+
+fn emit_param_type(b: *ByteBuf, t: *const Type) -> void {
+    if t.kind == TypeKind.Ptr {
+        bytebuf_append_cstr(b, "ptr");
+        if !t.is_alias { bytebuf_append_cstr(b, " noalias"); }
+        if t.is_const { bytebuf_append_cstr(b, " readonly"); }
+        return;
+    }
+    bb_llvm_type(b, t, false);
+}
+
+fn gen_fn(g: *alias CodeGen, fd: *alias FnDef) -> void {
+    g.cur_fn = fd;
+    g.reg_id = 0;
+    g.lbl_id = 0;
+    g.local_count = 0;
+    g.scope_depth = 0;
+    g.loop_depth = 0;
+    g.terminated = false;
+    g.cur_label = sv_from_cstr("entry");
+    bytebuf_clear(&g.fn_allocas);
+    bytebuf_clear(&g.fn_body);
+
+    bytebuf_append_cstr(&g.out_fns, "define ");
+    if fd.is_exported {
+        if sv_contains(g.target, "windows") { bytebuf_append_cstr(&g.out_fns, "dllexport "); }
+        else { bytebuf_append_cstr(&g.out_fns, "dso_local "); }
+    }
+    if fd.is_fastcc { bytebuf_append_cstr(&g.out_fns, "fastcc "); }
+    bb_llvm_type(&g.out_fns, fd.ret_ty, false);
+    bytebuf_append_cstr(&g.out_fns, " @");
+    bb_sv(&g.out_fns, fd.name);
+    bytebuf_push(&g.out_fns, '(');
+
+    var pm: *Param = fd.params;
+    var first: bool = true;
+    while pm != null {
+        if !first { bytebuf_append_cstr(&g.out_fns, ", "); }
+        first = false;
+        emit_param_type(&g.out_fns, pm.ty);
+        bytebuf_append_cstr(&g.out_fns, " %arg.");
+        bb_sv(&g.out_fns, pm.name);
+
+        let slot: StrView = emit_alloca(g, "slot", pm.ty);
+        var arg_reg_buf: ByteBuf = bytebuf_create(32);
+        bytebuf_append_cstr(&arg_reg_buf, "%arg.");
+        bb_sv(&arg_reg_buf, pm.name);
+        let arg_dst: *u8 = arena_alloc(g.arena, arg_reg_buf.len + 1, 1);
+        mem_copy(arg_dst, arg_reg_buf.data, arg_reg_buf.len); arg_dst[arg_reg_buf.len] = '\0';
+        let arg_sv: StrView = sv_make(arg_dst, arg_reg_buf.len);
+        bytebuf_destroy(&arg_reg_buf);
+
+        emit_store(g, slot, arg_sv, pm.ty);
+        push_local(g, pm.name, slot, pm.ty);
+        pm = pm.next;
+    }
+    bytebuf_push(&g.out_fns, ')');
+    if fd.is_inline_always { bytebuf_append_cstr(&g.out_fns, " alwaysinline"); }
+    if fd.is_inline_never { bytebuf_append_cstr(&g.out_fns, " noinline"); }
+    if fd.is_hot { bytebuf_append_cstr(&g.out_fns, " hot"); }
+    if fd.is_fastmath { bytebuf_append_cstr(&g.out_fns, " #0"); }
+    bytebuf_append_cstr(&g.out_fns, " {\nentry:\n");
+
+    gen_block(g, fd.body);
+    if !g.terminated {
+        if fd.ret_ty.kind == TypeKind.Void { bytebuf_append_cstr(&g.fn_body, "  ret void\n"); }
+        else { bytebuf_append_cstr(&g.fn_body, "  unreachable\n"); }
+    }
+
+    bytebuf_append(&g.out_fns, g.fn_allocas.data, g.fn_allocas.len);
+    bytebuf_append(&g.out_fns, g.fn_body.data, g.fn_body.len);
+    bytebuf_append_cstr(&g.out_fns, "}\n\n");
+}
+
+fn generate_llvm_ir(prog: *Program, arena: *Arena, target: StrView) -> ByteBuf {
+    resolve_program(prog);
+
+    var g: CodeGen;
+    mem_zero(cast(&g, *u8), sizeof(CodeGen));
+    g.prog = prog;
+    g.arena = arena;
+    g.target = target;
+    g.out_fns = bytebuf_create(16384);
+    g.fn_allocas = bytebuf_create(1024);
+    g.fn_body = bytebuf_create(8192);
+    g.ty_void = alloc_type(arena, TypeKind.Void);
+    g.ty_bool = alloc_type(arena, TypeKind.Bool);
+    g.ty_i32 = alloc_type(arena, TypeKind.Int); g.ty_i32.bits = 32; g.ty_i32.is_signed = true;
+    g.ty_i64 = alloc_type(arena, TypeKind.Int); g.ty_i64.bits = 64; g.ty_i64.is_signed = true;
+    g.ty_u8 = alloc_type(arena, TypeKind.Int); g.ty_u8.bits = 8;
+    g.ty_u64 = alloc_type(arena, TypeKind.Int); g.ty_u64.bits = 64;
+    g.ty_f32 = alloc_type(arena, TypeKind.Float); g.ty_f32.bits = 32;
+    g.ty_f64 = alloc_type(arena, TypeKind.Float); g.ty_f64.bits = 64;
+    g.ty_cstr = alloc_type(arena, TypeKind.Ptr); g.ty_cstr.elem = g.ty_u8; g.ty_cstr.is_const = true;
+
+    // Emit all functions first so string globals & intrinsics are populated
+    var fd: *FnDef = prog.fns;
+    while fd != null {
+        gen_fn(&g, fd);
+        fd = fd.next;
+    }
+
+    // Assemble final LLVM IR module deterministically
+    var out: ByteBuf = bytebuf_create(32768);
+    bytebuf_append_cstr(&out, "; Generated by lanec (self-hosted Lane compiler)\ntarget triple = \"");
+    bb_sv(&out, target);
+    bytebuf_append_cstr(&out, "\"\n\n");
+
+    // 1. Struct definitions
+    var sd: *StructDef = prog.structs;
+    while sd != null {
+        bytebuf_append_cstr(&out, "%struct.");
+        bb_sv(&out, sd.name);
+        bytebuf_append_cstr(&out, " = type <{ ");
+        var fl: *FieldLayout = sd.fields;
+        var first: bool = true;
+        while fl != null {
+            if fl.padding_before > 0 {
+                if !first { bytebuf_append_cstr(&out, ", "); }
+                first = false;
+                bytebuf_push(&out, '[');
+                bytebuf_append_u64(&out, fl.padding_before);
+                bytebuf_append_cstr(&out, " x i8]");
+            }
+            if !first { bytebuf_append_cstr(&out, ", "); }
+            first = false;
+            bb_llvm_type(&out, fl.ty, true);
+            fl = fl.next;
+        }
+        if sd.tail_padding > 0 {
+            if !first { bytebuf_append_cstr(&out, ", "); }
+            first = false;
+            bytebuf_push(&out, '[');
+            bytebuf_append_u64(&out, sd.tail_padding);
+            bytebuf_append_cstr(&out, " x i8]");
+        }
+        if first { bytebuf_append_cstr(&out, "i8"); }
+        bytebuf_append_cstr(&out, " }>\n");
+        sd = sd.next;
+    }
+    bytebuf_push(&out, '\n');
+
+    // 2. String literal globals
+    var si: u64 = 0;
+    while si < g.str_count {
+        let se: StrLitEntry = g.strs[si];
+        bb_sv(&out, se.gname);
+        bytebuf_append_cstr(&out, " = private unnamed_addr constant [");
+        bytebuf_append_u64(&out, se.len + 1);
+        bytebuf_append_cstr(&out, " x i8] c\"");
+        var bi: u64 = 0;
+        while bi < se.len {
+            bytebuf_push(&out, '\\');
+            bb_hex_u64(&out, cast(se.data[bi], u64), 2);
+            bi += 1;
+        }
+        bytebuf_append_cstr(&out, "\\00\", align 1\n");
+        si += 1;
+    }
+    bytebuf_push(&out, '\n');
+
+    // 3. Deduplicated extern declarations
+    var ef: *FnDef = prog.externs;
+    var emitted_ext: [StrView; 256];
+    var em_cnt: u64 = 0;
+    while ef != null {
+        var dup: bool = false;
+        var k: u64 = 0;
+        while k < em_cnt {
+            if sv_eq(emitted_ext[k], ef.name) { dup = true; break; }
+            k += 1;
+        }
+        if !dup {
+            if em_cnt < 256 { emitted_ext[em_cnt] = ef.name; em_cnt += 1; }
+            bytebuf_append_cstr(&out, "declare ");
+            bb_llvm_type(&out, ef.ret_ty, false);
+            bytebuf_append_cstr(&out, " @");
+            bb_sv(&out, ef.name);
+            bytebuf_push(&out, '(');
+            var pm: *Param = ef.params;
+            var first: bool = true;
+            while pm != null {
+                if !first { bytebuf_append_cstr(&out, ", "); }
+                first = false;
+                emit_param_type(&out, pm.ty);
+                pm = pm.next;
+            }
+            if ef.is_variadic {
+                if !first { bytebuf_append_cstr(&out, ", "); }
+                bytebuf_append_cstr(&out, "...");
+            }
+            bytebuf_append_cstr(&out, ")\n");
+        }
+        ef = ef.next;
+    }
+    bytebuf_push(&out, '\n');
+
+    // 4. Function definitions
+    bytebuf_append(&out, g.out_fns.data, g.out_fns.len);
+
+    // 5. Intrinsics
+    var ii: u64 = 0;
+    while ii < g.intr_count {
+        bb_sv(&out, g.intrs[ii].decl);
+        bytebuf_push(&out, '\n');
+        ii += 1;
+    }
+
+    // 6. Attributes & faithful loop metadata
+    bytebuf_append_cstr(&out, "attributes #0 = { \"approx-func-fp-math\"=\"true\" \"no-infs-fp-math\"=\"true\" \"no-nans-fp-math\"=\"true\" \"no-signed-zeros-fp-math\"=\"true\" \"reciprocal-estimates\"=\"all:1\" }\n");
+    bytebuf_append_cstr(&out, "!0 = !{i32 1}\n");
+    bytebuf_append_cstr(&out, "!1 = distinct !{!1, !2, !3}\n");
+    bytebuf_append_cstr(&out, "!2 = !{!\"llvm.loop.vectorize.enable\", i1 false}\n");
+    bytebuf_append_cstr(&out, "!3 = !{!\"llvm.loop.unroll.disable\"}\n");
+
+    // Clean up temporary buffers
+    bytebuf_destroy(&g.out_fns);
+    bytebuf_destroy(&g.fn_allocas);
+    bytebuf_destroy(&g.fn_body);
+    if g.locals != null { free_bytes(cast(g.locals, *u8)); }
+    if g.strs != null { free_bytes(cast(g.strs, *u8)); }
+    if g.intrs != null { free_bytes(cast(g.intrs, *u8)); }
+    return out;
+}

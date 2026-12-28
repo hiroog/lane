@@ -1,0 +1,462 @@
+// lanec/tokens.lane — Self-Hosted Lane Lexer & Zero-Copy String Views
+import "std/mem.lane";
+
+extern "C" fn strtod(s: *const u8, endptr: *u8) -> f64;
+extern "C" fn printf(fmt: *const u8, ...) -> i32;
+extern "C" fn exit(code: i32) -> void;
+
+struct StrView {
+    ptr: *const u8,
+    len: u64,
+}
+
+fn sv_make(ptr: *const u8, len: u64) -> StrView {
+    return StrView { ptr: ptr, len: len };
+}
+
+fn sv_from_cstr(s: *const u8) -> StrView {
+    return StrView { ptr: s, len: cstr_len(s) };
+}
+
+fn sv_eq(a: StrView, b: StrView) -> bool {
+    if a.len != b.len { return false; }
+    return mem_eq(a.ptr, b.ptr, a.len);
+}
+
+fn sv_eq_cstr(a: StrView, s: *const u8) -> bool {
+    let n: u64 = cstr_len(s);
+    if a.len != n { return false; }
+    return mem_eq(a.ptr, s, n);
+}
+
+fn sv_starts_with(a: StrView, prefix: *const u8) -> bool {
+    let n: u64 = cstr_len(prefix);
+    if a.len < n { return false; }
+    return mem_eq(a.ptr, prefix, n);
+}
+
+fn sv_to_cstr(a: StrView, arena: *Arena) -> *u8 {
+    let buf: *u8 = arena_alloc(arena, a.len + 1, 1);
+    if a.len > 0 { mem_copy(buf, a.ptr, a.len); }
+    buf[a.len] = '\0';
+    return buf;
+}
+
+enum TokKind: u16 {
+    Eof = 0,
+    Ident,
+    IntLit,
+    FloatLit,
+    StrLit,
+    // Keywords
+    KwFn,
+    KwExtern,
+    KwImport,
+    KwStruct,
+    KwUnion,
+    KwEnum,
+    KwAlign,
+    KwLet,
+    KwVar,
+    KwConst,
+    KwAlias,
+    KwIf,
+    KwElse,
+    KwSwitch,
+    KwCase,
+    KwDefault,
+    KwLoop,
+    KwWhile,
+    KwBreak,
+    KwContinue,
+    KwReturn,
+    KwMusttail,
+    KwTrue,
+    KwFalse,
+    KwNull,
+    // Punctuation
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    Comma,
+    Colon,
+    Semi,
+    Dot,
+    At,
+    Ellipsis,
+    Arrow,
+    // Operators
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Amp,
+    Pipe,
+    Caret,
+    Tilde,
+    Bang,
+    Assign,
+    Lt,
+    Gt,
+    Eq,
+    Ne,
+    Le,
+    Ge,
+    AndAnd,
+    OrOr,
+    Shl,
+    Shr,
+    // Compound assign
+    PlusAssign,
+    MinusAssign,
+    StarAssign,
+    SlashAssign,
+    PercentAssign,
+    AmpAssign,
+    PipeAssign,
+    CaretAssign,
+    ShlAssign,
+    ShrAssign,
+}
+
+struct Token {
+    kind: TokKind,
+    text: StrView,
+    int_val: i64,
+    float_val: f64,
+    line: u32,
+    col: u32,
+}
+
+fn is_alpha(c: u8) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+fn is_digit(c: u8) -> bool {
+    return c >= '0' && c <= '9';
+}
+
+fn is_hex(c: u8) -> bool {
+    return is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+fn hex_val(c: u8) -> i64 {
+    if c >= '0' && c <= '9' { return cast(c - '0', i64); }
+    if c >= 'a' && c <= 'f' { return cast(c - 'a', i64) + 10; }
+    return cast(c - 'A', i64) + 10;
+}
+
+fn classify_keyword(sv: StrView) -> TokKind {
+    if sv_eq_cstr(sv, "fn") { return TokKind.KwFn; }
+    if sv_eq_cstr(sv, "extern") { return TokKind.KwExtern; }
+    if sv_eq_cstr(sv, "import") { return TokKind.KwImport; }
+    if sv_eq_cstr(sv, "struct") { return TokKind.KwStruct; }
+    if sv_eq_cstr(sv, "union") { return TokKind.KwUnion; }
+    if sv_eq_cstr(sv, "enum") { return TokKind.KwEnum; }
+    if sv_eq_cstr(sv, "align") { return TokKind.KwAlign; }
+    if sv_eq_cstr(sv, "let") { return TokKind.KwLet; }
+    if sv_eq_cstr(sv, "var") { return TokKind.KwVar; }
+    if sv_eq_cstr(sv, "const") { return TokKind.KwConst; }
+    if sv_eq_cstr(sv, "alias") { return TokKind.KwAlias; }
+    if sv_eq_cstr(sv, "if") { return TokKind.KwIf; }
+    if sv_eq_cstr(sv, "else") { return TokKind.KwElse; }
+    if sv_eq_cstr(sv, "switch") { return TokKind.KwSwitch; }
+    if sv_eq_cstr(sv, "case") { return TokKind.KwCase; }
+    if sv_eq_cstr(sv, "default") { return TokKind.KwDefault; }
+    if sv_eq_cstr(sv, "loop") { return TokKind.KwLoop; }
+    if sv_eq_cstr(sv, "while") { return TokKind.KwWhile; }
+    if sv_eq_cstr(sv, "break") { return TokKind.KwBreak; }
+    if sv_eq_cstr(sv, "continue") { return TokKind.KwContinue; }
+    if sv_eq_cstr(sv, "return") { return TokKind.KwReturn; }
+    if sv_eq_cstr(sv, "musttail") { return TokKind.KwMusttail; }
+    if sv_eq_cstr(sv, "true") { return TokKind.KwTrue; }
+    if sv_eq_cstr(sv, "false") { return TokKind.KwFalse; }
+    if sv_eq_cstr(sv, "null") { return TokKind.KwNull; }
+    return TokKind.Ident;
+}
+
+fn lex_error(file: *const u8, line: u32, col: u32, msg: *const u8) -> void {
+    printf("lanec lex error (%s:%u:%u): %s\n", file, line, col, msg);
+    exit(1);
+}
+
+struct TokList {
+    items: *Token,
+    len: u64,
+    cap: u64,
+}
+
+fn toklist_push(tl: *TokList, tok: Token) -> void {
+    if tl.len >= tl.cap {
+        let new_cap: u64 = max(tl.cap * 2, 256);
+        tl.items = cast(realloc_bytes(cast(tl.items, *u8), new_cap * sizeof(Token)), *Token);
+        tl.cap = new_cap;
+    }
+    tl.items[tl.len] = tok;
+    tl.len += 1;
+}
+
+fn lex_source(src: *const u8, n: u64, file: *const u8, arena: *Arena) -> TokList {
+    var tl: TokList = TokList {
+        items: cast(alloc_bytes(512 * sizeof(Token)), *Token),
+        len: 0,
+        cap: 512,
+    };
+    var i: u64 = 0;
+    var line: u32 = 1;
+    var col: u32 = 1;
+
+    while i < n {
+        let c: u8 = src[i];
+        // Whitespace
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            if c == '\n' { line += 1; col = 1; } else { col += 1; }
+            i += 1;
+            continue;
+        }
+        // Line comment
+        if c == '/' && i + 1 < n && src[i + 1] == '/' {
+            while i < n && src[i] != '\n' { i += 1; col += 1; }
+            continue;
+        }
+        // Block comment
+        if c == '/' && i + 1 < n && src[i + 1] == '*' {
+            i += 2; col += 2;
+            while i + 1 < n && !(src[i] == '*' && src[i + 1] == '/') {
+                if src[i] == '\n' { line += 1; col = 1; } else { col += 1; }
+                i += 1;
+            }
+            if i + 1 >= n { lex_error(file, line, col, "unterminated block comment"); }
+            i += 2; col += 2;
+            continue;
+        }
+
+        let sl: u32 = line;
+        let sc: u32 = col;
+
+        // Char literal -> IntLit (0..255)
+        if c == '\'' {
+            i += 1; col += 1;
+            if i >= n { lex_error(file, sl, sc, "unterminated char literal"); }
+            var val: u8 = src[i];
+            i += 1; col += 1;
+            if val == '\\' {
+                if i >= n { lex_error(file, sl, sc, "unterminated char escape"); }
+                let esc: u8 = src[i];
+                i += 1; col += 1;
+                switch esc {
+                    case 'n': { val = '\n'; }
+                    case 't': { val = '\t'; }
+                    case 'r': { val = '\r'; }
+                    case '\\': { val = '\\'; }
+                    case '\'': { val = '\''; }
+                    case '"': { val = '"'; }
+                    case '0': { val = '\0'; }
+                    default: { lex_error(file, sl, sc, "unknown char escape"); }
+                }
+            }
+            if i >= n || src[i] != '\'' { lex_error(file, sl, sc, "expected closing quote in char literal"); }
+            i += 1; col += 1;
+            toklist_push(&tl, Token { kind: TokKind.IntLit, text: sv_make(ptr_add(src, i), 0), int_val: cast(val, i64), float_val: 0.0, line: sl, col: sc });
+            continue;
+        }
+
+        // String literal (unescaped into Arena)
+        if c == '"' {
+            i += 1; col += 1;
+            var sbuf: ByteBuf = bytebuf_create(64);
+            while i < n && src[i] != '"' {
+                let ch: u8 = src[i];
+                i += 1; col += 1;
+                if ch == '\\' {
+                    if i >= n { lex_error(file, sl, sc, "unterminated string escape"); }
+                    let esc: u8 = src[i];
+                    i += 1; col += 1;
+                    switch esc {
+                        case 'n': { bytebuf_push(&sbuf, '\n'); }
+                        case 't': { bytebuf_push(&sbuf, '\t'); }
+                        case 'r': { bytebuf_push(&sbuf, '\r'); }
+                        case '\\': { bytebuf_push(&sbuf, '\\'); }
+                        case '"': { bytebuf_push(&sbuf, '"'); }
+                        case '0': { bytebuf_push(&sbuf, '\0'); }
+                        default: { lex_error(file, sl, sc, "unknown string escape"); }
+                    }
+                } else {
+                    if ch == '\n' { line += 1; col = 1; }
+                    bytebuf_push(&sbuf, ch);
+                }
+            }
+            if i >= n { lex_error(file, sl, sc, "unterminated string literal"); }
+            i += 1; col += 1;
+            let dst: *u8 = arena_alloc(arena, sbuf.len + 1, 1);
+            if sbuf.len > 0 { mem_copy(dst, sbuf.data, sbuf.len); }
+            dst[sbuf.len] = '\0';
+            let slen: u64 = sbuf.len;
+            bytebuf_destroy(&sbuf);
+            toklist_push(&tl, Token { kind: TokKind.StrLit, text: sv_make(dst, slen), int_val: 0, float_val: 0.0, line: sl, col: sc });
+            continue;
+        }
+
+        // Numbers (hex, bin, int, float)
+        if is_digit(c) {
+            let start_i: u64 = i;
+            if c == '0' && i + 1 < n && (src[i + 1] == 'x' || src[i + 1] == 'X') {
+                i += 2; col += 2;
+                var val: u64 = 0;
+                while i < n && (is_hex(src[i]) || src[i] == '_') {
+                    if src[i] != '_' { val = (val << 4) | cast(hex_val(src[i]), u64); }
+                    i += 1; col += 1;
+                }
+                toklist_push(&tl, Token { kind: TokKind.IntLit, text: sv_make(ptr_add(src, start_i), i - start_i), int_val: cast(val, i64), float_val: 0.0, line: sl, col: sc });
+                continue;
+            }
+            if c == '0' && i + 1 < n && (src[i + 1] == 'b' || src[i + 1] == 'B') {
+                i += 2; col += 2;
+                var val: u64 = 0;
+                while i < n && (src[i] == '0' || src[i] == '1' || src[i] == '_') {
+                    if src[i] != '_' { val = (val << 1) | cast(src[i] - '0', u64); }
+                    i += 1; col += 1;
+                }
+                toklist_push(&tl, Token { kind: TokKind.IntLit, text: sv_make(ptr_add(src, start_i), i - start_i), int_val: cast(val, i64), float_val: 0.0, line: sl, col: sc });
+                continue;
+            }
+            var nbuf: [u8; 64];
+            var nb_len: u64 = 0;
+            var is_flt: bool = false;
+            var iv: u64 = 0;
+            while i < n && (is_digit(src[i]) || src[i] == '_') {
+                if src[i] != '_' {
+                    iv = iv * 10 + cast(src[i] - '0', u64);
+                    if nb_len < 63 { nbuf[nb_len] = src[i]; nb_len += 1; }
+                }
+                i += 1; col += 1;
+            }
+            if i + 1 < n && src[i] == '.' && is_digit(src[i + 1]) {
+                is_flt = true;
+                if nb_len < 63 { nbuf[nb_len] = '.'; nb_len += 1; }
+                i += 1; col += 1;
+                while i < n && (is_digit(src[i]) || src[i] == '_') {
+                    if src[i] != '_' && nb_len < 63 { nbuf[nb_len] = src[i]; nb_len += 1; }
+                    i += 1; col += 1;
+                }
+            }
+            if i < n && (src[i] == 'e' || src[i] == 'E') {
+                is_flt = true;
+                if nb_len < 63 { nbuf[nb_len] = src[i]; nb_len += 1; }
+                i += 1; col += 1;
+                if i < n && (src[i] == '+' || src[i] == '-') {
+                    if nb_len < 63 { nbuf[nb_len] = src[i]; nb_len += 1; }
+                    i += 1; col += 1;
+                }
+                while i < n && is_digit(src[i]) {
+                    if nb_len < 63 { nbuf[nb_len] = src[i]; nb_len += 1; }
+                    i += 1; col += 1;
+                }
+            }
+            nbuf[nb_len] = '\0';
+            if is_flt {
+                let fv: f64 = strtod(&nbuf[0], null);
+                toklist_push(&tl, Token { kind: TokKind.FloatLit, text: sv_make(ptr_add(src, start_i), i - start_i), int_val: 0, float_val: fv, line: sl, col: sc });
+            } else {
+                toklist_push(&tl, Token { kind: TokKind.IntLit, text: sv_make(ptr_add(src, start_i), i - start_i), int_val: cast(iv, i64), float_val: 0.0, line: sl, col: sc });
+            }
+            continue;
+        }
+
+        // Identifiers / Keywords
+        if is_alpha(c) {
+            let start_i: u64 = i;
+            while i < n && (is_alpha(src[i]) || is_digit(src[i])) {
+                i += 1; col += 1;
+            }
+            let sv: StrView = sv_make(ptr_add(src, start_i), i - start_i);
+            let kw: TokKind = classify_keyword(sv);
+            toklist_push(&tl, Token { kind: kw, text: sv, int_val: 0, float_val: 0.0, line: sl, col: sc });
+            continue;
+        }
+
+        // 3-char operators
+        if i + 2 < n {
+            let c1: u8 = src[i + 1];
+            let c2: u8 = src[i + 2];
+            if c == '.' && c1 == '.' && c2 == '.' {
+                toklist_push(&tl, Token { kind: TokKind.Ellipsis, text: sv_make(ptr_add(src, i), 3), int_val: 0, float_val: 0.0, line: sl, col: sc });
+                i += 3; col += 3; continue;
+            }
+            if c == '<' && c1 == '<' && c2 == '=' {
+                toklist_push(&tl, Token { kind: TokKind.ShlAssign, text: sv_make(ptr_add(src, i), 3), int_val: 0, float_val: 0.0, line: sl, col: sc });
+                i += 3; col += 3; continue;
+            }
+            if c == '>' && c1 == '>' && c2 == '=' {
+                toklist_push(&tl, Token { kind: TokKind.ShrAssign, text: sv_make(ptr_add(src, i), 3), int_val: 0, float_val: 0.0, line: sl, col: sc });
+                i += 3; col += 3; continue;
+            }
+        }
+
+        // 2-char operators
+        if i + 1 < n {
+            let c1: u8 = src[i + 1];
+            var k2: TokKind = TokKind.Eof;
+            if c == '-' && c1 == '>' { k2 = TokKind.Arrow; }
+            else if c == '=' && c1 == '=' { k2 = TokKind.Eq; }
+            else if c == '!' && c1 == '=' { k2 = TokKind.Ne; }
+            else if c == '<' && c1 == '=' { k2 = TokKind.Le; }
+            else if c == '>' && c1 == '=' { k2 = TokKind.Ge; }
+            else if c == '&' && c1 == '&' { k2 = TokKind.AndAnd; }
+            else if c == '|' && c1 == '|' { k2 = TokKind.OrOr; }
+            else if c == '<' && c1 == '<' { k2 = TokKind.Shl; }
+            else if c == '>' && c1 == '>' { k2 = TokKind.Shr; }
+            else if c == '+' && c1 == '=' { k2 = TokKind.PlusAssign; }
+            else if c == '-' && c1 == '=' { k2 = TokKind.MinusAssign; }
+            else if c == '*' && c1 == '=' { k2 = TokKind.StarAssign; }
+            else if c == '/' && c1 == '=' { k2 = TokKind.SlashAssign; }
+            else if c == '%' && c1 == '=' { k2 = TokKind.PercentAssign; }
+            else if c == '&' && c1 == '=' { k2 = TokKind.AmpAssign; }
+            else if c == '|' && c1 == '=' { k2 = TokKind.PipeAssign; }
+            else if c == '^' && c1 == '=' { k2 = TokKind.CaretAssign; }
+            if k2 != TokKind.Eof {
+                toklist_push(&tl, Token { kind: k2, text: sv_make(ptr_add(src, i), 2), int_val: 0, float_val: 0.0, line: sl, col: sc });
+                i += 2; col += 2; continue;
+            }
+        }
+
+        // 1-char tokens
+        var k1: TokKind = TokKind.Eof;
+        switch c {
+            case '(': { k1 = TokKind.LParen; }
+            case ')': { k1 = TokKind.RParen; }
+            case '{': { k1 = TokKind.LBrace; }
+            case '}': { k1 = TokKind.RBrace; }
+            case '[': { k1 = TokKind.LBracket; }
+            case ']': { k1 = TokKind.RBracket; }
+            case ',': { k1 = TokKind.Comma; }
+            case ':': { k1 = TokKind.Colon; }
+            case ';': { k1 = TokKind.Semi; }
+            case '.': { k1 = TokKind.Dot; }
+            case '@': { k1 = TokKind.At; }
+            case '+': { k1 = TokKind.Plus; }
+            case '-': { k1 = TokKind.Minus; }
+            case '*': { k1 = TokKind.Star; }
+            case '/': { k1 = TokKind.Slash; }
+            case '%': { k1 = TokKind.Percent; }
+            case '&': { k1 = TokKind.Amp; }
+            case '|': { k1 = TokKind.Pipe; }
+            case '^': { k1 = TokKind.Caret; }
+            case '~': { k1 = TokKind.Tilde; }
+            case '!': { k1 = TokKind.Bang; }
+            case '=': { k1 = TokKind.Assign; }
+            case '<': { k1 = TokKind.Lt; }
+            case '>': { k1 = TokKind.Gt; }
+            default: { lex_error(file, sl, sc, "unexpected character"); }
+        }
+        toklist_push(&tl, Token { kind: k1, text: sv_make(ptr_add(src, i), 1), int_val: 0, float_val: 0.0, line: sl, col: sc });
+        i += 1; col += 1;
+    }
+
+    toklist_push(&tl, Token { kind: TokKind.Eof, text: sv_make(src, 0), int_val: 0, float_val: 0.0, line: line, col: col });
+    return tl;
+}

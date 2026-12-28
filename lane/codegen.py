@@ -367,7 +367,7 @@ class CodeGen:
                 for a in expr.args:
                     walk_expr(a, fset, cset)
             elif isinstance(expr, IndirectCallExpr):
-                walk_expr(expr.callee, fset, cset)
+                walk_expr(expr.callee_expr, fset, cset)
                 for a in expr.args:
                     walk_expr(a, fset, cset)
             elif isinstance(expr, BinaryExpr):
@@ -410,11 +410,9 @@ class CodeGen:
                 walk_expr(stmt.cond, fset, cset)
                 walk_stmt(stmt.body, fset, cset)
             elif isinstance(stmt, SwitchStmt):
-                walk_expr(stmt.expr, fset, cset)
+                walk_expr(stmt.scrutinee, fset, cset)
                 for case in stmt.cases:
                     walk_stmt(case.body, fset, cset)
-                if stmt.default_body is not None:
-                    walk_stmt(stmt.default_body, fset, cset)
             elif isinstance(stmt, ReturnStmt):
                 walk_expr(stmt.value, fset, cset)
 

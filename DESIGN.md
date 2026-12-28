@@ -172,9 +172,10 @@ fn integrate_x(
   - 512bit AVX-512 型（`f32x16`, `f64x8`, `i32x16`, `u32x16`, `u8x64`, `mask64`）を追加し、`--march=znver4` で `%zmm` + `%k` ハードウェアマスク命令生成を確認。
   - `clang -dumpmachine` による自動ターゲットトリプル検出・`--target` 指定・Windows ネイティブ対応（`bin/lane.cmd`, MSVC リンク分岐, `--check-alias` の `puts` 対応）を追加。
 
-### 今後の検討メモ（v0.5 以降）
-- `union`
-- 浮動小数点最適化の明示制御（strict IEEE-754 vs `@fastmath`）
-- マルチターゲット出力の実証（ARM64 NEON / WebAssembly SIMD128）
-- AI自律最適化エージェント（ベンチマーク＋`--report=json` の自動探索ループ）
-- コンパイラ本体のネイティブ化（Rust + Cranelift またはセルフホスト）
+### v0.5 〜 v1.0 達成マイルストーン
+- [x] **v0.5**: `union`・`@fastmath`・`compress_store` (`vpcompressd`)・マルチターゲット出力（ARM64 NEON / WebAssembly SIMD128）
+- [x] **v0.6**: `const`・`0b`/`null`・配列/SIMDリテラル・`while`・複合代入・`hsum`/`hmin`/`hmax`/`extract`/`insert`・1命令 `rsqrt_approx`/`rcp_approx`
+- [x] **v0.7**: リッチキャレット診断 & `--error-format=json`・間接構造体ポインタ対応 `--check-alias` v2・自然ループ単位スピル/レジスタ圧/命令ミックス解析 (`report.py` + `lane_eval.py`)
+- [x] **v0.8**: 文字リテラル・型付きゼロコスト `enum`・`@cfg(...)` ターゲット分岐・`import "std/..."` & クロスプラットフォーム標準モジュール 5 本 (`mem`, `io`, `time`, `rand`, `thread`)
+- [x] **v0.9 / v0.9.1**: `f16`/`f16x32` (AVX-512 FP16)・`bf16`/`bf16x32`/`dot_bf16` (Zen 5 `vdpbf16ps` / ARM64 `bfdot`)・`gather`/`scatter` (`vgatherdps`/`vscatterdps`)・ビット操作 5 種・`@export` & `--emit-shared` (DLL/SO)
+- [x] **v1.0（セルフホスト達成！）**: `lanec/`（100% Pure-Lane 製ネイティブコンパイラ）が自分自身全 8 ファイルを **4.72 ms**（Python 版比 **18.8倍**）でコンパイルし、Stage 1 → Stage 2 → Stage 3 の **SHA-256 ビット完全一致不動点ブートストラップ** を Windows / Linux 両方で達成！

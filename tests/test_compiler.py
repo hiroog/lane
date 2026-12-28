@@ -2147,6 +2147,99 @@ fn main() -> i32 {
             fn_a = [f for f in ra["functions"] if f["name"] == "bf16_dot4"][0]
             self.assertGreaterEqual(fn_a["codegen"]["fma_instruction_count"], 1)
 
+    def test_v10_self_hosted_lanec_stage1_stage2_stage3_fixed_point_bootstrap(self) -> None:
+        import hashlib
+        import platform as _plat
+
+        exe_ext = ".exe" if _plat.system() == "Windows" else ""
+        lanec_main = ROOT / "lanec" / "main.lane"
+        std_dir = ROOT / "std"
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            lanec1 = td_path / f"lanec1{exe_ext}"
+            lanec2_ll = td_path / "lanec2.ll"
+            lanec2 = td_path / f"lanec2{exe_ext}"
+            lanec3_ll = td_path / "lanec3.ll"
+
+            # Stage 0 (Python) -> Stage 1 (native lanec1, built WITH --check-alias!)
+            p0 = self._run_lane("build", "--check-alias", str(lanec_main), "-o", str(lanec1))
+            self.assertEqual(p0.returncode, 0, msg=p0.stdout + p0.stderr)
+
+            # Stage 1 (lanec1) compiles itself -> lanec2.ll
+            p1 = subprocess.run(
+                [str(lanec1), str(lanec_main), "-o", str(lanec2_ll), "--std-dir", str(std_dir)],
+                capture_output=True,
+                text=True,
+                cwd=str(ROOT),
+            )
+            self.assertEqual(p1.returncode, 0, msg=p1.stdout + p1.stderr)
+            self.assertTrue(lanec2_ll.is_file())
+
+            # Link lanec2.ll -> native lanec2
+            ir2_text = lanec2_ll.read_text(encoding="utf-8")
+            invoke_clang(ir2_text, lanec2, mode="exe", opt="O2", march="native")
+
+            # Stage 2 (lanec2) compiles itself -> lanec3.ll
+            p2 = subprocess.run(
+                [str(lanec2), str(lanec_main), "-o", str(lanec3_ll), "--std-dir", str(std_dir)],
+                capture_output=True,
+                text=True,
+                cwd=str(ROOT),
+            )
+            self.assertEqual(p2.returncode, 0, msg=p2.stdout + p2.stderr)
+            self.assertTrue(lanec3_ll.is_file())
+
+            # Fixed-point proof: Stage 2 IR == Stage 3 IR bit-for-bit!
+            b2 = lanec2_ll.read_bytes()
+            b3 = lanec3_ll.read_bytes()
+            self.assertGreater(len(b2), 100_000)
+            self.assertEqual(
+                hashlib.sha256(b2).hexdigest(),
+                hashlib.sha256(b3).hexdigest(),
+                msg="Stage 2 and Stage 3 IR must be bit-for-bit identical!",
+            )
+
+            # Also verify Stage 2 lanec2 compiles & executes an independent user program
+            sample = td_path / "sample.lane"
+            sample.write_text(
+                """
+enum Op: u16 { Add = 1, Mul = 2 }
+struct Pair { a: i64, b: i64 }
+fn eval_op(op: Op, p: Pair) -> i64 {
+    switch op {
+        case Op.Add: { return p.a + p.b; }
+        case Op.Mul: { return p.a * p.b; }
+    }
+    return 0;
+}
+fn main() -> i32 {
+    var acc: i64 = 0;
+    var i: i64 = 1;
+    while i <= 5 {
+        acc += eval_op(Op.Mul, Pair { a: i, b: i });
+        i += 1;
+    }
+    // 1 + 4 + 9 + 16 + 25 = 55; + eval_op(Add, 10, 20) = 85
+    acc += eval_op(Op.Add, Pair { a: 10, b: 20 });
+    return select(acc == 85, 0, 1);
+}
+""",
+                encoding="utf-8",
+            )
+            sample_ll = td_path / "sample.ll"
+            sample_exe = td_path / f"sample{exe_ext}"
+            ps = subprocess.run(
+                [str(lanec2), str(sample), "-o", str(sample_ll), "--std-dir", str(std_dir)],
+                capture_output=True,
+                text=True,
+                cwd=str(ROOT),
+            )
+            self.assertEqual(ps.returncode, 0, msg=ps.stdout + ps.stderr)
+            invoke_clang(sample_ll.read_text(encoding="utf-8"), sample_exe, mode="exe", opt="O2", march="native")
+            pr = subprocess.run([str(sample_exe)], capture_output=True, text=True)
+            self.assertEqual(pr.returncode, 0, msg=pr.stdout + pr.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

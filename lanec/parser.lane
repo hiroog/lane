@@ -1,0 +1,786 @@
+// lanec/parser.lane — Self-Hosted Recursive-Descent & Pratt Parser + @cfg Target Filtering
+import "std/mem.lane";
+import "tokens.lane";
+import "ast.lane";
+
+struct Parser {
+    toks: *Token,
+    count: u64,
+    pos: u64,
+    arena: *Arena,
+    file: *const u8,
+    target: StrView,
+}
+
+fn p_cur(p: *Parser) -> Token {
+    return p.toks[p.pos];
+}
+
+fn p_peek(p: *Parser, off: u64) -> Token {
+    var idx: u64 = p.pos + off;
+    if idx >= p.count { idx = p.count - 1; }
+    return p.toks[idx];
+}
+
+fn p_adv(p: *Parser) -> Token {
+    let t: Token = p.toks[p.pos];
+    if p.pos + 1 < p.count { p.pos += 1; }
+    return t;
+}
+
+fn p_err(p: *Parser, msg: *const u8) -> void {
+    let t: Token = p_cur(p);
+    printf("lanec parse error (%s:%u:%u): %s\n", p.file, t.line, t.col, msg);
+    exit(1);
+}
+
+fn p_match(p: *Parser, k: TokKind) -> bool {
+    if p_cur(p).kind == k {
+        p_adv(p);
+        return true;
+    }
+    return false;
+}
+
+fn p_expect(p: *Parser, k: TokKind, desc: *const u8) -> Token {
+    let t: Token = p_cur(p);
+    if t.kind != k {
+        printf("lanec parse error (%s:%u:%u): expected %s (got tok %u)\n", p.file, t.line, t.col, desc, cast(t.kind, u32));
+        exit(1);
+    }
+    return p_adv(p);
+}
+
+fn sv_contains(hay: StrView, needle: *const u8) -> bool {
+    let nlen: u64 = cstr_len(needle);
+    if nlen == 0 { return true; }
+    if hay.len < nlen { return false; }
+    var i: u64 = 0;
+    while i + nlen <= hay.len {
+        if mem_eq(ptr_add(hay.ptr, i), needle, nlen) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+fn cfg_matches(pred: StrView, target: StrView) -> bool {
+    if sv_eq_cstr(pred, "windows") { return sv_contains(target, "windows"); }
+    if sv_eq_cstr(pred, "linux") { return sv_contains(target, "linux"); }
+    if sv_eq_cstr(pred, "macos") || sv_eq_cstr(pred, "darwin") {
+        return sv_contains(target, "darwin") || sv_contains(target, "apple");
+    }
+    if sv_eq_cstr(pred, "posix") {
+        return sv_contains(target, "linux") || sv_contains(target, "darwin") || sv_contains(target, "apple") || sv_contains(target, "freebsd");
+    }
+    if sv_eq_cstr(pred, "wasm") { return sv_starts_with(target, "wasm"); }
+    if sv_eq_cstr(pred, "x86_64") { return sv_starts_with(target, "x86_64") || sv_starts_with(target, "amd64"); }
+    if sv_eq_cstr(pred, "aarch64") || sv_eq_cstr(pred, "arm64") {
+        return sv_starts_with(target, "aarch64") || sv_starts_with(target, "arm64");
+    }
+    return false;
+}
+
+struct ParsedAttrs {
+    cfg_ok: bool,
+    is_fastcc: bool,
+    is_fastmath: bool,
+    is_inline_always: bool,
+    is_inline_never: bool,
+    is_hot: bool,
+    is_exported: bool,
+}
+
+fn parse_attrs(p: *Parser) -> ParsedAttrs {
+    var a: ParsedAttrs = ParsedAttrs {
+        cfg_ok: true,
+        is_fastcc: false,
+        is_fastmath: false,
+        is_inline_always: false,
+        is_inline_never: false,
+        is_hot: false,
+        is_exported: false,
+    };
+    while p_cur(p).kind == TokKind.At {
+        p_adv(p);
+        let name: Token = p_expect(p, TokKind.Ident, "attribute name");
+        var has_arg: bool = false;
+        var arg_sv: StrView = sv_make(null, 0);
+        if p_match(p, TokKind.LParen) {
+            let arg_tok: Token = p_expect(p, TokKind.Ident, "attribute argument");
+            arg_sv = arg_tok.text;
+            has_arg = true;
+            p_expect(p, TokKind.RParen, "')'");
+        }
+        if sv_eq_cstr(name.text, "cfg") {
+            if !has_arg { p_err(p, "@cfg requires predicate"); }
+            if !cfg_matches(arg_sv, p.target) { a.cfg_ok = false; }
+        } else if sv_eq_cstr(name.text, "inline") {
+            if sv_eq_cstr(arg_sv, "always") { a.is_inline_always = true; }
+            else if sv_eq_cstr(arg_sv, "never") { a.is_inline_never = true; }
+        } else if sv_eq_cstr(name.text, "hot") {
+            a.is_hot = true;
+        } else if sv_eq_cstr(name.text, "fastmath") {
+            a.is_fastmath = true;
+        } else if sv_eq_cstr(name.text, "cc") {
+            if sv_eq_cstr(arg_sv, "fast") { a.is_fastcc = true; }
+        } else if sv_eq_cstr(name.text, "export") {
+            a.is_exported = true;
+        }
+    }
+    return a;
+}
+
+// ==================== Type Parser ====================
+
+fn parse_type(p: *Parser) -> *Type {
+    let t: Token = p_cur(p);
+    if t.kind == TokKind.Star {
+        p_adv(p);
+        var is_c: bool = false;
+        var is_al: bool = false;
+        if p_match(p, TokKind.KwConst) { is_c = true; }
+        if p_match(p, TokKind.KwAlias) { is_al = true; }
+        if !is_c && p_match(p, TokKind.KwConst) { is_c = true; }
+        let elem: *Type = parse_type(p);
+        let pt: *Type = alloc_type(p.arena, TypeKind.Ptr);
+        pt.elem = elem;
+        pt.is_const = is_c;
+        pt.is_alias = is_al;
+        return pt;
+    }
+    if t.kind == TokKind.LBracket {
+        p_adv(p);
+        let elem: *Type = parse_type(p);
+        p_expect(p, TokKind.Semi, "';'");
+        let len_tok: Token = p_expect(p, TokKind.IntLit, "array length");
+        p_expect(p, TokKind.RBracket, "']'");
+        let at: *Type = alloc_type(p.arena, TypeKind.Array);
+        at.elem = elem;
+        at.array_len = cast(len_tok.int_val, u64);
+        return at;
+    }
+    if t.kind == TokKind.KwFn {
+        p_adv(p);
+        p_expect(p, TokKind.LParen, "'('");
+        var head: *TypeList = null;
+        var tail: *TypeList = null;
+        while p_cur(p).kind != TokKind.RParen && p_cur(p).kind != TokKind.Eof {
+            let pt: *Type = parse_type(p);
+            let node: *TypeList = cast(arena_alloc(p.arena, sizeof(TypeList), alignof(TypeList)), *TypeList);
+            node.ty = pt;
+            node.next = null;
+            if head == null { head = node; tail = node; }
+            else { tail.next = node; tail = node; }
+            if !p_match(p, TokKind.Comma) { break; }
+        }
+        p_expect(p, TokKind.RParen, "')'");
+        p_expect(p, TokKind.Arrow, "'->'");
+        let rty: *Type = parse_type(p);
+        let ft: *Type = alloc_type(p.arena, TypeKind.FnPtr);
+        ft.param_head = head;
+        ft.ret_type = rty;
+        return ft;
+    }
+    if t.kind == TokKind.Ident {
+        p_adv(p);
+        return make_builtin_type(p.arena, t.text);
+    }
+    p_err(p, "expected type");
+    return alloc_type(p.arena, TypeKind.Void);
+}
+
+// ==================== Expression Parser (Pratt) ====================
+
+fn op_precedence(k: TokKind) -> i32 {
+    switch k {
+        case TokKind.OrOr: { return 1; }
+        case TokKind.AndAnd: { return 2; }
+        case TokKind.Pipe: { return 3; }
+        case TokKind.Caret: { return 4; }
+        case TokKind.Amp: { return 5; }
+        case TokKind.Eq, TokKind.Ne: { return 6; }
+        case TokKind.Lt, TokKind.Le, TokKind.Gt, TokKind.Ge: { return 7; }
+        case TokKind.Shl, TokKind.Shr: { return 8; }
+        case TokKind.Plus, TokKind.Minus: { return 9; }
+        case TokKind.Star, TokKind.Slash, TokKind.Percent: { return 10; }
+        default: { return 0; }
+    }
+}
+
+fn is_type_arg_pos(callee: StrView, arg_idx: u32) -> bool {
+    if arg_idx == 0 {
+        return sv_eq_cstr(callee, "splat")
+            || sv_eq_cstr(callee, "load_aligned")
+            || sv_eq_cstr(callee, "load_unaligned")
+            || sv_eq_cstr(callee, "gather")
+            || sv_eq_cstr(callee, "sizeof")
+            || sv_eq_cstr(callee, "alignof")
+            || sv_eq_cstr(callee, "offsetof");
+    }
+    if arg_idx == 1 {
+        return sv_eq_cstr(callee, "cast") || sv_eq_cstr(callee, "bitcast");
+    }
+    return false;
+}
+
+fn parse_primary(p: *Parser, allow_struct_lit: bool) -> *Expr {
+    let t: Token = p_cur(p);
+    if t.kind == TokKind.IntLit {
+        p_adv(p);
+        let e: *Expr = alloc_expr(p.arena, ExprKind.IntLit, t.line, t.col);
+        e.int_val = t.int_val;
+        return e;
+    }
+    if t.kind == TokKind.FloatLit {
+        p_adv(p);
+        let e: *Expr = alloc_expr(p.arena, ExprKind.FloatLit, t.line, t.col);
+        e.float_val = t.float_val;
+        return e;
+    }
+    if t.kind == TokKind.KwTrue || t.kind == TokKind.KwFalse {
+        p_adv(p);
+        let e: *Expr = alloc_expr(p.arena, ExprKind.BoolLit, t.line, t.col);
+        e.bool_val = (t.kind == TokKind.KwTrue);
+        return e;
+    }
+    if t.kind == TokKind.StrLit {
+        p_adv(p);
+        let e: *Expr = alloc_expr(p.arena, ExprKind.StrLit, t.line, t.col);
+        e.text = t.text;
+        return e;
+    }
+    if t.kind == TokKind.KwNull {
+        p_adv(p);
+        return alloc_expr(p.arena, ExprKind.NullLit, t.line, t.col);
+    }
+    if t.kind == TokKind.LParen {
+        p_adv(p);
+        let inner: *Expr = parse_expr(p, 1, true);
+        p_expect(p, TokKind.RParen, "')'");
+        return inner;
+    }
+    if t.kind == TokKind.LBracket {
+        p_adv(p);
+        let e: *Expr = alloc_expr(p.arena, ExprKind.ArrayLit, t.line, t.col);
+        var head: *ExprList = null;
+        var tail: *ExprList = null;
+        var cnt: u32 = 0;
+        while p_cur(p).kind != TokKind.RBracket && p_cur(p).kind != TokKind.Eof {
+            let el: *Expr = parse_expr(p, 1, true);
+            let node: *ExprList = cast(arena_alloc(p.arena, sizeof(ExprList), alignof(ExprList)), *ExprList);
+            node.expr = el; node.field_name = sv_make(null, 0); node.next = null;
+            if head == null { head = node; tail = node; } else { tail.next = node; tail = node; }
+            cnt += 1;
+            if !p_match(p, TokKind.Comma) { break; }
+        }
+        p_expect(p, TokKind.RBracket, "']'");
+        e.args = head;
+        e.arg_count = cnt;
+        return e;
+    }
+    if t.kind == TokKind.Ident {
+        p_adv(p);
+        if p_match(p, TokKind.LParen) {
+            let e: *Expr = alloc_expr(p.arena, ExprKind.Call, t.line, t.col);
+            e.text = t.text;
+            var head: *ExprList = null;
+            var tail: *ExprList = null;
+            var idx: u32 = 0;
+            while p_cur(p).kind != TokKind.RParen && p_cur(p).kind != TokKind.Eof {
+                var arg: *Expr = null;
+                if is_type_arg_pos(t.text, idx) {
+                    let ta: *Expr = alloc_expr(p.arena, ExprKind.TypeArg, p_cur(p).line, p_cur(p).col);
+                    ta.ty_arg = parse_type(p);
+                    arg = ta;
+                } else {
+                    arg = parse_expr(p, 1, true);
+                }
+                let node: *ExprList = cast(arena_alloc(p.arena, sizeof(ExprList), alignof(ExprList)), *ExprList);
+                node.expr = arg; node.field_name = sv_make(null, 0); node.next = null;
+                if head == null { head = node; tail = node; } else { tail.next = node; tail = node; }
+                idx += 1;
+                if !p_match(p, TokKind.Comma) { break; }
+            }
+            p_expect(p, TokKind.RParen, "')'");
+            e.args = head;
+            e.arg_count = idx;
+            return e;
+        }
+        if allow_struct_lit && p_cur(p).kind == TokKind.LBrace {
+            p_adv(p);
+            let e: *Expr = alloc_expr(p.arena, ExprKind.StructLit, t.line, t.col);
+            e.text = t.text;
+            var head: *ExprList = null;
+            var tail: *ExprList = null;
+            var cnt: u32 = 0;
+            while p_cur(p).kind != TokKind.RBrace && p_cur(p).kind != TokKind.Eof {
+                let fn_tok: Token = p_expect(p, TokKind.Ident, "field name");
+                p_expect(p, TokKind.Colon, "':'");
+                let fv: *Expr = parse_expr(p, 1, true);
+                let node: *ExprList = cast(arena_alloc(p.arena, sizeof(ExprList), alignof(ExprList)), *ExprList);
+                node.expr = fv; node.field_name = fn_tok.text; node.next = null;
+                if head == null { head = node; tail = node; } else { tail.next = node; tail = node; }
+                cnt += 1;
+                if !p_match(p, TokKind.Comma) { break; }
+            }
+            p_expect(p, TokKind.RBrace, "'}'");
+            e.args = head;
+            e.arg_count = cnt;
+            return e;
+        }
+        let id: *Expr = alloc_expr(p.arena, ExprKind.Ident, t.line, t.col);
+        id.text = t.text;
+        return id;
+    }
+    p_err(p, "unexpected token in expression");
+    return alloc_expr(p.arena, ExprKind.IntLit, t.line, t.col);
+}
+
+fn parse_postfix(p: *Parser, allow_struct_lit: bool) -> *Expr {
+    var expr: *Expr = parse_primary(p, allow_struct_lit);
+    loop {
+        let t: Token = p_cur(p);
+        if t.kind == TokKind.Dot {
+            p_adv(p);
+            let fld: Token = p_expect(p, TokKind.Ident, "field name");
+            let fe: *Expr = alloc_expr(p.arena, ExprKind.Field, t.line, t.col);
+            fe.left = expr;
+            fe.text = fld.text;
+            expr = fe;
+        } else if t.kind == TokKind.LBracket {
+            p_adv(p);
+            let idx: *Expr = parse_expr(p, 1, true);
+            p_expect(p, TokKind.RBracket, "']'");
+            let ie: *Expr = alloc_expr(p.arena, ExprKind.Index, t.line, t.col);
+            ie.left = expr;
+            ie.right = idx;
+            expr = ie;
+        } else {
+            break;
+        }
+    }
+    return expr;
+}
+
+fn parse_unary(p: *Parser, allow_struct_lit: bool) -> *Expr {
+    let t: Token = p_cur(p);
+    if t.kind == TokKind.Minus || t.kind == TokKind.Bang || t.kind == TokKind.Tilde
+        || t.kind == TokKind.Star || t.kind == TokKind.Amp
+    {
+        p_adv(p);
+        let operand: *Expr = parse_unary(p, allow_struct_lit);
+        let u: *Expr = alloc_expr(p.arena, ExprKind.Unary, t.line, t.col);
+        u.op = t.kind;
+        u.left = operand;
+        return u;
+    }
+    return parse_postfix(p, allow_struct_lit);
+}
+
+fn parse_expr(p: *Parser, min_prec: i32, allow_struct_lit: bool) -> *Expr {
+    var left: *Expr = parse_unary(p, allow_struct_lit);
+    loop {
+        let t: Token = p_cur(p);
+        let prec: i32 = op_precedence(t.kind);
+        if prec < min_prec { break; }
+        p_adv(p);
+        let right: *Expr = parse_expr(p, prec + 1, allow_struct_lit);
+        let b: *Expr = alloc_expr(p.arena, ExprKind.Binary, t.line, t.col);
+        b.op = t.kind;
+        b.left = left;
+        b.right = right;
+        left = b;
+    }
+    return left;
+}
+
+// ==================== Statement Parser ====================
+
+fn parse_block(p: *Parser) -> *Stmt {
+    let lb: Token = p_expect(p, TokKind.LBrace, "'{'");
+    let blk: *Stmt = alloc_stmt(p.arena, StmtKind.Block, lb.line, lb.col);
+    var head: *Stmt = null;
+    var tail: *Stmt = null;
+    while p_cur(p).kind != TokKind.RBrace && p_cur(p).kind != TokKind.Eof {
+        let st: *Stmt = parse_stmt(p);
+        if head == null { head = st; tail = st; } else { tail.next = st; tail = st; }
+    }
+    p_expect(p, TokKind.RBrace, "'}'");
+    blk.first_stmt = head;
+    return blk;
+}
+
+fn compound_to_binop(k: TokKind) -> TokKind {
+    switch k {
+        case TokKind.PlusAssign: { return TokKind.Plus; }
+        case TokKind.MinusAssign: { return TokKind.Minus; }
+        case TokKind.StarAssign: { return TokKind.Star; }
+        case TokKind.SlashAssign: { return TokKind.Slash; }
+        case TokKind.PercentAssign: { return TokKind.Percent; }
+        case TokKind.AmpAssign: { return TokKind.Amp; }
+        case TokKind.PipeAssign: { return TokKind.Pipe; }
+        case TokKind.CaretAssign: { return TokKind.Caret; }
+        case TokKind.ShlAssign: { return TokKind.Shl; }
+        case TokKind.ShrAssign: { return TokKind.Shr; }
+        default: { return TokKind.Eof; }
+    }
+}
+
+fn skip_branch_hint(p: *Parser) -> void {
+    if p_cur(p).kind == TokKind.At {
+        p_adv(p);
+        p_expect(p, TokKind.Ident, "branch hint");
+    }
+}
+
+fn parse_if(p: *Parser) -> *Stmt {
+    let tok: Token = p_expect(p, TokKind.KwIf, "'if'");
+    skip_branch_hint(p);
+    let cond: *Expr = parse_expr(p, 1, false);
+    let then_b: *Stmt = parse_block(p);
+    var else_b: *Stmt = null;
+    if p_match(p, TokKind.KwElse) {
+        if p_cur(p).kind == TokKind.KwIf { else_b = parse_if(p); }
+        else { else_b = parse_block(p); }
+    }
+    let st: *Stmt = alloc_stmt(p.arena, StmtKind.If, tok.line, tok.col);
+    st.expr = cond;
+    st.then_stmt = then_b;
+    st.else_stmt = else_b;
+    return st;
+}
+
+fn parse_switch(p: *Parser) -> *Stmt {
+    let tok: Token = p_expect(p, TokKind.KwSwitch, "'switch'");
+    let scrut: *Expr = parse_expr(p, 1, false);
+    p_expect(p, TokKind.LBrace, "'{'");
+    var ahead: *SwitchArm = null;
+    var atail: *SwitchArm = null;
+    while p_cur(p).kind != TokKind.RBrace && p_cur(p).kind != TokKind.Eof {
+        let arm: *SwitchArm = cast(arena_alloc(p.arena, sizeof(SwitchArm), alignof(SwitchArm)), *SwitchArm);
+        mem_zero(cast(arm, *u8), sizeof(SwitchArm));
+        if p_match(p, TokKind.KwCase) {
+            var lhead: *CaseLabel = null;
+            var ltail: *CaseLabel = null;
+            loop {
+                let lbl: *CaseLabel = cast(arena_alloc(p.arena, sizeof(CaseLabel), alignof(CaseLabel)), *CaseLabel);
+                mem_zero(cast(lbl, *u8), sizeof(CaseLabel));
+                if p_cur(p).kind == TokKind.Ident {
+                    let en: Token = p_adv(p);
+                    p_expect(p, TokKind.Dot, "'.'");
+                    let vn: Token = p_expect(p, TokKind.Ident, "enum variant");
+                    lbl.is_enum = true;
+                    lbl.enum_name = en.text;
+                    lbl.var_name = vn.text;
+                } else {
+                    let neg: bool = p_match(p, TokKind.Minus);
+                    let nv: Token = p_expect(p, TokKind.IntLit, "case integer");
+                    lbl.is_enum = false;
+                    lbl.int_val = select(neg, -nv.int_val, nv.int_val);
+                }
+                if lhead == null { lhead = lbl; ltail = lbl; } else { ltail.next = lbl; ltail = lbl; }
+                if !p_match(p, TokKind.Comma) { break; }
+            }
+            p_expect(p, TokKind.Colon, "':'");
+            arm.labels = lhead;
+            arm.body = parse_block(p);
+        } else if p_match(p, TokKind.KwDefault) {
+            p_expect(p, TokKind.Colon, "':'");
+            arm.is_default = true;
+            arm.body = parse_block(p);
+        } else {
+            p_err(p, "expected 'case' or 'default' in switch");
+        }
+        if ahead == null { ahead = arm; atail = arm; } else { atail.next = arm; atail = arm; }
+    }
+    p_expect(p, TokKind.RBrace, "'}'");
+    let st: *Stmt = alloc_stmt(p.arena, StmtKind.Switch, tok.line, tok.col);
+    st.expr = scrut;
+    st.arms = ahead;
+    return st;
+}
+
+fn parse_stmt(p: *Parser) -> *Stmt {
+    let t: Token = p_cur(p);
+    if t.kind == TokKind.KwLet || t.kind == TokKind.KwVar {
+        p_adv(p);
+        let nm: Token = p_expect(p, TokKind.Ident, "variable name");
+        p_expect(p, TokKind.Colon, "':'");
+        let vty: *Type = parse_type(p);
+        var init_e: *Expr = null;
+        if p_match(p, TokKind.Assign) { init_e = parse_expr(p, 1, true); }
+        p_expect(p, TokKind.Semi, "';'");
+        let st: *Stmt = alloc_stmt(p.arena, StmtKind.VarDecl, t.line, t.col);
+        st.name = nm.text;
+        st.is_mut = (t.kind == TokKind.KwVar);
+        st.var_ty = vty;
+        st.init = init_e;
+        return st;
+    }
+    if t.kind == TokKind.KwIf { return parse_if(p); }
+    if t.kind == TokKind.KwSwitch { return parse_switch(p); }
+    if t.kind == TokKind.KwLoop {
+        p_adv(p);
+        let st: *Stmt = alloc_stmt(p.arena, StmtKind.Loop, t.line, t.col);
+        st.then_stmt = parse_block(p);
+        return st;
+    }
+    if t.kind == TokKind.KwWhile {
+        p_adv(p);
+        skip_branch_hint(p);
+        let cond: *Expr = parse_expr(p, 1, false);
+        let body: *Stmt = parse_block(p);
+        let st: *Stmt = alloc_stmt(p.arena, StmtKind.While, t.line, t.col);
+        st.expr = cond;
+        st.then_stmt = body;
+        return st;
+    }
+    if t.kind == TokKind.KwBreak {
+        p_adv(p); p_expect(p, TokKind.Semi, "';'");
+        return alloc_stmt(p.arena, StmtKind.Break, t.line, t.col);
+    }
+    if t.kind == TokKind.KwContinue {
+        p_adv(p); p_expect(p, TokKind.Semi, "';'");
+        return alloc_stmt(p.arena, StmtKind.Continue, t.line, t.col);
+    }
+    if t.kind == TokKind.KwMusttail {
+        p_adv(p);
+        p_expect(p, TokKind.KwReturn, "'return'");
+        let val: *Expr = parse_expr(p, 1, true);
+        p_expect(p, TokKind.Semi, "';'");
+        let st: *Stmt = alloc_stmt(p.arena, StmtKind.Return, t.line, t.col);
+        st.expr = val;
+        st.is_musttail = true;
+        return st;
+    }
+    if t.kind == TokKind.KwReturn {
+        p_adv(p);
+        let st: *Stmt = alloc_stmt(p.arena, StmtKind.Return, t.line, t.col);
+        if !p_match(p, TokKind.Semi) {
+            st.expr = parse_expr(p, 1, true);
+            p_expect(p, TokKind.Semi, "';'");
+        }
+        return st;
+    }
+    if t.kind == TokKind.LBrace { return parse_block(p); }
+
+    let lhs: *Expr = parse_expr(p, 1, true);
+    if p_match(p, TokKind.Assign) {
+        let rhs: *Expr = parse_expr(p, 1, true);
+        p_expect(p, TokKind.Semi, "';'");
+        let st: *Stmt = alloc_stmt(p.arena, StmtKind.Assign, t.line, t.col);
+        st.target = lhs;
+        st.expr = rhs;
+        return st;
+    }
+    let cop: TokKind = compound_to_binop(p_cur(p).kind);
+    if cop != TokKind.Eof {
+        p_adv(p);
+        let rhs: *Expr = parse_expr(p, 1, true);
+        p_expect(p, TokKind.Semi, "';'");
+        let st: *Stmt = alloc_stmt(p.arena, StmtKind.CompoundAssign, t.line, t.col);
+        st.op = cop;
+        st.target = lhs;
+        st.expr = rhs;
+        return st;
+    }
+    p_expect(p, TokKind.Semi, "';'");
+    let st: *Stmt = alloc_stmt(p.arena, StmtKind.ExprStmt, t.line, t.col);
+    st.expr = lhs;
+    return st;
+}
+
+// ==================== Top-Level Program Parser ====================
+
+fn parse_params(p: *Parser, out_variadic: *bool, out_count: *u32) -> *Param {
+    p_expect(p, TokKind.LParen, "'('");
+    var head: *Param = null;
+    var tail: *Param = null;
+    var cnt: u32 = 0;
+    *out_variadic = false;
+    while p_cur(p).kind != TokKind.RParen && p_cur(p).kind != TokKind.Eof {
+        if p_match(p, TokKind.Ellipsis) {
+            *out_variadic = true;
+            break;
+        }
+        let nm: Token = p_expect(p, TokKind.Ident, "param name");
+        p_expect(p, TokKind.Colon, "':'");
+        let pty: *Type = parse_type(p);
+        let pm: *Param = cast(arena_alloc(p.arena, sizeof(Param), alignof(Param)), *Param);
+        pm.name = nm.text; pm.ty = pty; pm.next = null;
+        if head == null { head = pm; tail = pm; } else { tail.next = pm; tail = pm; }
+        cnt += 1;
+        if !p_match(p, TokKind.Comma) { break; }
+    }
+    p_expect(p, TokKind.RParen, "')'");
+    *out_count = cnt;
+    return head;
+}
+
+fn parse_module(p: *Parser, prog: *Program) -> void {
+    while p_cur(p).kind != TokKind.Eof {
+        let attrs: ParsedAttrs = parse_attrs(p);
+        let t: Token = p_cur(p);
+        if t.kind == TokKind.KwImport {
+            p_adv(p);
+            let ptok: Token = p_expect(p, TokKind.StrLit, "import path");
+            p_expect(p, TokKind.Semi, "';'");
+            if attrs.cfg_ok {
+                let imp: *ImportNode = cast(arena_alloc(p.arena, sizeof(ImportNode), alignof(ImportNode)), *ImportNode);
+                imp.path = ptok.text; imp.next = null;
+                if prog.imports == null { prog.imports = imp; }
+                else {
+                    var cur: *ImportNode = prog.imports;
+                    while cur.next != null { cur = cur.next; }
+                    cur.next = imp;
+                }
+            }
+        } else if t.kind == TokKind.KwStruct {
+            p_adv(p);
+            var expl_al: u64 = 0;
+            if p_match(p, TokKind.KwAlign) {
+                p_expect(p, TokKind.LParen, "'('");
+                let atok: Token = p_expect(p, TokKind.IntLit, "alignment");
+                expl_al = cast(atok.int_val, u64);
+                p_expect(p, TokKind.RParen, "')'");
+            }
+            let nm: Token = p_expect(p, TokKind.Ident, "struct name");
+            p_expect(p, TokKind.LBrace, "'{'");
+            var fhead: *FieldLayout = null;
+            var ftail: *FieldLayout = null;
+            var fcnt: u32 = 0;
+            while p_cur(p).kind != TokKind.RBrace && p_cur(p).kind != TokKind.Eof {
+                let fnm: Token = p_expect(p, TokKind.Ident, "field name");
+                p_expect(p, TokKind.Colon, "':'");
+                let fty: *Type = parse_type(p);
+                let fl: *FieldLayout = cast(arena_alloc(p.arena, sizeof(FieldLayout), alignof(FieldLayout)), *FieldLayout);
+                mem_zero(cast(fl, *u8), sizeof(FieldLayout));
+                fl.name = fnm.text; fl.ty = fty;
+                if fhead == null { fhead = fl; ftail = fl; } else { ftail.next = fl; ftail = fl; }
+                fcnt += 1;
+                if !p_match(p, TokKind.Comma) { break; }
+            }
+            p_expect(p, TokKind.RBrace, "'}'");
+            if attrs.cfg_ok {
+                let sd: *StructDef = cast(arena_alloc(p.arena, sizeof(StructDef), alignof(StructDef)), *StructDef);
+                mem_zero(cast(sd, *u8), sizeof(StructDef));
+                sd.name = nm.text; sd.explicit_align = expl_al; sd.fields = fhead; sd.field_count = fcnt;
+                if prog.structs == null { prog.structs = sd; }
+                else {
+                    var cur: *StructDef = prog.structs;
+                    while cur.next != null { cur = cur.next; }
+                    cur.next = sd;
+                }
+            }
+        } else if t.kind == TokKind.KwEnum {
+            p_adv(p);
+            let nm: Token = p_expect(p, TokKind.Ident, "enum name");
+            var uty: *Type = null;
+            if p_match(p, TokKind.Colon) { uty = parse_type(p); }
+            else {
+                uty = alloc_type(p.arena, TypeKind.Int);
+                uty.bits = 32; uty.is_signed = false;
+            }
+            p_expect(p, TokKind.LBrace, "'{'");
+            var vhead: *EnumVariant = null;
+            var vtail: *EnumVariant = null;
+            while p_cur(p).kind != TokKind.RBrace && p_cur(p).kind != TokKind.Eof {
+                let vn: Token = p_expect(p, TokKind.Ident, "variant name");
+                let ev: *EnumVariant = cast(arena_alloc(p.arena, sizeof(EnumVariant), alignof(EnumVariant)), *EnumVariant);
+                mem_zero(cast(ev, *u8), sizeof(EnumVariant));
+                ev.name = vn.text;
+                if p_match(p, TokKind.Assign) {
+                    let neg: bool = p_match(p, TokKind.Minus);
+                    let nv: Token = p_expect(p, TokKind.IntLit, "variant value");
+                    ev.has_val = true;
+                    ev.value = select(neg, -nv.int_val, nv.int_val);
+                }
+                if vhead == null { vhead = ev; vtail = ev; } else { vtail.next = ev; vtail = ev; }
+                if !p_match(p, TokKind.Comma) { break; }
+            }
+            p_expect(p, TokKind.RBrace, "'}'");
+            if attrs.cfg_ok {
+                let ed: *EnumDef = cast(arena_alloc(p.arena, sizeof(EnumDef), alignof(EnumDef)), *EnumDef);
+                mem_zero(cast(ed, *u8), sizeof(EnumDef));
+                ed.name = nm.text; ed.underlying = uty; ed.variants = vhead;
+                if prog.enums == null { prog.enums = ed; }
+                else {
+                    var cur: *EnumDef = prog.enums;
+                    while cur.next != null { cur = cur.next; }
+                    cur.next = ed;
+                }
+            }
+        } else if t.kind == TokKind.KwConst {
+            p_adv(p);
+            let nm: Token = p_expect(p, TokKind.Ident, "const name");
+            p_expect(p, TokKind.Colon, "':'");
+            let cty: *Type = parse_type(p);
+            p_expect(p, TokKind.Assign, "'='");
+            let init_e: *Expr = parse_expr(p, 1, true);
+            p_expect(p, TokKind.Semi, "';'");
+            if attrs.cfg_ok {
+                let cd: *ConstDef = cast(arena_alloc(p.arena, sizeof(ConstDef), alignof(ConstDef)), *ConstDef);
+                mem_zero(cast(cd, *u8), sizeof(ConstDef));
+                cd.name = nm.text; cd.ty = cty; cd.init = init_e;
+                if prog.consts == null { prog.consts = cd; }
+                else {
+                    var cur: *ConstDef = prog.consts;
+                    while cur.next != null { cur = cur.next; }
+                    cur.next = cd;
+                }
+            }
+        } else if t.kind == TokKind.KwExtern {
+            p_adv(p);
+            p_expect(p, TokKind.StrLit, "ABI string");
+            p_expect(p, TokKind.KwFn, "'fn'");
+            let nm: Token = p_expect(p, TokKind.Ident, "extern fn name");
+            var is_var: bool = false;
+            var pcnt: u32 = 0;
+            let pms: *Param = parse_params(p, &is_var, &pcnt);
+            p_expect(p, TokKind.Arrow, "'->'");
+            let rty: *Type = parse_type(p);
+            p_expect(p, TokKind.Semi, "';'");
+            if attrs.cfg_ok {
+                let fd: *FnDef = cast(arena_alloc(p.arena, sizeof(FnDef), alignof(FnDef)), *FnDef);
+                mem_zero(cast(fd, *u8), sizeof(FnDef));
+                fd.name = nm.text; fd.params = pms; fd.param_count = pcnt;
+                fd.ret_ty = rty; fd.is_extern = true; fd.is_variadic = is_var;
+                if prog.externs == null { prog.externs = fd; }
+                else {
+                    var cur: *FnDef = prog.externs;
+                    while cur.next != null { cur = cur.next; }
+                    cur.next = fd;
+                }
+            }
+        } else if t.kind == TokKind.KwFn {
+            p_adv(p);
+            let nm: Token = p_expect(p, TokKind.Ident, "fn name");
+            var is_var: bool = false;
+            var pcnt: u32 = 0;
+            let pms: *Param = parse_params(p, &is_var, &pcnt);
+            p_expect(p, TokKind.Arrow, "'->'");
+            let rty: *Type = parse_type(p);
+            let body: *Stmt = parse_block(p);
+            if attrs.cfg_ok {
+                let fd: *FnDef = cast(arena_alloc(p.arena, sizeof(FnDef), alignof(FnDef)), *FnDef);
+                mem_zero(cast(fd, *u8), sizeof(FnDef));
+                fd.name = nm.text; fd.params = pms; fd.param_count = pcnt;
+                fd.ret_ty = rty; fd.body = body;
+                fd.is_fastcc = attrs.is_fastcc;
+                fd.is_fastmath = attrs.is_fastmath;
+                fd.is_inline_always = attrs.is_inline_always;
+                fd.is_inline_never = attrs.is_inline_never;
+                fd.is_hot = attrs.is_hot;
+                fd.is_exported = attrs.is_exported;
+                if prog.fns == null { prog.fns = fd; }
+                else {
+                    var cur: *FnDef = prog.fns;
+                    while cur.next != null { cur = cur.next; }
+                    cur.next = fd;
+                }
+            }
+        } else {
+            p_err(p, "expected top-level declaration");
+        }
+    }
+}
