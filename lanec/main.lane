@@ -157,6 +157,14 @@ fn load_file_recursive(ldr: *Loader, raw_path: StrView) -> void {
             c.next = mod_prog.structs;
         }
     }
+    if mod_prog.unions != null {
+        if ldr.prog.unions == null { ldr.prog.unions = mod_prog.unions; }
+        else {
+            var c: *UnionDef = ldr.prog.unions;
+            while c.next != null { c = c.next; }
+            c.next = mod_prog.unions;
+        }
+    }
     if mod_prog.enums != null {
         if ldr.prog.enums == null { ldr.prog.enums = mod_prog.enums; }
         else {
@@ -208,6 +216,7 @@ fn main(argc: i32, argv: **u8) -> i32 {
     var in_path: *const u8 = null;
     var out_path: *const u8 = "out.ll";
     var target_str: *const u8 = default_target_triple();
+    var march_str: *const u8 = "native";
     var std_str: *const u8 = "std";
 
     var i: i32 = 1;
@@ -219,6 +228,9 @@ fn main(argc: i32, argv: **u8) -> i32 {
         } else if cstr_eq(arg, "--target") && i + 1 < argc {
             i += 1;
             target_str = argv[i];
+        } else if cstr_eq(arg, "--march") && i + 1 < argc {
+            i += 1;
+            march_str = argv[i];
         } else if cstr_eq(arg, "--std-dir") && i + 1 < argc {
             i += 1;
             std_str = argv[i];
@@ -249,7 +261,7 @@ fn main(argc: i32, argv: **u8) -> i32 {
 
     load_file_recursive(&ldr, sv_from_cstr(in_path));
 
-    var ir: ByteBuf = generate_llvm_ir(&prog, &arena, sv_from_cstr(target_str));
+    var ir: ByteBuf = generate_llvm_ir(&prog, &arena, sv_from_cstr(target_str), sv_from_cstr(march_str));
     if !io_write_file(out_path, ir.data, ir.len) {
         printf("lanec error: failed to write '%s'\n", out_path);
         bytebuf_destroy(&ir);

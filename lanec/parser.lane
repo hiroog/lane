@@ -84,9 +84,11 @@ struct ParsedAttrs {
     cfg_ok: bool,
     is_fastcc: bool,
     is_fastmath: bool,
+    is_fastmath_approx: bool,
     is_inline_always: bool,
     is_inline_never: bool,
     is_hot: bool,
+    is_cold: bool,
     is_exported: bool,
 }
 
@@ -95,9 +97,11 @@ fn parse_attrs(p: *Parser) -> ParsedAttrs {
         cfg_ok: true,
         is_fastcc: false,
         is_fastmath: false,
+        is_fastmath_approx: false,
         is_inline_always: false,
         is_inline_never: false,
         is_hot: false,
+        is_cold: false,
         is_exported: false,
     };
     while p_cur(p).kind == TokKind.At {
@@ -119,8 +123,11 @@ fn parse_attrs(p: *Parser) -> ParsedAttrs {
             else if sv_eq_cstr(arg_sv, "never") { a.is_inline_never = true; }
         } else if sv_eq_cstr(name.text, "hot") {
             a.is_hot = true;
+        } else if sv_eq_cstr(name.text, "cold") {
+            a.is_cold = true;
         } else if sv_eq_cstr(name.text, "fastmath") {
             a.is_fastmath = true;
+            if has_arg && sv_eq_cstr(arg_sv, "approx") { a.is_fastmath_approx = true; }
         } else if sv_eq_cstr(name.text, "cc") {
             if sv_eq_cstr(arg_sv, "fast") { a.is_fastcc = true; }
         } else if sv_eq_cstr(name.text, "export") {
@@ -355,6 +362,25 @@ fn parse_postfix(p: *Parser, allow_struct_lit: bool) -> *Expr {
             ie.left = expr;
             ie.right = idx;
             expr = ie;
+        } else if t.kind == TokKind.LParen {
+            p_adv(p);
+            let ic: *Expr = alloc_expr(p.arena, ExprKind.IndirectCall, t.line, t.col);
+            ic.left = expr;
+            var head: *ExprList = null;
+            var tail: *ExprList = null;
+            var cnt: u32 = 0;
+            while p_cur(p).kind != TokKind.RParen && p_cur(p).kind != TokKind.Eof {
+                let arg: *Expr = parse_expr(p, 1, true);
+                let node: *ExprList = cast(arena_alloc(p.arena, sizeof(ExprList), alignof(ExprList)), *ExprList);
+                node.expr = arg; node.field_name = sv_make(null, 0); node.next = null;
+                if head == null { head = node; tail = node; } else { tail.next = node; tail = node; }
+                cnt += 1;
+                if !p_match(p, TokKind.Comma) { break; }
+            }
+            p_expect(p, TokKind.RParen, "')'");
+            ic.args = head;
+            ic.arg_count = cnt;
+            expr = ic;
         } else {
             break;
         }
@@ -426,16 +452,19 @@ fn compound_to_binop(k: TokKind) -> TokKind {
     }
 }
 
-fn skip_branch_hint(p: *Parser) -> void {
+fn parse_branch_hint(p: *Parser) -> i8 {
     if p_cur(p).kind == TokKind.At {
         p_adv(p);
-        p_expect(p, TokKind.Ident, "branch hint");
+        let ht: Token = p_expect(p, TokKind.Ident, "branch hint");
+        if sv_eq_cstr(ht.text, "likely") { return 1; }
+        if sv_eq_cstr(ht.text, "unlikely") { return -1; }
     }
+    return 0;
 }
 
 fn parse_if(p: *Parser) -> *Stmt {
     let tok: Token = p_expect(p, TokKind.KwIf, "'if'");
-    skip_branch_hint(p);
+    let bh: i8 = parse_branch_hint(p);
     let cond: *Expr = parse_expr(p, 1, false);
     let then_b: *Stmt = parse_block(p);
     var else_b: *Stmt = null;
@@ -444,6 +473,7 @@ fn parse_if(p: *Parser) -> *Stmt {
         else { else_b = parse_block(p); }
     }
     let st: *Stmt = alloc_stmt(p.arena, StmtKind.If, tok.line, tok.col);
+    st.branch_hint = bh;
     st.expr = cond;
     st.then_stmt = then_b;
     st.else_stmt = else_b;
@@ -527,10 +557,11 @@ fn parse_stmt(p: *Parser) -> *Stmt {
     }
     if t.kind == TokKind.KwWhile {
         p_adv(p);
-        skip_branch_hint(p);
+        let bh: i8 = parse_branch_hint(p);
         let cond: *Expr = parse_expr(p, 1, false);
         let body: *Stmt = parse_block(p);
         let st: *Stmt = alloc_stmt(p.arena, StmtKind.While, t.line, t.col);
+        st.branch_hint = bh;
         st.expr = cond;
         st.then_stmt = body;
         return st;
@@ -672,6 +703,43 @@ fn parse_module(p: *Parser, prog: *Program) -> void {
                     cur.next = sd;
                 }
             }
+        } else if t.kind == TokKind.KwUnion {
+            p_adv(p);
+            var expl_al: u64 = 0;
+            if p_match(p, TokKind.KwAlign) {
+                p_expect(p, TokKind.LParen, "'('");
+                let atok: Token = p_expect(p, TokKind.IntLit, "alignment");
+                expl_al = cast(atok.int_val, u64);
+                p_expect(p, TokKind.RParen, "')'");
+            }
+            let nm: Token = p_expect(p, TokKind.Ident, "union name");
+            p_expect(p, TokKind.LBrace, "'{'");
+            var fhead: *FieldLayout = null;
+            var ftail: *FieldLayout = null;
+            var fcnt: u32 = 0;
+            while p_cur(p).kind != TokKind.RBrace && p_cur(p).kind != TokKind.Eof {
+                let fnm: Token = p_expect(p, TokKind.Ident, "field name");
+                p_expect(p, TokKind.Colon, "':'");
+                let fty: *Type = parse_type(p);
+                let fl: *FieldLayout = cast(arena_alloc(p.arena, sizeof(FieldLayout), alignof(FieldLayout)), *FieldLayout);
+                mem_zero(cast(fl, *u8), sizeof(FieldLayout));
+                fl.name = fnm.text; fl.ty = fty;
+                if fhead == null { fhead = fl; ftail = fl; } else { ftail.next = fl; ftail = fl; }
+                fcnt += 1;
+                if !p_match(p, TokKind.Comma) { break; }
+            }
+            p_expect(p, TokKind.RBrace, "'}'");
+            if attrs.cfg_ok {
+                let ud: *UnionDef = cast(arena_alloc(p.arena, sizeof(UnionDef), alignof(UnionDef)), *UnionDef);
+                mem_zero(cast(ud, *u8), sizeof(UnionDef));
+                ud.name = nm.text; ud.explicit_align = expl_al; ud.fields = fhead; ud.field_count = fcnt;
+                if prog.unions == null { prog.unions = ud; }
+                else {
+                    var cur: *UnionDef = prog.unions;
+                    while cur.next != null { cur = cur.next; }
+                    cur.next = ud;
+                }
+            }
         } else if t.kind == TokKind.KwEnum {
             p_adv(p);
             let nm: Token = p_expect(p, TokKind.Ident, "enum name");
@@ -768,9 +836,11 @@ fn parse_module(p: *Parser, prog: *Program) -> void {
                 fd.ret_ty = rty; fd.body = body;
                 fd.is_fastcc = attrs.is_fastcc;
                 fd.is_fastmath = attrs.is_fastmath;
+                fd.is_fastmath_approx = attrs.is_fastmath_approx;
                 fd.is_inline_always = attrs.is_inline_always;
                 fd.is_inline_never = attrs.is_inline_never;
                 fd.is_hot = attrs.is_hot;
+                fd.is_cold = attrs.is_cold;
                 fd.is_exported = attrs.is_exported;
                 if prog.fns == null { prog.fns = fd; }
                 else {

@@ -2240,6 +2240,173 @@ fn main() -> i32 {
             pr = subprocess.run([str(sample_exe)], capture_output=True, text=True)
             self.assertEqual(pr.returncode, 0, msg=pr.stdout + pr.stderr)
 
+    def test_v11_lanec_stage2_compiles_simd_union_atomics_gather_bf16_and_threadpool(self) -> None:
+        """Stage 2 self-hosted lanec2 compiles & executes full v0.9.1 feature set + std/thread."""
+        import platform as _plat
+
+        exe_ext = ".exe" if _plat.system() == "Windows" else ""
+        lanec_main = ROOT / "lanec" / "main.lane"
+        std_dir = ROOT / "std"
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            lanec1 = td_path / f"lanec1{exe_ext}"
+            lanec2_ll = td_path / "lanec2.ll"
+            lanec2 = td_path / f"lanec2{exe_ext}"
+
+            p0 = self._run_lane("build", "--check-alias", str(lanec_main), "-o", str(lanec1))
+            self.assertEqual(p0.returncode, 0, msg=p0.stdout + p0.stderr)
+            p1 = subprocess.run(
+                [str(lanec1), str(lanec_main), "-o", str(lanec2_ll), "--std-dir", str(std_dir)],
+                capture_output=True,
+                text=True,
+                cwd=str(ROOT),
+            )
+            self.assertEqual(p1.returncode, 0, msg=p1.stdout + p1.stderr)
+            invoke_clang(lanec2_ll.read_text(encoding="utf-8"), lanec2, mode="exe", opt="O2", march="native")
+
+            full_src = td_path / "v11_full.lane"
+            full_src.write_text(
+                """
+import "std/thread.lane";
+
+const LUT: [f32; 4] = [1.0, 2.0, 3.0, 4.0];
+const SCALE4: f32x4 = [2.0, 2.0, 2.0, 2.0];
+
+union Bits32 {
+    f: f32,
+    u: u32,
+}
+
+struct ParCtx {
+    counter: i64,
+}
+
+fn worker_fn(ctx: *u8, wid: u64) -> void {
+    let pc: *alias ParCtx = cast(ctx, *alias ParCtx);
+    let _old: i64 = atomic_add(&pc.counter, cast(wid + 1, i64), seq_cst);
+}
+
+@cc(fast)
+fn tail_sum(n: i64, acc: i64) -> i64 {
+    if @unlikely(n <= 0) { return acc; }
+    musttail return tail_sum(n - 1, acc + n);
+}
+
+fn add_one(x: i64) -> i64 { return x + 1; }
+
+@fastmath
+fn simd_kernel(out_sum: *f32) -> i32 {
+    // 1. const array + const vec + f32x4 fma + hsum + rsqrt_approx
+    let v0: f32x4 = load_unaligned(f32x4, &LUT[0]);
+    let v1: f32x4 = fma(v0, SCALE4, splat(f32x4, 1.0)); // [3, 5, 7, 9]
+    let s1: f32 = hsum(v1); // 24.0
+    if abs(s1 - 24.0) > 0.01 { return 10; }
+
+    let rsq: f32x4 = rsqrt_approx(splat(f32x4, 4.0)); // ~0.5
+    if abs(extract(rsq, 0) - 0.5) > 0.01 { return 11; }
+
+    // 2. f32x8 gather / scatter / compress_store / mask / bitmask
+    var tbl: [f32; 8] = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0];
+    let idx: i32x8 = [7, 5, 3, 1, 0, 2, 4, 6];
+    let active: mask8 = idx > splat(i32x8, 2); // lanes 0,1,2,6,7 -> [80,60,40,50,70]
+    if !any(active) || all(active) { return 12; }
+    if popcnt(bitmask(active)) != 5 { return 13; }
+
+    let g: f32x8 = gather(f32x8, &tbl[0], idx, active, splat(f32x8, 0.0));
+    if abs(hsum(g) - 300.0) > 0.01 { return 14; }
+
+    var comp: [f32; 8];
+    compress_store(&comp[0], g, active);
+    if abs(comp[0] - 80.0) > 0.01 || abs(comp[4] - 70.0) > 0.01 { return 15; }
+
+    var dst: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    scatter(&dst[0], idx, splat(f32x8, 9.0), active);
+    if abs(dst[7] - 9.0) > 0.01 || abs(dst[0]) > 0.01 { return 16; }
+
+    // 3. f16 + bf16 + runtime cast(f32x8, bf16x8) + dot_bf16
+    let h: f16 = cast(3.5, f16);
+    if abs(cast(h, f32) - 3.5) > 0.01 { return 17; }
+    let a_f32: f32x8 = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+    let a_bf: bf16x8 = cast(a_f32, bf16x8);
+    let b_bf: bf16x8 = [2.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+    let d4: f32x4 = dot_bf16(splat(f32x4, 0.0), a_bf, b_bf);
+    // lane0=1*2+2*1=4, lane1=3+4=7, lane2=5+6=11, lane3=7+8=15 => sum=37
+    if abs(hsum(d4) - 37.0) > 0.05 { return 18; }
+
+    *out_sum = s1 + hsum(d4);
+    return 0;
+}
+
+fn main() -> i32 {
+    // 1. SIMD + gather/scatter + compress_store + f16/bf16/dot_bf16
+    var sm: f32 = 0.0;
+    let rc: i32 = simd_kernel(&sm);
+    if rc != 0 { return rc; }
+
+    // 2. Union punning
+    var b: Bits32 = Bits32 { f: 1.0 };
+    if b.u != 0x3F800000 { return 20; }
+
+    // 3. Bit ops
+    if clz(cast(1, u32)) != 31 { return 21; }
+    if ctz(cast(16, u32)) != 4 { return 22; }
+    if bswap(cast(0x12345678, u32)) != 0x78563412 { return 23; }
+    if rotl(cast(0x80000001, u32), 1) != 3 { return 24; }
+    if rotr(cast(3, u32), 1) != 0x80000001 { return 25; }
+
+    // 4. Atomics + fence (both explicit and default ordering)
+    var av: i64 = 10;
+    let _p1: i64 = atomic_add(&av, 5, seq_cst);
+    let _p2: i64 = atomic_sub(&av, 3);
+    let _p3: bool = atomic_cas(&av, 12, 42, seq_cst);
+    if !_p3 { return 26; }
+    fence(seq_cst);
+    if atomic_load(&av, acquire) != 42 { return 26; }
+
+    // 5. musttail + indirect call
+    if tail_sum(100, 0) != 5050 { return 27; }
+    let fp: fn(i64) -> i64 = add_one;
+    if fp(41) != 42 { return 28; }
+
+    // 6. Multi-threaded std/thread ThreadPool
+    var pc: ParCtx = ParCtx { counter: 0 };
+    var pool: ThreadPool = thread_pool_create(4);
+    thread_pool_run(&pool, worker_fn, cast(&pc, *alias u8));
+    thread_pool_destroy(&pool);
+    // 1 + 2 + 3 + 4 = 10
+    if pc.counter != 10 { return 29; }
+
+    return 0;
+}
+""",
+                encoding="utf-8",
+            )
+            full_ll = td_path / "v11_full.ll"
+            full_exe = td_path / f"v11_full{exe_ext}"
+            pf = subprocess.run(
+                [str(lanec2), str(full_src), "-o", str(full_ll), "--std-dir", str(std_dir)],
+                capture_output=True,
+                text=True,
+                cwd=str(ROOT),
+            )
+            self.assertEqual(pf.returncode, 0, msg=pf.stdout + pf.stderr)
+            link_libs = ["pthread"] if _plat.system() != "Windows" else None
+            invoke_clang(full_ll.read_text(encoding="utf-8"), full_exe, mode="exe", opt="O2", march="native", link_libs=link_libs)
+            pr = subprocess.run([str(full_exe)], capture_output=True, text=True)
+            self.assertEqual(pr.returncode, 0, msg=f"exit={pr.returncode} out={pr.stdout} err={pr.stderr}")
+
+            # Also verify --march znver5 emits hardware vdpbf16ps intrinsic from Stage 2 lanec2!
+            bf_ll = td_path / "v11_znver5.ll"
+            pbf = subprocess.run(
+                [str(lanec2), str(full_src), "--march", "znver5", "-o", str(bf_ll), "--std-dir", str(std_dir)],
+                capture_output=True,
+                text=True,
+                cwd=str(ROOT),
+            )
+            self.assertEqual(pbf.returncode, 0, msg=pbf.stdout + pbf.stderr)
+            self.assertIn("@llvm.x86.avx512bf16.dpbf16ps.128", bf_ll.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
