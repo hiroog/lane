@@ -1,5 +1,10 @@
-// lanec/main.lane — Self-Hosted Lane-to-LLVM-IR Compiler (Stage 1 -> Stage 2 -> Stage 3 Bootstrap!)
-// Usage: lanec <input.lane> [-o <out.ll>] [--target <triple>] [--std-dir <dir>]
+// lanec/main.lane — Standalone Self-Hosted Lane Compiler (v1.2 — Zero Python!)
+// Modes:
+//   lanec build <file.lane> [-o out] [--emit-ir|--emit-asm|--emit-obj|--emit-shared]
+//                           [--opt O2|-O2] [--march native] [--target triple] [-l lib] [--std-dir dir]
+//   lanec run   <file.lane> [build options...] [-- prog_args...]
+//   lanec check <file.lane> [--target triple] [--march arch] [--std-dir dir]
+//   lanec <file.lane> [-o out.ll] [--target triple] [--march arch] [--std-dir dir]   (legacy IR mode)
 import "std/mem.lane";
 import "std/io.lane";
 import "std/time.lane";
@@ -7,6 +12,7 @@ import "tokens.lane";
 import "ast.lane";
 import "parser.lane";
 import "codegen.lane";
+import "driver.lane";
 
 @cfg(windows)
 fn default_target_triple() -> *const u8 {
@@ -39,7 +45,6 @@ fn normalize_path(arena: *Arena, path: StrView) -> StrView {
     while i < path.len {
         var c: u8 = path.ptr[i];
         if c == '\\' { c = '/'; }
-        // Skip redundant "./" at start
         if bb.len == 0 && c == '.' && i + 1 < path.len && (path.ptr[i + 1] == '/' || path.ptr[i + 1] == '\\') {
             i += 2;
             continue;
@@ -118,7 +123,6 @@ fn load_file_recursive(ldr: *Loader, raw_path: StrView) -> void {
         exit(1);
     }
 
-    // Copy source into arena so zero-copy StrViews live for entire compilation
     let src_copy: *u8 = arena_alloc(ldr.arena, src_len + 1, 1);
     if src_len > 0 { mem_copy(src_copy, src, src_len); }
     src_copy[src_len] = '\0';
@@ -126,7 +130,6 @@ fn load_file_recursive(ldr: *Loader, raw_path: StrView) -> void {
 
     let toks: TokList = lex_source(src_copy, src_len, cpath, ldr.arena);
 
-    // Parse into a temporary module to discover imports first, then merge
     var mod_prog: Program;
     mem_zero(cast(&mod_prog, *u8), sizeof(Program));
     var parser: Parser = Parser {
@@ -148,7 +151,6 @@ fn load_file_recursive(ldr: *Loader, raw_path: StrView) -> void {
         imp = imp.next;
     }
 
-    // Append module declarations into merged program
     if mod_prog.structs != null {
         if ldr.prog.structs == null { ldr.prog.structs = mod_prog.structs; }
         else {
@@ -207,33 +209,141 @@ fn cstr_eq(a: *const u8, b: *const u8) -> bool {
     return mem_eq(a, b, na);
 }
 
+fn auto_detect_std_dir(arena: *Arena) -> StrView {
+    if drv_path_exists("std/mem.lane") { return sv_from_cstr("std"); }
+    var edir: ByteBuf = bytebuf_create(256);
+    if drv_exe_dir(&edir) {
+        var cand1: ByteBuf = bytebuf_create(300);
+        bytebuf_append(&cand1, edir.data, edir.len);
+        bytebuf_append_cstr(&cand1, "/std/mem.lane");
+        bytebuf_push(&cand1, '\0');
+        if drv_path_exists(cand1.data) {
+            bytebuf_destroy(&cand1);
+            bytebuf_append_cstr(&edir, "/std");
+            let sv: StrView = sv_copy_bb(arena, &edir);
+            bytebuf_destroy(&edir);
+            return sv;
+        }
+        bytebuf_destroy(&cand1);
+
+        var cand2: ByteBuf = bytebuf_create(300);
+        bytebuf_append(&cand2, edir.data, edir.len);
+        bytebuf_append_cstr(&cand2, "/../std/mem.lane");
+        bytebuf_push(&cand2, '\0');
+        if drv_path_exists(cand2.data) {
+            bytebuf_destroy(&cand2);
+            bytebuf_append_cstr(&edir, "/../std");
+            let sv: StrView = sv_copy_bb(arena, &edir);
+            bytebuf_destroy(&edir);
+            return sv;
+        }
+        bytebuf_destroy(&cand2);
+    }
+    bytebuf_destroy(&edir);
+    return sv_from_cstr("std");
+}
+
+fn make_default_out_path(arena: *Arena, in_path: *const u8, mode: EmitMode, is_win: bool, is_wasm: bool) -> *u8 {
+    let sv: StrView = sv_from_cstr(in_path);
+    var stem_len: u64 = sv.len;
+    if sv_ends_with(sv, ".lane") { stem_len -= 5; }
+    var bb: ByteBuf = bytebuf_create(stem_len + 16);
+    bytebuf_append(&bb, sv.ptr, stem_len);
+    if mode == EmitMode.Ir { bytebuf_append_cstr(&bb, ".ll"); }
+    else if mode == EmitMode.Asm { bytebuf_append_cstr(&bb, ".s"); }
+    else if mode == EmitMode.Obj {
+        if is_win { bytebuf_append_cstr(&bb, ".obj"); } else { bytebuf_append_cstr(&bb, ".o"); }
+    } else if mode == EmitMode.Shared {
+        if is_win { bytebuf_append_cstr(&bb, ".dll"); }
+        else if is_wasm { bytebuf_append_cstr(&bb, ".wasm"); }
+        else { bytebuf_append_cstr(&bb, ".so"); }
+    } else {
+        if is_win { bytebuf_append_cstr(&bb, ".exe"); }
+        else if is_wasm { bytebuf_append_cstr(&bb, ".wasm"); }
+    }
+    let res: *u8 = sv_to_cstr(sv_make(bb.data, bb.len), arena);
+    bytebuf_destroy(&bb);
+    return res;
+}
+
+fn print_usage() -> void {
+    printf("lanec v1.2 — Standalone Self-Hosted Lane Compiler (Zero Python)\n");
+    printf("Usage:\n");
+    printf("  lanec build <input.lane> [-o <out>] [--emit-ir|--emit-asm|--emit-obj|--emit-shared]\n");
+    printf("                           [--opt O2|-O2] [--march native] [--target <triple>] [-l <lib>]\n");
+    printf("  lanec run   <input.lane> [build options...] [-- <program args...>]\n");
+    printf("  lanec check <input.lane> [--target <triple>] [--march <arch>] [--std-dir <dir>]\n");
+    printf("  lanec <input.lane> [-o <out.ll>] [--target <triple>] [--march <arch>] [--std-dir <dir>]\n");
+}
+
+enum CmdKind: u8 {
+    LegacyIr = 0,
+    Build = 1,
+    Run = 2,
+    Check = 3,
+}
+
 fn main(argc: i32, argv: **u8) -> i32 {
-    if argc < 2 {
-        printf("Usage: lanec <input.lane> [-o <out.ll>] [--target <triple>] [--std-dir <dir>]\n");
-        return 1;
+    if argc < 2 || cstr_eq(argv[1], "-h") || cstr_eq(argv[1], "--help") {
+        print_usage();
+        return select(argc < 2, 1, 0);
     }
 
-    var in_path: *const u8 = null;
-    var out_path: *const u8 = "out.ll";
-    var target_str: *const u8 = default_target_triple();
-    var march_str: *const u8 = "native";
-    var std_str: *const u8 = "std";
+    var cmd: CmdKind = CmdKind.LegacyIr;
+    var start_i: i32 = 1;
+    if cstr_eq(argv[1], "build") { cmd = CmdKind.Build; start_i = 2; }
+    else if cstr_eq(argv[1], "run") { cmd = CmdKind.Run; start_i = 2; }
+    else if cstr_eq(argv[1], "check") { cmd = CmdKind.Check; start_i = 2; }
 
-    var i: i32 = 1;
+    var in_path: *const u8 = null;
+    var out_path: *const u8 = null;
+    var target_str: *const u8 = default_target_triple();
+    var has_explicit_target: bool = false;
+    var march_str: *const u8 = "native";
+    var opt_str: *const u8 = "O2";
+    var std_str: *const u8 = null;
+    var clang_override: *const u8 = null;
+    var emit_mode: EmitMode = select(cmd == CmdKind.LegacyIr, EmitMode.Ir, EmitMode.Exe);
+    var quiet: bool = false;
+    var libs: [*u8; 32];
+    var lib_count: u64 = 0;
+    var prog_arg_idx: i32 = argc;
+
+    var i: i32 = start_i;
     while i < argc {
         let arg: *const u8 = argv[i];
-        if cstr_eq(arg, "-o") && i + 1 < argc {
-            i += 1;
-            out_path = argv[i];
+        if cstr_eq(arg, "--") {
+            prog_arg_idx = i + 1;
+            break;
+        } else if cstr_eq(arg, "-o") && i + 1 < argc {
+            i += 1; out_path = argv[i];
         } else if cstr_eq(arg, "--target") && i + 1 < argc {
-            i += 1;
-            target_str = argv[i];
+            i += 1; target_str = argv[i]; has_explicit_target = true;
         } else if cstr_eq(arg, "--march") && i + 1 < argc {
+            i += 1; march_str = argv[i];
+        } else if cstr_eq(arg, "--opt") && i + 1 < argc {
+            i += 1; opt_str = argv[i];
+        } else if cstr_eq(arg, "-O0") { opt_str = "O0"; }
+        else if cstr_eq(arg, "-O1") { opt_str = "O1"; }
+        else if cstr_eq(arg, "-O2") { opt_str = "O2"; }
+        else if cstr_eq(arg, "-O3") { opt_str = "O3"; }
+        else if cstr_eq(arg, "--std-dir") && i + 1 < argc {
+            i += 1; std_str = argv[i];
+        } else if cstr_eq(arg, "--clang") && i + 1 < argc {
+            i += 1; clang_override = argv[i];
+        } else if cstr_eq(arg, "--emit-ir") { emit_mode = EmitMode.Ir; }
+        else if cstr_eq(arg, "--emit-asm") { emit_mode = EmitMode.Asm; }
+        else if cstr_eq(arg, "--emit-obj") { emit_mode = EmitMode.Obj; }
+        else if cstr_eq(arg, "--emit-shared") { emit_mode = EmitMode.Shared; }
+        else if cstr_eq(arg, "-q") || cstr_eq(arg, "--quiet") { quiet = true; }
+        else if cstr_eq(arg, "-l") && i + 1 < argc {
             i += 1;
-            march_str = argv[i];
-        } else if cstr_eq(arg, "--std-dir") && i + 1 < argc {
-            i += 1;
-            std_str = argv[i];
+            if lib_count < 32 { libs[lib_count] = argv[i]; lib_count += 1; }
+        } else if cstr_len(arg) > 2 && arg[0] == '-' && arg[1] == 'l' {
+            if lib_count < 32 { libs[lib_count] = ptr_add(cast(arg, *u8), 2); lib_count += 1; }
+        } else if arg[0] == '-' {
+            printf("lanec error: unknown option '%s'\n", arg);
+            return 1;
         } else {
             in_path = arg;
         }
@@ -246,36 +356,128 @@ fn main(argc: i32, argv: **u8) -> i32 {
     }
 
     let t0: f64 = time_now_ms();
-
-    // 16 MiB linear arena for AST, strings, and source slices (O(1) bump alloc!)
     var arena: Arena = arena_create(16 * 1024 * 1024);
     var prog: Program;
     mem_zero(cast(&prog, *u8), sizeof(Program));
+
+    var eff_std: StrView = sv_from_cstr("std");
+    if std_str != null { eff_std = sv_from_cstr(std_str); }
+    else { eff_std = auto_detect_std_dir(&arena); }
 
     var ldr: Loader;
     mem_zero(cast(&ldr, *u8), sizeof(Loader));
     ldr.arena = &arena;
     ldr.prog = &prog;
     ldr.target = sv_from_cstr(target_str);
-    ldr.std_dir = sv_from_cstr(std_str);
+    ldr.std_dir = eff_std;
 
     load_file_recursive(&ldr, sv_from_cstr(in_path));
 
-    var ir: ByteBuf = generate_llvm_ir(&prog, &arena, sv_from_cstr(target_str), sv_from_cstr(march_str));
-    if !io_write_file(out_path, ir.data, ir.len) {
-        printf("lanec error: failed to write '%s'\n", out_path);
+    let eff_march: StrView = sv_from_cstr(march_str);
+    var ir: ByteBuf = generate_llvm_ir(&prog, &arena, sv_from_cstr(target_str), eff_march);
+    let fe_ms: f64 = time_now_ms() - t0;
+
+    if cmd == CmdKind.Check {
+        var fn_cnt: u64 = 0;
+        var f: *FnDef = prog.fns;
+        while f != null { fn_cnt += 1; f = f.next; }
+        if !quiet {
+            printf("lanec: OK (%llu files, %llu fns, %llu bytes IR) in %.2f ms\n", ldr.files_loaded, fn_cnt, ir.len, fe_ms);
+        }
         bytebuf_destroy(&ir);
         arena_destroy(&arena);
-        return 1;
+        return 0;
     }
 
-    let dt_ms: f64 = time_now_ms() - t0;
-    printf(
-        "lanec: compiled %llu files -> %s (%llu bytes IR) in %.2f ms\n",
-        ldr.files_loaded, out_path, ir.len, dt_ms,
-    );
+    let tgt_sv: StrView = sv_from_cstr(target_str);
+    let is_win: bool = sv_contains(tgt_sv, "windows");
+    let is_wasm: bool = sv_starts_with(tgt_sv, "wasm");
 
+    if cmd == CmdKind.LegacyIr || emit_mode == EmitMode.Ir {
+        var ir_out: *const u8 = out_path;
+        if ir_out == null {
+            if cmd == CmdKind.LegacyIr { ir_out = "out.ll"; }
+            else { ir_out = make_default_out_path(&arena, in_path, EmitMode.Ir, is_win, is_wasm); }
+        }
+        if !io_write_file(ir_out, ir.data, ir.len) {
+            printf("lanec error: failed to write '%s'\n", ir_out);
+            bytebuf_destroy(&ir); arena_destroy(&arena);
+            return 1;
+        }
+        if !quiet {
+            printf("lanec: compiled %llu files -> %s (%llu bytes IR) in %.2f ms\n", ldr.files_loaded, ir_out, ir.len, fe_ms);
+        }
+        bytebuf_destroy(&ir);
+        arena_destroy(&arena);
+        return 0;
+    }
+
+    // Write temporary LLVM IR file for clang backend
+    var tmp_base: ByteBuf = bytebuf_create(256);
+    drv_make_temp_base(&tmp_base);
+    var tmp_ir: ByteBuf = bytebuf_create(280);
+    bytebuf_append(&tmp_ir, tmp_base.data, tmp_base.len);
+    bytebuf_append_cstr(&tmp_ir, ".ll");
+    bytebuf_push(&tmp_ir, '\0');
+
+    if !io_write_file(tmp_ir.data, ir.data, ir.len) {
+        printf("lanec error: failed to write temp IR '%s'\n", tmp_ir.data);
+        bytebuf_destroy(&tmp_ir); bytebuf_destroy(&tmp_base); bytebuf_destroy(&ir); arena_destroy(&arena);
+        return 1;
+    }
+    let ir_bytes: u64 = ir.len;
     bytebuf_destroy(&ir);
+
+    var tmp_exe: ByteBuf = bytebuf_create(280);
+    var final_out: *const u8 = out_path;
+    if cmd == CmdKind.Run {
+        bytebuf_append(&tmp_exe, tmp_base.data, tmp_base.len);
+        if is_win { bytebuf_append_cstr(&tmp_exe, ".exe"); }
+        else { bytebuf_append_cstr(&tmp_exe, ".out"); }
+        bytebuf_push(&tmp_exe, '\0');
+        final_out = tmp_exe.data;
+        emit_mode = EmitMode.Exe;
+    } else if final_out == null {
+        final_out = make_default_out_path(&arena, in_path, emit_mode, is_win, is_wasm);
+    }
+
+    let t_be0: f64 = time_now_ms();
+    let clang_rc: i32 = drv_invoke_clang(
+        clang_override, tmp_ir.data, final_out, emit_mode,
+        opt_str, march_str, target_str, has_explicit_target,
+        is_win, is_wasm, &libs[0], lib_count,
+    );
+    let be_ms: f64 = time_now_ms() - t_be0;
+    drv_remove_file(tmp_ir.data);
+    bytebuf_destroy(&tmp_ir);
+    bytebuf_destroy(&tmp_base);
+
+    if clang_rc != 0 {
+        if cmd == CmdKind.Run { drv_remove_file(tmp_exe.data); }
+        bytebuf_destroy(&tmp_exe);
+        arena_destroy(&arena);
+        return clang_rc;
+    }
+
+    if cmd == CmdKind.Build {
+        if !quiet {
+            printf(
+                "lanec: built %llu files -> %s (%llu bytes IR | frontend %.2f ms, clang %.2f ms)\n",
+                ldr.files_loaded, final_out, ir_bytes, fe_ms, be_ms,
+            );
+        }
+        bytebuf_destroy(&tmp_exe);
+        arena_destroy(&arena);
+        return 0;
+    }
+
+    // cmd == CmdKind.Run: execute compiled binary with forwarded args, then clean up
+    let prog_argc: i32 = select(prog_arg_idx < argc, argc - prog_arg_idx, 0);
+    var prog_argv: **u8 = null;
+    if prog_argc > 0 { prog_argv = ptr_add(argv, cast(prog_arg_idx, u64)); }
+    let run_rc: i32 = drv_run_program(tmp_exe.data, prog_argc, prog_argv);
+    drv_remove_file(tmp_exe.data);
+    bytebuf_destroy(&tmp_exe);
     arena_destroy(&arena);
-    return 0;
+    return run_rc;
 }

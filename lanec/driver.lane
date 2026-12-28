@@ -1,0 +1,591 @@
+// lanec/driver.lane — Cross-Platform Standalone Clang Backend Driver (Windows + POSIX)
+// Enables `lanec build` / `lanec run` / `lanec check` with ZERO Python dependency!
+import "std/mem.lane";
+import "std/io.lane";
+
+// ==================== Windows Implementation ====================
+
+@cfg(windows)
+struct Win32FindData {
+    attrs: u32,
+    meta: [u32; 10],
+    name: [u8; 260],
+    alt: [u8; 16],
+}
+
+@cfg(windows)
+struct WinStartupInfoA {
+    cb: u32,
+    raw: [u8; 100],
+}
+
+@cfg(windows)
+struct WinProcessInfo {
+    h_process: *u8,
+    h_thread: *u8,
+    pid: u32,
+    tid: u32,
+}
+
+@cfg(windows)
+extern "C" fn GetFileAttributesA(path: *const u8) -> u32;
+@cfg(windows)
+extern "C" fn FindFirstFileA(pattern: *const u8, data: *Win32FindData) -> *u8;
+@cfg(windows)
+extern "C" fn FindNextFileA(handle: *u8, data: *Win32FindData) -> i32;
+@cfg(windows)
+extern "C" fn FindClose(handle: *u8) -> i32;
+@cfg(windows)
+extern "C" fn SearchPathA(
+    path: *const u8, file_name: *const u8, ext: *const u8,
+    buf_len: u32, buf: *u8, file_part: *u8,
+) -> u32;
+@cfg(windows)
+extern "C" fn CreateProcessA(
+    app_name: *const u8, cmd_line: *u8,
+    proc_attr: *u8, thread_attr: *u8,
+    inherit_handles: i32, flags: u32,
+    env: *u8, cur_dir: *const u8,
+    si: *WinStartupInfoA, pi: *WinProcessInfo,
+) -> i32;
+@cfg(windows)
+extern "C" fn WaitForSingleObject(handle: *u8, ms: u32) -> u32;
+@cfg(windows)
+extern "C" fn GetExitCodeProcess(handle: *u8, code: *u32) -> i32;
+@cfg(windows)
+extern "C" fn CloseHandle(handle: *u8) -> i32;
+@cfg(windows)
+extern "C" fn GetTempPathA(buf_len: u32, buf: *u8) -> u32;
+@cfg(windows)
+extern "C" fn GetCurrentProcessId() -> u32;
+@cfg(windows)
+extern "C" fn DeleteFileA(path: *const u8) -> i32;
+@cfg(windows)
+extern "C" fn GetModuleFileNameA(module: *u8, buf: *u8, size: u32) -> u32;
+
+@cfg(windows)
+fn drv_path_exists(path: *const u8) -> bool {
+    return GetFileAttributesA(path) != 0xFFFF_FFFF;
+}
+
+@cfg(windows)
+fn drv_is_dir(path: *const u8) -> bool {
+    let a: u32 = GetFileAttributesA(path);
+    return a != 0xFFFF_FFFF && (a & 0x10) != 0;
+}
+
+@cfg(windows)
+fn drv_remove_file(path: *const u8) -> void {
+    DeleteFileA(path);
+}
+
+@cfg(windows)
+fn drv_make_temp_base(out: *ByteBuf) -> void {
+    var tbuf: [u8; 512];
+    let n: u32 = GetTempPathA(500, &tbuf[0]);
+    if n > 0 && n < 500 {
+        bytebuf_append(out, &tbuf[0], cast(n, u64));
+        let last_c: u8 = tbuf[n - 1];
+        if last_c != '\\' && last_c != '/' { bytebuf_push(out, '\\'); }
+    }
+    bytebuf_append_cstr(out, "lanec_");
+    bytebuf_append_u64(out, cast(GetCurrentProcessId(), u64));
+}
+
+@cfg(windows)
+fn drv_exe_dir(out: *ByteBuf) -> bool {
+    var pbuf: [u8; 512];
+    let n: u32 = GetModuleFileNameA(null, &pbuf[0], 500);
+    if n == 0 || n >= 500 { return false; }
+    var last: u64 = 0;
+    var found: bool = false;
+    var i: u64 = 0;
+    while i < cast(n, u64) {
+        if pbuf[i] == '\\' || pbuf[i] == '/' { last = i; found = true; }
+        i += 1;
+    }
+    if !found { return false; }
+    bytebuf_append(out, &pbuf[0], last);
+    return true;
+}
+
+@cfg(windows)
+fn drv_cstr_cmp(a: *const u8, b: *const u8) -> i32 {
+    var i: u64 = 0;
+    loop {
+        let ca: u8 = a[i];
+        let cb: u8 = b[i];
+        if ca != cb { return select(ca < cb, -1, 1); }
+        if ca == '\0' { return 0; }
+        i += 1;
+    }
+    return 0;
+}
+
+@cfg(windows)
+fn drv_find_latest_subdir(parent: *const u8, best_out: *ByteBuf) -> bool {
+    var pat: ByteBuf = bytebuf_create(256);
+    bytebuf_append_cstr(&pat, parent);
+    bytebuf_append_cstr(&pat, "\\*");
+    bytebuf_push(&pat, '\0');
+
+    var fd: Win32FindData;
+    mem_zero(cast(&fd, *u8), sizeof(Win32FindData));
+    let h: *u8 = FindFirstFileA(pat.data, &fd);
+    bytebuf_destroy(&pat);
+    let inv_h: *u8 = cast(cast(0xFFFF_FFFF_FFFF_FFFF, u64), *u8);
+    if h == inv_h { return false; }
+
+    var has_best: bool = false;
+    var best_name: [u8; 264];
+    best_name[0] = '\0';
+
+    loop {
+        if (fd.attrs & 0x10) != 0 {
+            let is_dot: bool = (fd.name[0] == '.' && fd.name[1] == '\0');
+            let is_dotdot: bool = (fd.name[0] == '.' && fd.name[1] == '.' && fd.name[2] == '\0');
+            if !is_dot && !is_dotdot {
+                if !has_best || drv_cstr_cmp(&fd.name[0], &best_name[0]) > 0 {
+                    let nlen: u64 = cstr_len(&fd.name[0]);
+                    if nlen < 260 {
+                        mem_copy(&best_name[0], &fd.name[0], nlen + 1);
+                        has_best = true;
+                    }
+                }
+            }
+        }
+        if FindNextFileA(h, &fd) == 0 { break; }
+    }
+    FindClose(h);
+
+    if has_best {
+        bytebuf_clear(best_out);
+        bytebuf_append_cstr(best_out, parent);
+        bytebuf_push(best_out, '\\');
+        bytebuf_append_cstr(best_out, &best_name[0]);
+        bytebuf_push(best_out, '\0');
+    }
+    return has_best;
+}
+
+@cfg(windows)
+fn drv_append_quoted(cmd: *ByteBuf, arg: *const u8) -> void {
+    let n: u64 = cstr_len(arg);
+    var needs_q: bool = (n == 0);
+    var i: u64 = 0;
+    while i < n {
+        if arg[i] == ' ' || arg[i] == '\t' || arg[i] == '"' { needs_q = true; break; }
+        i += 1;
+    }
+    if !needs_q {
+        bytebuf_append(cmd, arg, n);
+        return;
+    }
+    bytebuf_push(cmd, '"');
+    i = 0;
+    while i < n {
+        if arg[i] == '"' { bytebuf_push(cmd, '\\'); }
+        bytebuf_push(cmd, arg[i]);
+        i += 1;
+    }
+    bytebuf_push(cmd, '"');
+}
+
+@cfg(windows)
+fn drv_find_clang(out: *ByteBuf) -> void {
+    var pbuf: [u8; 512];
+    let n: u32 = SearchPathA(null, "clang.exe", null, 500, &pbuf[0], null);
+    if n > 0 && n < 500 {
+        bytebuf_append(out, &pbuf[0], cast(n, u64));
+        bytebuf_push(out, '\0');
+        return;
+    }
+    if drv_path_exists("C:\\Program Files\\LLVM\\bin\\clang.exe") {
+        bytebuf_append_cstr(out, "C:\\Program Files\\LLVM\\bin\\clang.exe");
+        bytebuf_push(out, '\0');
+        return;
+    }
+    if drv_path_exists("C:\\Program Files (x86)\\LLVM\\bin\\clang.exe") {
+        bytebuf_append_cstr(out, "C:\\Program Files (x86)\\LLVM\\bin\\clang.exe");
+        bytebuf_push(out, '\0');
+        return;
+    }
+    bytebuf_append_cstr(out, "clang");
+    bytebuf_push(out, '\0');
+}
+
+@cfg(windows)
+fn drv_try_vs_root(cmd: *ByteBuf, vs_root: *const u8) -> bool {
+    if !drv_is_dir(vs_root) { return false; }
+    var year_dir: ByteBuf = bytebuf_create(256);
+    var found_msvc: bool = false;
+
+    var pat: ByteBuf = bytebuf_create(256);
+    bytebuf_append_cstr(&pat, vs_root);
+    bytebuf_append_cstr(&pat, "\\*");
+    bytebuf_push(&pat, '\0');
+
+    var fd: Win32FindData;
+    mem_zero(cast(&fd, *u8), sizeof(Win32FindData));
+    let h: *u8 = FindFirstFileA(pat.data, &fd);
+    bytebuf_destroy(&pat);
+    let inv_h: *u8 = cast(cast(0xFFFF_FFFF_FFFF_FFFF, u64), *u8);
+    if h == inv_h { bytebuf_destroy(&year_dir); return false; }
+
+    var best_lib: ByteBuf = bytebuf_create(256);
+    loop {
+        if (fd.attrs & 0x10) != 0 && fd.name[0] != '.' {
+            bytebuf_clear(&year_dir);
+            bytebuf_append_cstr(&year_dir, vs_root);
+            bytebuf_push(&year_dir, '\\');
+            bytebuf_append_cstr(&year_dir, &fd.name[0]);
+            bytebuf_push(&year_dir, '\0');
+
+            // Scan editions inside year_dir (Community, Professional, Enterprise, BuildTools, ...)
+            var epat: ByteBuf = bytebuf_create(256);
+            bytebuf_append_cstr(&epat, year_dir.data);
+            bytebuf_append_cstr(&epat, "\\*");
+            bytebuf_push(&epat, '\0');
+            var efd: Win32FindData;
+            mem_zero(cast(&efd, *u8), sizeof(Win32FindData));
+            let eh: *u8 = FindFirstFileA(epat.data, &efd);
+            bytebuf_destroy(&epat);
+            if eh != inv_h {
+                loop {
+                    if (efd.attrs & 0x10) != 0 && efd.name[0] != '.' {
+                        var msvc_base: ByteBuf = bytebuf_create(256);
+                        bytebuf_append_cstr(&msvc_base, year_dir.data);
+                        bytebuf_push(&msvc_base, '\\');
+                        bytebuf_append_cstr(&msvc_base, &efd.name[0]);
+                        bytebuf_append_cstr(&msvc_base, "\\VC\\Tools\\MSVC");
+                        bytebuf_push(&msvc_base, '\0');
+                        var mver: ByteBuf = bytebuf_create(256);
+                        if drv_find_latest_subdir(msvc_base.data, &mver) {
+                            var lib_p: ByteBuf = bytebuf_create(256);
+                            bytebuf_append_cstr(&lib_p, mver.data);
+                            bytebuf_append_cstr(&lib_p, "\\lib\\x64");
+                            bytebuf_push(&lib_p, '\0');
+                            if drv_is_dir(lib_p.data) {
+                                if !found_msvc || drv_cstr_cmp(lib_p.data, best_lib.data) > 0 {
+                                    bytebuf_clear(&best_lib);
+                                    bytebuf_append(&best_lib, lib_p.data, lib_p.len);
+                                    found_msvc = true;
+                                }
+                            }
+                            bytebuf_destroy(&lib_p);
+                        }
+                        bytebuf_destroy(&mver);
+                        bytebuf_destroy(&msvc_base);
+                    }
+                    if FindNextFileA(eh, &efd) == 0 { break; }
+                }
+                FindClose(eh);
+            }
+        }
+        if FindNextFileA(h, &fd) == 0 { break; }
+    }
+    FindClose(h);
+    bytebuf_destroy(&year_dir);
+
+    if found_msvc {
+        var flag: ByteBuf = bytebuf_create(280);
+        bytebuf_append_cstr(&flag, "-Wl,/libpath:");
+        bytebuf_append_cstr(&flag, best_lib.data);
+        bytebuf_push(&flag, '\0');
+        bytebuf_push(cmd, ' ');
+        drv_append_quoted(cmd, flag.data);
+        bytebuf_destroy(&flag);
+    }
+    bytebuf_destroy(&best_lib);
+    return found_msvc;
+}
+
+@cfg(windows)
+fn drv_append_win_msvc_libpaths(cmd: *ByteBuf) -> void {
+    if !drv_try_vs_root(cmd, "C:\\Program Files\\Microsoft Visual Studio") {
+        drv_try_vs_root(cmd, "C:\\Program Files (x86)\\Microsoft Visual Studio");
+    }
+    // Windows 10/11 Kits UCRT + UM lib\x64
+    var kit_ver: ByteBuf = bytebuf_create(256);
+    if drv_find_latest_subdir("C:\\Program Files (x86)\\Windows Kits\\10\\Lib", &kit_ver) {
+        var ucrt: ByteBuf = bytebuf_create(280);
+        bytebuf_append_cstr(&ucrt, kit_ver.data);
+        bytebuf_append_cstr(&ucrt, "\\ucrt\\x64");
+        bytebuf_push(&ucrt, '\0');
+        if drv_is_dir(ucrt.data) {
+            var fl: ByteBuf = bytebuf_create(300);
+            bytebuf_append_cstr(&fl, "-Wl,/libpath:");
+            bytebuf_append_cstr(&fl, ucrt.data);
+            bytebuf_push(&fl, '\0');
+            bytebuf_push(cmd, ' ');
+            drv_append_quoted(cmd, fl.data);
+            bytebuf_destroy(&fl);
+        }
+        bytebuf_destroy(&ucrt);
+
+        var um: ByteBuf = bytebuf_create(280);
+        bytebuf_append_cstr(&um, kit_ver.data);
+        bytebuf_append_cstr(&um, "\\um\\x64");
+        bytebuf_push(&um, '\0');
+        if drv_is_dir(um.data) {
+            var fl: ByteBuf = bytebuf_create(300);
+            bytebuf_append_cstr(&fl, "-Wl,/libpath:");
+            bytebuf_append_cstr(&fl, um.data);
+            bytebuf_push(&fl, '\0');
+            bytebuf_push(cmd, ' ');
+            drv_append_quoted(cmd, fl.data);
+            bytebuf_destroy(&fl);
+        }
+        bytebuf_destroy(&um);
+    }
+    bytebuf_destroy(&kit_ver);
+}
+
+@cfg(windows)
+fn drv_exec_cmdline(cmdline: *u8) -> i32 {
+    var si: WinStartupInfoA;
+    var pi: WinProcessInfo;
+    mem_zero(cast(&si, *u8), sizeof(WinStartupInfoA));
+    mem_zero(cast(&pi, *u8), sizeof(WinProcessInfo));
+    si.cb = cast(sizeof(WinStartupInfoA), u32);
+
+    let ok: i32 = CreateProcessA(null, cmdline, null, null, 1, 0, null, null, &si, &pi);
+    if ok == 0 {
+        printf("lanec error: failed to execute command: %s\n", cmdline);
+        return 1;
+    }
+    WaitForSingleObject(pi.h_process, 0xFFFF_FFFF);
+    var code: u32 = 1;
+    GetExitCodeProcess(pi.h_process, &code);
+    CloseHandle(pi.h_thread);
+    CloseHandle(pi.h_process);
+    return cast(code, i32);
+}
+
+@cfg(windows)
+fn drv_run_program(exe_path: *const u8, prog_argc: i32, prog_argv: **u8) -> i32 {
+    var cmd: ByteBuf = bytebuf_create(256);
+    drv_append_quoted(&cmd, exe_path);
+    var i: i32 = 0;
+    while i < prog_argc {
+        bytebuf_push(&cmd, ' ');
+        drv_append_quoted(&cmd, prog_argv[i]);
+        i += 1;
+    }
+    bytebuf_push(&cmd, '\0');
+    let rc: i32 = drv_exec_cmdline(cmd.data);
+    bytebuf_destroy(&cmd);
+    return rc;
+}
+
+// ==================== POSIX Implementation ====================
+
+@cfg(posix)
+extern "C" fn access(path: *const u8, mode: i32) -> i32;
+@cfg(posix)
+extern "C" fn unlink(path: *const u8) -> i32;
+@cfg(posix)
+extern "C" fn getpid() -> i32;
+@cfg(posix)
+extern "C" fn system(cmd: *const u8) -> i32;
+
+@cfg(posix)
+fn drv_path_exists(path: *const u8) -> bool {
+    return access(path, 0) == 0;
+}
+
+@cfg(posix)
+fn drv_remove_file(path: *const u8) -> void {
+    unlink(path);
+}
+
+@cfg(posix)
+fn drv_make_temp_base(out: *ByteBuf) -> void {
+    bytebuf_append_cstr(out, "/tmp/lanec_");
+    bytebuf_append_i64(out, cast(getpid(), i64));
+}
+
+@cfg(linux)
+extern "C" fn readlink(path: *const u8, buf: *u8, bufsiz: u64) -> i64;
+
+@cfg(linux)
+fn drv_exe_dir(out: *ByteBuf) -> bool {
+    var pbuf: [u8; 512];
+    let n: i64 = readlink("/proc/self/exe", &pbuf[0], 500);
+    if n <= 0 || n >= 500 { return false; }
+    var last: u64 = 0;
+    var found: bool = false;
+    var i: u64 = 0;
+    while i < cast(n, u64) {
+        if pbuf[i] == '/' { last = i; found = true; }
+        i += 1;
+    }
+    if !found { return false; }
+    bytebuf_append(out, &pbuf[0], last);
+    return true;
+}
+
+@cfg(macos)
+fn drv_exe_dir(out: *ByteBuf) -> bool {
+    return false;
+}
+
+@cfg(posix)
+fn drv_append_quoted(cmd: *ByteBuf, arg: *const u8) -> void {
+    let n: u64 = cstr_len(arg);
+    bytebuf_push(cmd, '\'');
+    var i: u64 = 0;
+    while i < n {
+        if arg[i] == '\'' {
+            bytebuf_append_cstr(cmd, "'\\''");
+        } else {
+            bytebuf_push(cmd, arg[i]);
+        }
+        i += 1;
+    }
+    bytebuf_push(cmd, '\'');
+}
+
+@cfg(posix)
+fn drv_find_clang(out: *ByteBuf) -> void {
+    bytebuf_append_cstr(out, "clang");
+    bytebuf_push(out, '\0');
+}
+
+@cfg(posix)
+fn drv_append_win_msvc_libpaths(cmd: *ByteBuf) -> void {
+}
+
+@cfg(posix)
+fn drv_exec_cmdline(cmdline: *u8) -> i32 {
+    let st: i32 = system(cmdline);
+    if st < 0 { return 1; }
+    // POSIX WIFEXITED / WEXITSTATUS: low 7 bits == 0 => exit code in bits 8..15
+    if (st & 0x7F) == 0 { return (st >> 8) & 0xFF; }
+    return 128 + (st & 0x7F);
+}
+
+@cfg(posix)
+fn drv_run_program(exe_path: *const u8, prog_argc: i32, prog_argv: **u8) -> i32 {
+    var cmd: ByteBuf = bytebuf_create(256);
+    drv_append_quoted(&cmd, exe_path);
+    var i: i32 = 0;
+    while i < prog_argc {
+        bytebuf_push(&cmd, ' ');
+        drv_append_quoted(&cmd, prog_argv[i]);
+        i += 1;
+    }
+    bytebuf_push(&cmd, '\0');
+    let rc: i32 = drv_exec_cmdline(cmd.data);
+    bytebuf_destroy(&cmd);
+    return rc;
+}
+
+// ==================== Shared Clang Driver Logic ====================
+
+enum EmitMode: u8 {
+    Exe = 0,
+    Ir = 1,
+    Asm = 2,
+    Obj = 3,
+    Shared = 4,
+}
+
+fn drv_invoke_clang(
+    clang_override: *const u8,
+    ir_path: *const u8,
+    out_path: *const u8,
+    mode: EmitMode,
+    opt_str: *const u8,
+    march_str: *const u8,
+    target_str: *const u8,
+    has_explicit_target: bool,
+    is_win_target: bool,
+    is_wasm_target: bool,
+    libs: **u8,
+    lib_count: u64,
+) -> i32 {
+    var cmd: ByteBuf = bytebuf_create(512);
+    var clang_bin: ByteBuf = bytebuf_create(256);
+    if clang_override != null {
+        bytebuf_append_cstr(&clang_bin, clang_override);
+        bytebuf_push(&clang_bin, '\0');
+    } else {
+        drv_find_clang(&clang_bin);
+    }
+
+    drv_append_quoted(&cmd, clang_bin.data);
+    bytebuf_destroy(&clang_bin);
+
+    bytebuf_append_cstr(&cmd, " -x ir ");
+    drv_append_quoted(&cmd, ir_path);
+    bytebuf_append_cstr(&cmd, " -");
+    bytebuf_append_cstr(&cmd, opt_str);
+    bytebuf_append_cstr(&cmd, " -Wno-override-module");
+
+    if has_explicit_target {
+        var tflag: ByteBuf = bytebuf_create(96);
+        bytebuf_append_cstr(&tflag, "--target=");
+        bytebuf_append_cstr(&tflag, target_str);
+        bytebuf_push(&tflag, '\0');
+        bytebuf_push(&cmd, ' ');
+        drv_append_quoted(&cmd, tflag.data);
+        bytebuf_destroy(&tflag);
+    }
+
+    if is_wasm_target {
+        bytebuf_append_cstr(&cmd, " -msimd128 -mrelaxed-simd");
+    } else if march_str != null && cstr_len(march_str) > 0 {
+        let is_nat: bool = (cstr_len(march_str) == 6 && mem_eq(march_str, "native", 6));
+        if !(has_explicit_target && is_nat) {
+            var mflag: ByteBuf = bytebuf_create(64);
+            bytebuf_append_cstr(&mflag, "-march=");
+            bytebuf_append_cstr(&mflag, march_str);
+            bytebuf_push(&mflag, '\0');
+            bytebuf_push(&cmd, ' ');
+            drv_append_quoted(&cmd, mflag.data);
+            bytebuf_destroy(&mflag);
+        }
+    }
+
+    if mode == EmitMode.Asm {
+        bytebuf_append_cstr(&cmd, " -S -o ");
+        drv_append_quoted(&cmd, out_path);
+    } else if mode == EmitMode.Obj {
+        bytebuf_append_cstr(&cmd, " -c -o ");
+        drv_append_quoted(&cmd, out_path);
+    } else {
+        if mode == EmitMode.Shared {
+            bytebuf_append_cstr(&cmd, " -shared");
+            if !is_win_target && !is_wasm_target {
+                bytebuf_append_cstr(&cmd, " -fPIC");
+            }
+        }
+        bytebuf_append_cstr(&cmd, " -o ");
+        drv_append_quoted(&cmd, out_path);
+
+        if is_win_target {
+            drv_append_win_msvc_libpaths(&cmd);
+            bytebuf_append_cstr(&cmd, " -llegacy_stdio_definitions");
+        } else if !is_wasm_target {
+            bytebuf_append_cstr(&cmd, " -lm -pthread");
+        }
+
+        var k: u64 = 0;
+        while k < lib_count {
+            var lflag: ByteBuf = bytebuf_create(64);
+            bytebuf_append_cstr(&lflag, "-l");
+            bytebuf_append_cstr(&lflag, libs[k]);
+            bytebuf_push(&lflag, '\0');
+            bytebuf_push(&cmd, ' ');
+            drv_append_quoted(&cmd, lflag.data);
+            bytebuf_destroy(&lflag);
+            k += 1;
+        }
+    }
+
+    bytebuf_push(&cmd, '\0');
+    let rc: i32 = drv_exec_cmdline(cmd.data);
+    bytebuf_destroy(&cmd);
+    return rc;
+}

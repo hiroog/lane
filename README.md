@@ -1,6 +1,6 @@
 # Lane
 
-**Lane** は、**「AIがコードを書いて直接最適化する」ことを前提に設計された、Cライク・CPU非依存の性能特化プログラミング言語**です（現在 **v1.1 フル機能セルフホスト達成**）。
+**Lane** は、**「AIがコードを書いて直接最適化する」ことを前提に設計された、Cライク・CPU非依存の性能特化プログラミング言語**です（現在 **v1.2 完全スタンドアロン・セルフホスト達成（Python 不要）**）。
 
 > **基本思想**: コンパイラの自動最適化よりも、今後のAIの能力向上のほうが速い。
 > コンパイラが複雑な解析や勝手な変形（自動ベクトル化・自動展開・UB前提の最適化）でAIの意図を邪魔するのではなく、**言語仕様を極限までシンプルかつ明示的にし、コンパイラは「忠実な変換器＋AI向けフィードバック器」に徹する**。
@@ -58,7 +58,7 @@
 | **100% Lane 3D N-Body 銀河衝突（16,384星・厳密 $O(N^2)$・16T Win）** | — | **2.82 ms** (**354.4 FPS**) | 物理 **2.37 ms** (**113.1 Gpairs/s**) | v0.6 `rsqrt_approx`（1命令 `vrsqrt14ps`）+ `32×2` AVX-512（換算 **2.26 TFLOP/s**）＋16T HDR Bloom & ACES |
 | **100% Lane リアルタイム・パストレーサー（1280×720 7反射 GI, 16T Win）** | — | **18.67 ms** (**53.6 FPS**, 1spp+Denoise) | 128 spp 収束 **1.92 秒** | 1-ZMM 16球交差＋NEE 面光源サンプリング＋16-wide G-Buffer エッジ保持 À-Trous デノイザ（**60.5M パス/秒**） |
 | **100% Lane リアルタイム粒子流体シミュレータ（20,480粒子・720p, 16T Win）** | — | **3.70 ms** (**270.3 FPS**) | 物理 **1.47 ms** + 描画 **2.23 ms** | O(N) 空間ハッシュ連続ソート＋2サブステップ DDR 流体物理＋表面張力＋染料混合＋720p メタボール透明液体シェーダー |
-| **100% Lane フル機能セルフホスト・コンパイラ `lanec` v1.1** | — | **2.3〜5.6 ms**（全4デモ・**14〜16x 高速化**） | 自己コンパイル **7.7 ms**（1.31MB IR） | Stage 1 → 2 → 3 **SHA-256 ビット完全一致不動点**＋Stage 2 `lanec2` が全4大 AVX-512 デモ（流体 268 FPS / 銀河 364 FPS / パストレーサ 53 FPS / BVH16 152 FPS）＋`f16`/`bf16`/`dot_bf16`/`gather`/`scatter`/`union`/`std/thread` を全ビルド達成 |
+| **100% Lane 完全スタンドアロン・コンパイラ `lanec` v1.2** | — | **2.3〜5.6 ms**（全4デモ・**14〜16x 高速化**） | 自己ビルド **7.8 ms**（1.41MB IR） | **Python 完全不要！** `lanec build / run / check`＋Win32/MSVC SDK 自動検出内蔵。Stage 2 `lanec2` 単体で自分自身と全4大 AVX-512 デモ（流体 268 FPS / 銀河 364 FPS / パストレーサ 53 FPS / BVH16 152 FPS）を直接ビルド＆実行可能 |
 
 ### 100% Lane v0.6 製 リアルタイム粒子流体シミュレータ（20,480〜32,768粒子・表面張力・染料混合・270 FPS）
 
@@ -106,9 +106,11 @@ bin\lane.cmd run examples\bvh_raytracer\realtime_win.lane -l user32 -l gdi32    
 bin\lane.cmd run examples\galaxy_sim\realtime_win.lane -l user32 -l gdi32       # 3D 銀河衝突 N-Body（16,384星・113 Gpairs/s・354 FPS）
 bin\lane.cmd run examples\pathtracer\realtime_win.lane -l user32 -l gdi32       # リアルタイム・パストレーサー（GI/色移り/集光/デノイザ・53.6 FPS）
 bin\lane.cmd run examples\fluid_sim\realtime_win.lane -l user32 -l gdi32        # リアルタイム粒子流体シミュレータ（20,480粒子・メタボール液体・270 FPS）
-bin\lane.cmd build lanec\main.lane -o lanec1.exe                                # フル機能セルフホストコンパイラ Stage 1 → Stage 2 lanec2 が流体/銀河/パストレーサ/BVH16 デモを 2.3〜5.6 ms で生成!
+bin\lane.cmd build lanec\main.lane -o lanec.exe                                # セルフホストコンパイラをビルド → 以降は Python 不要！
+.\lanec.exe build lanec\main.lane -o lanec2.exe                                # Python ゼロで自分自身を直接ネイティブビルド（フロントエンド 7.8 ms!）
+.\lanec.exe run examples\galaxy_sim\realtime_win.lane -l user32 -l gdi32 -- --bench   # Python ゼロで3D銀河衝突デモをビルド＆実行（364 FPS / 2.34 TFLOPS!）
 python tools\lane_eval.py examples\bvh_raytracer\realtime_win.lane -l user32 -l gdi32 --top 8 --max-spills bvh16_trace_shadow=0 -- --bench
-python -m unittest discover -s tests -v                                         # 全 41 テスト PASS（v1.1 フル機能 lanec2・v1.0 Stage1->2->3 不動点・v0.9 f16/bf16/gather/DLL・v0.8 std/enum・v0.7 診断/alias v2 含む）
+python -m unittest discover -s tests -v                                         # 全 42 テスト PASS（v1.2 スタンドアロン lanec・v1.1 フル機能 lanec2・v1.0 Stage1->2->3 不動点・v0.9 f16/bf16/gather/DLL・v0.8 std/enum・v0.7 診断/alias v2 含む）
 ```
 
 ```bash
@@ -158,7 +160,7 @@ fn integrate_x(px: *f32, vx: *const f32, count: u64, dt: f32) -> void {
 - [DESIGN.md](DESIGN.md) — 設計思想・決定事項・ロードマップメモ
 - [docs/LANGUAGE.md](docs/LANGUAGE.md) — **Lane v0.9 言語リファレンス**（`f16`/`f16x32`・`bf16`/`bf16x32`/`dot_bf16`・`gather`/`scatter`・`clz`/`bswap`/`bitreverse`/`rotl`/`rotr`・`@export`/`--emit-shared`・`enum`・文字リテラル・`@cfg`・`std/`・`const`・`union`・`rsqrt_approx`・`compress_store`・`@fastmath`・Atomic/Fence・リッチ診断・`--check-alias` v2・ループ単位 JSON レポート仕様）
 - `lane/` — リファレンスコンパイラ本体（Python フロントエンド → LLVM IR → `clang` ネイティブ化・x86_64 / ARM64 / Wasm 対応）
-- `lanec/` — **100% Pure-Lane 製 フル機能セルフホスト・コンパイラ（v1.1）**（`tokens.lane` / `ast.lane` / `parser.lane` / `codegen.lane` / `main.lane`、Stage 2 == Stage 3 SHA-256 ビット完全一致、全 SIMD/マスク/`f16`/`bf16`/`dot_bf16`/`gather`/`scatter`/`compress_store`/`union`/const 配列/atomic/`musttail`/`std/thread` 完全対応、全4大 AVX-512 デモを **2.3〜5.6 ms** で自己コンパイル）
+- `lanec/` — **100% Pure-Lane 製 完全スタンドアロン・セルフホスト・コンパイラ（v1.2・Python 不要）**（`tokens.lane` / `ast.lane` / `parser.lane` / `codegen.lane` / `driver.lane` / `main.lane`、内蔵 `clang` ドライバ＋MSVC/Windows SDK 自動検出により `lanec build` / `lanec run` / `lanec check` / `--emit-shared` を単体バイナリ1本で完結。Stage 2 == Stage 3 SHA-256 ビット完全一致、全4大 AVX-512 デモを **2.3〜5.6 ms** で自己ビルド）
 - `std/` — クロスプラットフォーム最小標準モジュール（`mem` [Arena/ByteBuf/Aligned64]・`io`・`time`・`rand`・`thread` [Win32/POSIX 永続マルチコア ThreadPool]）
 - `bin/lane` — CLI エントリポイント
 - `tools/lane_eval.py` — AI 最適化ループ用のクロスプラットフォーム評価ハーネス（Windows/POSIX対応・Pure-Lane & Cハーネス両対応・ベースライン差分比較・PPM/スピル回帰ガード・アセンブリ表示・JSONL実験ログ）

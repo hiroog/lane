@@ -2407,6 +2407,112 @@ fn main() -> i32 {
             self.assertEqual(pbf.returncode, 0, msg=pbf.stdout + pbf.stderr)
             self.assertIn("@llvm.x86.avx512bf16.dpbf16ps.128", bf_ll.read_text(encoding="utf-8"))
 
+    def test_v12_standalone_lanec_zero_python_build_run_check_and_shared_lib(self) -> None:
+        """Standalone lanec v1.2 drives clang directly: build self, check, --emit-shared, --emit-asm, and run -- args."""
+        import ctypes
+        import platform as _plat
+
+        is_win = _plat.system() == "Windows"
+        exe_ext = ".exe" if is_win else ""
+        dll_ext = ".dll" if is_win else ".so"
+        lanec_main = ROOT / "lanec" / "main.lane"
+        std_dir = ROOT / "std"
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            lanec1 = td_path / f"lanec1{exe_ext}"
+            lanec2 = td_path / f"lanec2{exe_ext}"
+
+            # Stage 0 -> Stage 1 (with --check-alias!)
+            p0 = self._run_lane("build", "--check-alias", str(lanec_main), "-o", str(lanec1))
+            self.assertEqual(p0.returncode, 0, msg=p0.stdout + p0.stderr)
+
+            # Stage 1 -> Stage 2 directly via `lanec1 build` (ZERO Python!)
+            p1 = subprocess.run(
+                [str(lanec1), "build", str(lanec_main), "-o", str(lanec2), "--std-dir", str(std_dir)],
+                capture_output=True,
+                text=True,
+                cwd=str(ROOT),
+            )
+            self.assertEqual(p1.returncode, 0, msg=p1.stdout + p1.stderr)
+            self.assertTrue(lanec2.is_file())
+
+            # 1. `lanec2 run` with forwarded `--` args & non-zero/zero exit codes
+            cli_src = td_path / "echo_args.lane"
+            cli_src.write_text(
+                """
+extern "C" fn printf(fmt: *const u8, ...) -> i32;
+fn main(argc: i32, argv: **u8) -> i32 {
+    printf("argc=%d %s %s\\n", argc, argv[1], argv[2]);
+    return select(argc == 3, 0, 7);
+}
+""",
+                encoding="utf-8",
+            )
+            pchk = subprocess.run(
+                [str(lanec2), "check", str(cli_src), "--std-dir", str(std_dir)],
+                capture_output=True,
+                text=True,
+                cwd=str(ROOT),
+            )
+            self.assertEqual(pchk.returncode, 0, msg=pchk.stdout + pchk.stderr)
+            self.assertIn("lanec: OK", pchk.stdout)
+
+            prun = subprocess.run(
+                [str(lanec2), "run", str(cli_src), "--std-dir", str(std_dir), "--", "hello", "lane"],
+                capture_output=True,
+                text=True,
+                cwd=str(ROOT),
+            )
+            self.assertEqual(prun.returncode, 0, msg=prun.stdout + prun.stderr)
+            self.assertEqual(prun.stdout.strip(), "argc=3 hello lane")
+
+            # 2. `lanec2 build --emit-shared` -> native DLL / .so called via ctypes
+            lib_src = td_path / "mylib.lane"
+            lib_src.write_text(
+                """
+@export
+fn fast_dot4(a: *const f32, b: *const f32) -> f32 {
+    let va: f32x4 = load_unaligned(f32x4, a);
+    let vb: f32x4 = load_unaligned(f32x4, b);
+    return hsum(va * vb);
+}
+""",
+                encoding="utf-8",
+            )
+            lib_out = td_path / f"mylib{dll_ext}"
+            psh = subprocess.run(
+                [str(lanec2), "build", str(lib_src), "--emit-shared", "-o", str(lib_out), "--std-dir", str(std_dir)],
+                capture_output=True,
+                text=True,
+                cwd=str(ROOT),
+            )
+            self.assertEqual(psh.returncode, 0, msg=psh.stdout + psh.stderr)
+            self.assertTrue(lib_out.is_file())
+
+            cdll = ctypes.CDLL(str(lib_out))
+            cdll.fast_dot4.argtypes = [ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float)]
+            cdll.fast_dot4.restype = ctypes.c_float
+            a_arr = (ctypes.c_float * 4)(1.0, 2.0, 3.0, 4.0)
+            b_arr = (ctypes.c_float * 4)(10.0, 20.0, 30.0, 40.0)
+            self.assertAlmostEqual(cdll.fast_dot4(a_arr, b_arr), 300.0, places=3)
+
+            # Release DLL handle on Windows before TemporaryDirectory cleanup
+            if is_win:
+                import _ctypes
+                _ctypes.FreeLibrary(cdll._handle)
+
+            # 3. `lanec2 build --emit-asm`
+            asm_out = td_path / "mylib.s"
+            pasm = subprocess.run(
+                [str(lanec2), "build", str(lib_src), "--emit-asm", "-o", str(asm_out), "--std-dir", str(std_dir)],
+                capture_output=True,
+                text=True,
+                cwd=str(ROOT),
+            )
+            self.assertEqual(pasm.returncode, 0, msg=pasm.stdout + pasm.stderr)
+            self.assertIn("fast_dot4", asm_out.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
