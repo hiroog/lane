@@ -197,6 +197,7 @@ fn main(argc: i32, argv: **u8) -> i32 {
     var temp: f32 = 0.0;
     var top_p: f32 = 0.95;
     var enable_think: bool = false;
+    var use_q4: bool = false;
     var req_threads: u64 = 0;
     var seed: u32 = 12345;
 
@@ -213,6 +214,8 @@ fn main(argc: i32, argv: **u8) -> i32 {
         else if cstr_eq(a, "--seed") && i + 1 < argc { i += 1; seed = cast(atoi(argv[i]), u32); }
         else if cstr_eq(a, "--think") { enable_think = true; }
         else if cstr_eq(a, "--no-think") { enable_think = false; }
+        else if cstr_eq(a, "--q4") { use_q4 = true; }
+        else if cstr_eq(a, "--bf16") { use_q4 = false; }
         else { prompt = a; }
         i += 1;
     }
@@ -233,12 +236,30 @@ fn main(argc: i32, argv: **u8) -> i32 {
     var model: Qwen3Model = qwen3_load_model(model_path);
     var tok: Qwen3Tokenizer = tok_load(tok_path);
     var state: Qwen3State = qwen3_state_create();
-    let nt_default: u64 = max(thread_cpu_count() >> 1, 1);
+    // Default threads: 12T for Q4_1 (hides decode latency on 8C/16T Zen 5!), 8T for BF16
+    let nt_cpus: u64 = thread_cpu_count();
+    let nt_default: u64 = select(use_q4, select(nt_cpus >= 12, 12, nt_cpus), max(nt_cpus >> 1, 1));
     let nt: u64 = select(req_threads > 0, req_threads, nt_default);
     var pool: ThreadPool = thread_pool_create(nt);
     let load_ms: f64 = time_now_ms() - t_load0;
 
-    printf("Lane v1.2 Pure-Lane Qwen3-0.6B BF16 Engine (%llu threads | mmap+init %.1f ms)\n", nt, load_ms);
+    var q4_model: Qwen3Q4Model;
+    mem_zero(cast(&q4_model, *u8), sizeof(Qwen3Q4Model));
+    var q4_ptr: *const Qwen3Q4Model = null;
+    var quant_ms: f64 = 0.0;
+    if use_q4 {
+        let tq0: f64 = time_now_ms();
+        q4_model = qwen3_build_q4_model(&model, &pool, nt);
+        quant_ms = time_now_ms() - tq0;
+        q4_ptr = &q4_model;
+    }
+
+    if use_q4 {
+        printf("Lane v1.2 Pure-Lane Qwen3-0.6B Q4_1 Engine (%llu threads | mmap %.1f ms | quant %.1f ms | %.1f MB)\n",
+            nt, load_ms, quant_ms, cast(q4_model.slab_bytes, f64) / 1048576.0);
+    } else {
+        printf("Lane v1.2 Pure-Lane Qwen3-0.6B BF16 Engine (%llu threads | mmap+init %.1f ms)\n", nt, load_ms);
+    }
     printf("Prompt: ");
     fflush(null);
     write_stdout_bytes(prompt, cstr_len(prompt));
@@ -253,7 +274,7 @@ fn main(argc: i32, argv: **u8) -> i32 {
     var pos: u64 = 0;
     while pos < n_prompt {
         let need_logits: bool = (pos + 1 == n_prompt);
-        qwen3_forward(&model, &state, &pool, nt, prompt_ids[pos], pos, need_logits);
+        qwen3_forward(&model, q4_ptr, &state, &pool, nt, prompt_ids[pos], pos, need_logits);
         pos += 1;
     }
     let pf_ms: f64 = time_now_ms() - t_pf0;
@@ -271,7 +292,7 @@ fn main(argc: i32, argv: **u8) -> i32 {
         gen_cnt += 1;
 
         if gen_cnt >= max_tokens { break; }
-        qwen3_forward(&model, &state, &pool, nt, next_tok, pos, true);
+        qwen3_forward(&model, q4_ptr, &state, &pool, nt, next_tok, pos, true);
         pos += 1;
         next_tok = sample_top_kp(state.logits, Q3_VOCAB, temp, top_p, &seed);
     }
@@ -281,14 +302,15 @@ fn main(argc: i32, argv: **u8) -> i32 {
     let dec_steps: u64 = select(gen_cnt > 1, gen_cnt - 1, 1);
     let dec_tps: f64 = cast(dec_steps, f64) / (dec_ms * 1e-3);
     let ms_per_tok: f64 = dec_ms / cast(dec_steps, f64);
-    // Active BF16 weight bytes read per decode step: 28*(12+18)MB + lm_head 311MB = 1.151 GB
-    let bw_gbs: f64 = (1.15116 * cast(dec_steps, f64)) / (dec_ms * 1e-3);
+    let bytes_per_tok_gb: f64 = select(use_q4, cast(q4_model.slab_bytes, f64) / 1e9, 1.15116);
+    let bw_gbs: f64 = (bytes_per_tok_gb * cast(dec_steps, f64)) / (dec_ms * 1e-3);
 
     printf("\n---\n");
     printf("Prefill : %llu tok in %.1f ms (%.1f tok/s)\n", n_prompt, pf_ms, pf_tps);
     printf("Decode  : %llu tok in %.1f ms (%.1f tok/s | %.2f ms/tok | %.1f GB/s eff. BW)\n",
         gen_cnt, dec_ms, dec_tps, ms_per_tok, bw_gbs);
 
+    if use_q4 { qwen3_free_q4_model(&q4_model); }
     if prompt_buf != null { free_bytes(prompt_buf); }
     thread_pool_destroy(&pool);
     qwen3_state_free(&state);

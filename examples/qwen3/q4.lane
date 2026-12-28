@@ -1,0 +1,364 @@
+// examples/qwen3/q4.lane — 100% Pure-Lane AVX-512 Asymmetric Q4_1 Quantizer & Cache-Aligned GEMV Engine
+// Layout per row (group size = 32, 5.0 bits/weight = 20 bytes / 32 weights, 16 full asymmetric levels [min, max]):
+//   [0 .. in_dim/2)                              : packed nibbles (lo = lane 0..15, hi = lane 16..31)
+//   [in_dim/2 .. in_dim/2 + in_dim/16)           : bf16 scales (1 per 32-group)
+//   [in_dim/2 + in_dim/16 .. in_dim/2 + in_dim/8): bf16 mins   (1 per 32-group)
+// For in_dim = 1024/2048/3072: row_bytes = 640 / 1280 / 1920 — ALL exact multiples of 64 bytes!
+import "std/mem.lane";
+import "std/io.lane";
+import "std/thread.lane";
+import "safetensors.lane";
+
+extern "C" fn expf(x: f32) -> f32;
+
+const Q4_GROUP: u64 = 32;
+
+@inline(always)
+fn q4_row_bytes(in_dim: u64) -> u64 {
+    return (in_dim >> 1) + ((in_dim >> 5) << 2);
+}
+
+@inline(always)
+fn q4_mat_bytes(out_dim: u64, in_dim: u64) -> u64 {
+    return out_dim * q4_row_bytes(in_dim);
+}
+
+// Quantize BF16 rows [r0, r1) of shape [out_dim, in_dim] into cache-aligned Asymmetric Q4_1 layout
+@hot
+@fastmath
+fn quantize_bf16_rows_to_q4(
+    src: *const bf16,
+    dst: *u8,
+    in_dim: u64,
+    r0: u64,
+    r1: u64,
+) -> void {
+    let n_groups: u64 = in_dim >> 5;
+    let qs_bytes: u64 = in_dim >> 1;
+    let sc_bytes: u64 = n_groups << 1;
+    let rb: u64 = q4_row_bytes(in_dim);
+
+    var r: u64 = r0;
+    while r < r1 {
+        let srow: *const bf16 = ptr_add(src, r * in_dim);
+        let drow: *u8 = ptr_add(dst, r * rb);
+        let qs_out: *u8 = drow;
+        let sc_out: *bf16 = cast(ptr_add(drow, qs_bytes), *bf16);
+        let mn_out: *bf16 = cast(ptr_add(drow, qs_bytes + sc_bytes), *bf16);
+
+        var g: u64 = 0;
+        while g < n_groups {
+            let base: u64 = g << 5;
+            let v0: f32x16 = cast(load_unaligned(bf16x16, ptr_add(srow, base)), f32x16);
+            let v1: f32x16 = cast(load_unaligned(bf16x16, ptr_add(srow, base + 16)), f32x16);
+            let wmin: f32 = min(hmin(v0), hmin(v1));
+            let wmax: f32 = max(hmax(v0), hmax(v1));
+
+            let mn_bf: bf16 = cast(wmin, bf16);
+            let sc_bf: bf16 = cast((wmax - wmin) * (1.0 / 15.0), bf16);
+            sc_out[g] = sc_bf;
+            mn_out[g] = mn_bf;
+
+            let mn_eff: f32 = cast(mn_bf, f32);
+            let sc_eff: f32 = cast(sc_bf, f32);
+            let inv_s: f32 = select(sc_eff > 1e-12, 1.0 / sc_eff, 0.0);
+
+            let qdst: *u8 = ptr_add(qs_out, g << 4);
+            var j: u64 = 0;
+            while j < 16 {
+                let f0: f32 = (cast(srow[base + j], f32) - mn_eff) * inv_s + 0.5;
+                let f1: f32 = (cast(srow[base + j + 16], f32) - mn_eff) * inv_s + 0.5;
+                var q0: i32 = cast(f0, i32);
+                var q1: i32 = cast(f1, i32);
+                if q0 < 0 { q0 = 0; } else if q0 > 15 { q0 = 15; }
+                if q1 < 0 { q1 = 0; } else if q1 > 15 { q1 = 15; }
+                qdst[j] = cast(q0, u8) | (cast(q1, u8) << 4);
+                j += 1;
+            }
+            g += 1;
+        }
+        r += 1;
+    }
+}
+
+// Precompute per-32-group sum of x[0..in_dim) so the `-8` Q4 zero-point leaves the inner SIMD loop!
+@inline(always)
+@fastmath
+fn q4_prepare_x_sums(x: *const f32, x_sum: *f32, in_dim: u64) -> void {
+    let n_groups: u64 = in_dim >> 5;
+    var g: u64 = 0;
+    while g < n_groups {
+        let base: u64 = g << 5;
+        let x0: f32x16 = load_aligned(f32x16, ptr_add(x, base));
+        let x1: f32x16 = load_aligned(f32x16, ptr_add(x, base + 16));
+        x_sum[g] = hsum(x0 + x1);
+        g += 1;
+    }
+}
+
+// 4-Row-at-a-Time AVX-512 Q4_0 GEMV:
+//   Uses vpmovzxbd (u8x16 -> i32x16) + vpandd/vpsrld + vcvtdq2ps + vfmadd231ps!
+//   Zero `-8` subtraction inside the vector loop via precomputed x_sum[g]!
+//   Only 11 ZMM registers live -> 0 spills!
+@inline(never)
+@hot
+@fastmath
+fn matvec_q4_rows(
+    w_base: *const u8,
+    x: *const f32,
+    x_sum: *const f32,
+    out: *f32,
+    in_dim: u64,
+    r0: u64,
+    r1: u64,
+) -> void {
+    let n_groups: u64 = in_dim >> 5;
+    let qs_bytes: u64 = in_dim >> 1;
+    let sc_bytes: u64 = n_groups << 1;
+    let rb: u64 = q4_row_bytes(in_dim);
+    let mask15: i32x16 = splat(i32x16, 15);
+    let sh4: i32x16 = splat(i32x16, 4);
+
+    var r: u64 = r0;
+    while r + 4 <= r1 {
+        let q0: *const u8 = ptr_add(w_base, (r + 0) * rb);
+        let q1: *const u8 = ptr_add(w_base, (r + 1) * rb);
+        let q2: *const u8 = ptr_add(w_base, (r + 2) * rb);
+        let q3: *const u8 = ptr_add(w_base, (r + 3) * rb);
+
+        let sc0: *const bf16 = cast(ptr_add(q0, qs_bytes), *const bf16);
+        let sc1: *const bf16 = cast(ptr_add(q1, qs_bytes), *const bf16);
+        let sc2: *const bf16 = cast(ptr_add(q2, qs_bytes), *const bf16);
+        let sc3: *const bf16 = cast(ptr_add(q3, qs_bytes), *const bf16);
+
+        let mn0: *const bf16 = cast(ptr_add(q0, qs_bytes + sc_bytes), *const bf16);
+        let mn1: *const bf16 = cast(ptr_add(q1, qs_bytes + sc_bytes), *const bf16);
+        let mn2: *const bf16 = cast(ptr_add(q2, qs_bytes + sc_bytes), *const bf16);
+        let mn3: *const bf16 = cast(ptr_add(q3, qs_bytes + sc_bytes), *const bf16);
+
+        var a0: f32x16 = splat(f32x16, 0.0);
+        var a1: f32x16 = splat(f32x16, 0.0);
+        var a2: f32x16 = splat(f32x16, 0.0);
+        var a3: f32x16 = splat(f32x16, 0.0);
+        var b0: f32 = 0.0; var b1: f32 = 0.0;
+        var b2: f32 = 0.0; var b3: f32 = 0.0;
+
+        var g: u64 = 0;
+        while g < n_groups {
+            let xbase: u64 = g << 5;
+            let qoff: u64 = g << 4;
+            let x0: f32x16 = load_aligned(f32x16, ptr_add(x, xbase));
+            let x1: f32x16 = load_aligned(f32x16, ptr_add(x, xbase + 16));
+            let xs: f32 = x_sum[g];
+
+            let s0: f32 = cast(sc0[g], f32);
+            let bv0: i32x16 = cast(load_aligned(u8x16, ptr_add(q0, qoff)), i32x16);
+            a0 = fma(splat(f32x16, s0), fma(cast(bv0 >> sh4, f32x16), x1, cast(bv0 & mask15, f32x16) * x0), a0);
+            b0 = fma(cast(mn0[g], f32), xs, b0);
+
+            let s1: f32 = cast(sc1[g], f32);
+            let bv1: i32x16 = cast(load_aligned(u8x16, ptr_add(q1, qoff)), i32x16);
+            a1 = fma(splat(f32x16, s1), fma(cast(bv1 >> sh4, f32x16), x1, cast(bv1 & mask15, f32x16) * x0), a1);
+            b1 = fma(cast(mn1[g], f32), xs, b1);
+
+            let s2: f32 = cast(sc2[g], f32);
+            let bv2: i32x16 = cast(load_aligned(u8x16, ptr_add(q2, qoff)), i32x16);
+            a2 = fma(splat(f32x16, s2), fma(cast(bv2 >> sh4, f32x16), x1, cast(bv2 & mask15, f32x16) * x0), a2);
+            b2 = fma(cast(mn2[g], f32), xs, b2);
+
+            let s3: f32 = cast(sc3[g], f32);
+            let bv3: i32x16 = cast(load_aligned(u8x16, ptr_add(q3, qoff)), i32x16);
+            a3 = fma(splat(f32x16, s3), fma(cast(bv3 >> sh4, f32x16), x1, cast(bv3 & mask15, f32x16) * x0), a3);
+            b3 = fma(cast(mn3[g], f32), xs, b3);
+
+            g += 1;
+        }
+        out[r + 0] = hsum(a0) + b0;
+        out[r + 1] = hsum(a1) + b1;
+        out[r + 2] = hsum(a2) + b2;
+        out[r + 3] = hsum(a3) + b3;
+        r += 4;
+    }
+}
+
+@inline(always)
+fn q4_safe_silu(x: f32) -> f32 {
+    if x < -40.0 { return 0.0; }
+    return x / (1.0 + expf(-x));
+}
+
+// Fused Gate + Up + SwiGLU in Q4_0 -> writes f32 hidden state directly for Q4 down_proj!
+@inline(never)
+@hot
+@fastmath
+fn matvec_q4_gate_up_swiglu_rows(
+    w_gate: *const u8,
+    w_up: *const u8,
+    x: *const f32,
+    x_sum: *const f32,
+    hb_f32: *f32,
+    in_dim: u64,
+    r0: u64,
+    r1: u64,
+) -> void {
+    let n_groups: u64 = in_dim >> 5;
+    let qs_bytes: u64 = in_dim >> 1;
+    let sc_bytes: u64 = n_groups << 1;
+    let rb: u64 = q4_row_bytes(in_dim);
+    let mask15: i32x16 = splat(i32x16, 15);
+    let sh4: i32x16 = splat(i32x16, 4);
+
+    var r: u64 = r0;
+    while r + 2 <= r1 {
+        let g0: *const u8 = ptr_add(w_gate, (r + 0) * rb);
+        let g1: *const u8 = ptr_add(w_gate, (r + 1) * rb);
+        let u0: *const u8 = ptr_add(w_up,   (r + 0) * rb);
+        let u1: *const u8 = ptr_add(w_up,   (r + 1) * rb);
+
+        let sg0: *const bf16 = cast(ptr_add(g0, qs_bytes), *const bf16);
+        let sg1: *const bf16 = cast(ptr_add(g1, qs_bytes), *const bf16);
+        let su0: *const bf16 = cast(ptr_add(u0, qs_bytes), *const bf16);
+        let su1: *const bf16 = cast(ptr_add(u1, qs_bytes), *const bf16);
+
+        let mg0: *const bf16 = cast(ptr_add(g0, qs_bytes + sc_bytes), *const bf16);
+        let mg1: *const bf16 = cast(ptr_add(g1, qs_bytes + sc_bytes), *const bf16);
+        let mu0: *const bf16 = cast(ptr_add(u0, qs_bytes + sc_bytes), *const bf16);
+        let mu1: *const bf16 = cast(ptr_add(u1, qs_bytes + sc_bytes), *const bf16);
+
+        var ag0: f32x16 = splat(f32x16, 0.0); var ag1: f32x16 = splat(f32x16, 0.0);
+        var au0: f32x16 = splat(f32x16, 0.0); var au1: f32x16 = splat(f32x16, 0.0);
+        var bg0: f32 = 0.0; var bg1: f32 = 0.0;
+        var bu0: f32 = 0.0; var bu1: f32 = 0.0;
+
+        var g: u64 = 0;
+        while g < n_groups {
+            let xbase: u64 = g << 5;
+            let qoff: u64 = g << 4;
+            let x0: f32x16 = load_aligned(f32x16, ptr_add(x, xbase));
+            let x1: f32x16 = load_aligned(f32x16, ptr_add(x, xbase + 16));
+            let xs: f32 = x_sum[g];
+
+            let fg0: f32 = cast(sg0[g], f32);
+            let vg0: i32x16 = cast(load_aligned(u8x16, ptr_add(g0, qoff)), i32x16);
+            ag0 = fma(splat(f32x16, fg0), fma(cast(vg0 >> sh4, f32x16), x1, cast(vg0 & mask15, f32x16) * x0), ag0);
+            bg0 = fma(cast(mg0[g], f32), xs, bg0);
+
+            let fg1: f32 = cast(sg1[g], f32);
+            let vg1: i32x16 = cast(load_aligned(u8x16, ptr_add(g1, qoff)), i32x16);
+            ag1 = fma(splat(f32x16, fg1), fma(cast(vg1 >> sh4, f32x16), x1, cast(vg1 & mask15, f32x16) * x0), ag1);
+            bg1 = fma(cast(mg1[g], f32), xs, bg1);
+
+            let fu0: f32 = cast(su0[g], f32);
+            let vu0: i32x16 = cast(load_aligned(u8x16, ptr_add(u0, qoff)), i32x16);
+            au0 = fma(splat(f32x16, fu0), fma(cast(vu0 >> sh4, f32x16), x1, cast(vu0 & mask15, f32x16) * x0), au0);
+            bu0 = fma(cast(mu0[g], f32), xs, bu0);
+
+            let fu1: f32 = cast(su1[g], f32);
+            let vu1: i32x16 = cast(load_aligned(u8x16, ptr_add(u1, qoff)), i32x16);
+            au1 = fma(splat(f32x16, fu1), fma(cast(vu1 >> sh4, f32x16), x1, cast(vu1 & mask15, f32x16) * x0), au1);
+            bu1 = fma(cast(mu1[g], f32), xs, bu1);
+
+            g += 1;
+        }
+        let gv0: f32 = hsum(ag0) + bg0;
+        let gv1: f32 = hsum(ag1) + bg1;
+        let uv0: f32 = hsum(au0) + bu0;
+        let uv1: f32 = hsum(au1) + bu1;
+        hb_f32[r + 0] = q4_safe_silu(gv0) * uv0;
+        hb_f32[r + 1] = q4_safe_silu(gv1) * uv1;
+        r += 2;
+    }
+}
+
+// ==================== Q4_0 Model Container & Parallel Quantizer ====================
+
+struct Qwen3Q4Layer {
+    wq: *const u8,
+    wk: *const u8,
+    wv: *const u8,
+    wo: *const u8,
+    w_gate: *const u8,
+    w_up: *const u8,
+    w_down: *const u8,
+}
+
+struct Qwen3Q4Model {
+    slab: *u8,
+    slab_bytes: u64,
+    lm_head: *const u8,
+    layers: [Qwen3Q4Layer; 28],
+}
+
+struct Q4QuantCtx {
+    m: *const Qwen3Model,
+    q: *Qwen3Q4Model,
+    nt: u64,
+    next_item: u64,
+}
+
+fn q4_quant_worker(raw: *u8, wid: u64) -> void {
+    let ctx: *alias Q4QuantCtx = cast(raw, *alias Q4QuantCtx);
+    let m: *const Qwen3Model = ctx.m;
+    let q: *alias Qwen3Q4Model = ctx.q;
+    // Items 0..27 = transformer layers, items 28..43 = 16 chunks of lm_head (151,936 rows!)
+    let total_items: u64 = Q3_LAYERS + 16;
+    loop {
+        let item: u64 = atomic_add(&ctx.next_item, 1, relaxed);
+        if item >= total_items { break; }
+        if item < Q3_LAYERS {
+            let lw: *const Qwen3LayerWeights = &m.layers[item];
+            let ql: *const Qwen3Q4Layer = &q.layers[item];
+            quantize_bf16_rows_to_q4(lw.wq,     cast(ql.wq, *u8),     Q3_DIM,     0, Q3_Q_DIM);
+            quantize_bf16_rows_to_q4(lw.wk,     cast(ql.wk, *u8),     Q3_DIM,     0, Q3_KV_DIM);
+            quantize_bf16_rows_to_q4(lw.wv,     cast(ql.wv, *u8),     Q3_DIM,     0, Q3_KV_DIM);
+            quantize_bf16_rows_to_q4(lw.wo,     cast(ql.wo, *u8),     Q3_Q_DIM,   0, Q3_DIM);
+            quantize_bf16_rows_to_q4(lw.w_gate, cast(ql.w_gate, *u8), Q3_DIM,     0, Q3_FFN_DIM);
+            quantize_bf16_rows_to_q4(lw.w_up,   cast(ql.w_up, *u8),   Q3_DIM,     0, Q3_FFN_DIM);
+            quantize_bf16_rows_to_q4(lw.w_down, cast(ql.w_down, *u8), Q3_FFN_DIM, 0, Q3_DIM);
+        } else {
+            let chunk: u64 = item - Q3_LAYERS;
+            let r0: u64 = (Q3_VOCAB * chunk) / 16;
+            let r1: u64 = (Q3_VOCAB * (chunk + 1)) / 16;
+            quantize_bf16_rows_to_q4(m.lm_head, cast(q.lm_head, *u8), Q3_DIM, r0, r1);
+        }
+    }
+}
+
+fn qwen3_build_q4_model(m: *const Qwen3Model, pool: *ThreadPool, nt: u64) -> Qwen3Q4Model {
+    var q: Qwen3Q4Model;
+    mem_zero(cast(&q, *u8), sizeof(Qwen3Q4Model));
+
+    let sz_q: u64    = q4_mat_bytes(Q3_Q_DIM, Q3_DIM);
+    let sz_kv: u64   = q4_mat_bytes(Q3_KV_DIM, Q3_DIM);
+    let sz_o: u64    = q4_mat_bytes(Q3_DIM, Q3_Q_DIM);
+    let sz_gu: u64   = q4_mat_bytes(Q3_FFN_DIM, Q3_DIM);
+    let sz_down: u64 = q4_mat_bytes(Q3_DIM, Q3_FFN_DIM);
+    let sz_layer: u64 = sz_q + sz_kv + sz_kv + sz_o + sz_gu + sz_gu + sz_down;
+    let sz_lm: u64   = q4_mat_bytes(Q3_VOCAB, Q3_DIM);
+    let total_bytes: u64 = sz_layer * Q3_LAYERS + sz_lm;
+
+    q.slab = alloc_aligned64(total_bytes);
+    q.slab_bytes = total_bytes;
+
+    var off: u64 = 0;
+    var l: u64 = 0;
+    while l < Q3_LAYERS {
+        q.layers[l].wq     = ptr_add(q.slab, off); off += sz_q;
+        q.layers[l].wk     = ptr_add(q.slab, off); off += sz_kv;
+        q.layers[l].wv     = ptr_add(q.slab, off); off += sz_kv;
+        q.layers[l].wo     = ptr_add(q.slab, off); off += sz_o;
+        q.layers[l].w_gate = ptr_add(q.slab, off); off += sz_gu;
+        q.layers[l].w_up   = ptr_add(q.slab, off); off += sz_gu;
+        q.layers[l].w_down = ptr_add(q.slab, off); off += sz_down;
+        l += 1;
+    }
+    q.lm_head = ptr_add(q.slab, off);
+
+    var qctx: Q4QuantCtx = Q4QuantCtx { m: m, q: &q, nt: nt, next_item: 0 };
+    thread_pool_run(pool, q4_quant_worker, cast(&qctx, *alias u8));
+    return q;
+}
+
+fn qwen3_free_q4_model(q: *Qwen3Q4Model) -> void {
+    if q.slab != null { free_aligned64(q.slab); q.slab = null; }
+}

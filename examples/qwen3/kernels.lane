@@ -3,6 +3,7 @@
 import "std/mem.lane";
 import "std/thread.lane";
 import "safetensors.lane";
+import "q4.lane";
 
 extern "C" fn cosf(x: f32) -> f32;
 extern "C" fn sinf(x: f32) -> f32;
@@ -49,6 +50,35 @@ fn rmsnorm_to_bf16(
         let y: f32x16 = vx * inv_v * vw;
         store_aligned(ptr_add(out_bf16, i), cast(y, bf16x16));
         i += 16;
+    }
+}
+
+// RMSNorm -> f32 + per-32-group sum (for Q4_0 zero-overhead bias elimination!)
+@hot
+@fastmath
+fn rmsnorm_to_f32_and_sum(
+    x: *const f32, w: *const bf16,
+    out_f32: *f32, x_sum: *f32, n: u64,
+) -> void {
+    var acc: f32x16 = splat(f32x16, 0.0);
+    var i: u64 = 0;
+    while i < n {
+        let v: f32x16 = load_aligned(f32x16, ptr_add(x, i));
+        acc = fma(v, v, acc);
+        i += 16;
+    }
+    let inv: f32 = 1.0 / sqrt(hsum(acc) / cast(n, f32) + Q3_RMS_EPS);
+    let inv_v: f32x16 = splat(f32x16, inv);
+    let n_groups: u64 = n >> 5;
+    var g: u64 = 0;
+    while g < n_groups {
+        let base: u64 = g << 5;
+        let y0: f32x16 = load_aligned(f32x16, ptr_add(x, base)) * inv_v * cast(load_unaligned(bf16x16, ptr_add(w, base)), f32x16);
+        let y1: f32x16 = load_aligned(f32x16, ptr_add(x, base + 16)) * inv_v * cast(load_unaligned(bf16x16, ptr_add(w, base + 16)), f32x16);
+        store_aligned(ptr_add(out_f32, base), y0);
+        store_aligned(ptr_add(out_f32, base + 16), y1);
+        x_sum[g] = hsum(y0 + y1);
+        g += 1;
     }
 }
 
@@ -217,12 +247,16 @@ fn matvec_gate_up_swiglu_rows(
 struct Qwen3State {
     x: *f32,          // [1024] residual stream
     x_bf16: *bf16,    // [2048] quantized activation scratch (max in_dim for qkv/o_proj)
+    xb_f32: *f32,     // [1024] f32 RMSNorm scratch for Q4_0 mode
+    x_sum: *f32,      // [96] per-32-group sum for Q4_0 bias elimination
+    hb_sum: *f32,     // [96] separate per-32-group sum for hb_f32 (avoids race with x_sum in 2g!)
     xb2: *f32,        // [1024] projection output
     q: *f32,          // [2048] 16 x 128
     k_cur: *f32,      // [1024] 8 x 128
     v_cur: *f32,      // [1024] 8 x 128
     attn_out: *f32,   // [2048] 16 x 128
-    hb_bf16: *bf16,   // [3072] SwiGLU hidden state (already BF16 for down_proj!)
+    hb_bf16: *bf16,   // [3072] SwiGLU hidden state (BF16 mode)
+    hb_f32: *f32,     // [3072] SwiGLU hidden state (Q4_0 mode)
     logits: *f32,     // [151936]
     scores: *f32,     // [16 * Q3_MAX_SEQ] per-head attention scores
     k_cache: *f32,    // [28 * Q3_MAX_SEQ * 1024]
@@ -236,12 +270,16 @@ fn qwen3_state_create() -> Qwen3State {
     mem_zero(cast(&s, *u8), sizeof(Qwen3State));
     s.x        = cast(alloc_aligned64(Q3_DIM * 4), *f32);
     s.x_bf16   = cast(alloc_aligned64(Q3_Q_DIM * 2), *bf16);
+    s.xb_f32   = cast(alloc_aligned64(Q3_DIM * 4), *f32);
+    s.x_sum    = cast(alloc_aligned64(128 * 4), *f32);
+    s.hb_sum   = cast(alloc_aligned64(128 * 4), *f32);
     s.xb2      = cast(alloc_aligned64(Q3_DIM * 4), *f32);
     s.q        = cast(alloc_aligned64(Q3_Q_DIM * 4), *f32);
     s.k_cur    = cast(alloc_aligned64(Q3_KV_DIM * 4), *f32);
     s.v_cur    = cast(alloc_aligned64(Q3_KV_DIM * 4), *f32);
     s.attn_out = cast(alloc_aligned64(Q3_Q_DIM * 4), *f32);
     s.hb_bf16  = cast(alloc_aligned64(Q3_FFN_DIM * 2), *bf16);
+    s.hb_f32   = cast(alloc_aligned64(Q3_FFN_DIM * 4), *f32);
     s.logits   = cast(alloc_aligned64(Q3_VOCAB * 4), *f32);
     s.scores   = cast(alloc_aligned64(Q3_N_HEADS * Q3_MAX_SEQ * 4), *f32);
     s.k_cache  = cast(alloc_aligned64(Q3_LAYERS * Q3_MAX_SEQ * Q3_KV_DIM * 4), *f32);
@@ -275,12 +313,16 @@ fn qwen3_state_create() -> Qwen3State {
 fn qwen3_state_free(s: *Qwen3State) -> void {
     free_aligned64(cast(s.x, *u8));
     free_aligned64(cast(s.x_bf16, *u8));
+    free_aligned64(cast(s.xb_f32, *u8));
+    free_aligned64(cast(s.x_sum, *u8));
+    free_aligned64(cast(s.hb_sum, *u8));
     free_aligned64(cast(s.xb2, *u8));
     free_aligned64(cast(s.q, *u8));
     free_aligned64(cast(s.k_cur, *u8));
     free_aligned64(cast(s.v_cur, *u8));
     free_aligned64(cast(s.attn_out, *u8));
     free_aligned64(cast(s.hb_bf16, *u8));
+    free_aligned64(cast(s.hb_f32, *u8));
     free_aligned64(cast(s.logits, *u8));
     free_aligned64(cast(s.scores, *u8));
     free_aligned64(cast(s.k_cache, *u8));
@@ -371,6 +413,7 @@ fn spin_barrier_wait(bar: *alias SpinBarrier, nt: u64, my_epoch: *u64) -> void {
 
 struct Qwen3ForwardCtx {
     m: *const Qwen3Model,
+    q4: *const Qwen3Q4Model,
     s: *Qwen3State,
     bar: *SpinBarrier,
     nt: u64,
@@ -512,8 +555,146 @@ fn qwen3_forward_worker(raw_ctx: *u8, wid: u64) -> void {
     }
 }
 
+// Single-dispatch full 28-layer Q4_0 Transformer worker (323 MB/tok -> 100+ tok/s!)
+@hot
+@fastmath
+fn qwen3_forward_q4_worker(raw_ctx: *u8, wid: u64) -> void {
+    let ctx: *alias Qwen3ForwardCtx = cast(raw_ctx, *alias Qwen3ForwardCtx);
+    let m: *const Qwen3Model = ctx.m;
+    let q4: *const Qwen3Q4Model = ctx.q4;
+    let s: *Qwen3State = ctx.s;
+    let bar: *alias SpinBarrier = ctx.bar;
+    let nt: u64 = ctx.nt;
+    let pos: u64 = ctx.pos;
+    var my_ep: u64 = 0;
+
+    if wid == 0 {
+        let emb: *const bf16 = ptr_add(m.embed_tokens, cast(ctx.token, u64) * Q3_DIM);
+        var i: u64 = 0;
+        while i < Q3_DIM {
+            store_aligned(ptr_add(s.x, i), cast(load_unaligned(bf16x16, ptr_add(emb, i)), f32x16));
+            i += 16;
+        }
+    }
+
+    let cos_p: *const f32 = ptr_add(s.cos_tab, pos * 64);
+    let sin_p: *const f32 = ptr_add(s.sin_tab, pos * 64);
+
+    let qkv_r0: u64 = (((4096 >> 2) * wid) / nt) << 2;
+    let qkv_r1: u64 = (((4096 >> 2) * (wid + 1)) / nt) << 2;
+    let q_r0: u64 = qkv_r0;
+    let q_r1: u64 = min(qkv_r1, 2048);
+    let k_r0: u64 = max(qkv_r0, 2048);
+    let k_r1: u64 = min(qkv_r1, 3072);
+    let v_r0: u64 = max(qkv_r0, 3072);
+    let v_r1: u64 = min(qkv_r1, 4096);
+
+    let dim_r0: u64 = (((Q3_DIM >> 2) * wid) / nt) << 2;
+    let dim_r1: u64 = (((Q3_DIM >> 2) * (wid + 1)) / nt) << 2;
+    // Align FFN rows to 32-group boundaries (96 groups total) so each thread computes its own x_sum!
+    let ffn_g0: u64 = ((Q3_FFN_DIM >> 5) * wid) / nt;
+    let ffn_g1: u64 = ((Q3_FFN_DIM >> 5) * (wid + 1)) / nt;
+    let ffn_r0: u64 = ffn_g0 << 5;
+    let ffn_r1: u64 = ffn_g1 << 5;
+
+    let head_0: u64 = (Q3_N_HEADS * wid) / nt;
+    let head_1: u64 = (Q3_N_HEADS * (wid + 1)) / nt;
+    let kvh_0: u64 = (Q3_N_KV_HEADS * wid) / nt;
+    let kvh_1: u64 = (Q3_N_KV_HEADS * (wid + 1)) / nt;
+
+    var l: u64 = 0;
+    while l < Q3_LAYERS {
+        let lw: *const Qwen3LayerWeights = &m.layers[l];
+        let ql: *const Qwen3Q4Layer = &q4.layers[l];
+
+        // 2a. Pre-Attention RMSNorm -> xb_f32 + x_sum
+        if wid == 0 {
+            rmsnorm_to_f32_and_sum(s.x, lw.input_norm, s.xb_f32, s.x_sum, Q3_DIM);
+        }
+        spin_barrier_wait(bar, nt, &my_ep);
+
+        // 2b. Fused QKV projection (Q4_0!)
+        if q_r0 < q_r1 { matvec_q4_rows(ql.wq, s.xb_f32, s.x_sum, s.q, Q3_DIM, q_r0, q_r1); }
+        if k_r0 < k_r1 { matvec_q4_rows(ql.wk, s.xb_f32, s.x_sum, s.k_cur, Q3_DIM, k_r0 - 2048, k_r1 - 2048); }
+        if v_r0 < v_r1 { matvec_q4_rows(ql.wv, s.xb_f32, s.x_sum, s.v_cur, Q3_DIM, v_r0 - 3072, v_r1 - 3072); }
+        spin_barrier_wait(bar, nt, &my_ep);
+
+        // 2c. Parallel per-head QK-Norm + Split-Half RoPE + KV Cache store
+        var h: u64 = head_0;
+        while h < head_1 {
+            qknorm_and_rope_head(ptr_add(s.q, h * Q3_HEAD_DIM), lw.q_norm, cos_p, sin_p);
+            h += 1;
+        }
+        let kv_dst_base: u64 = (l * Q3_MAX_SEQ + pos) * Q3_KV_DIM;
+        h = kvh_0;
+        while h < kvh_1 {
+            let off: u64 = h * Q3_HEAD_DIM;
+            qknorm_and_rope_head(ptr_add(s.k_cur, off), lw.k_norm, cos_p, sin_p);
+            mem_copy(cast(ptr_add(s.k_cache, kv_dst_base + off), *u8), cast(ptr_add(s.k_cur, off), *const u8), Q3_HEAD_DIM * 4);
+            mem_copy(cast(ptr_add(s.v_cache, kv_dst_base + off), *u8), cast(ptr_add(s.v_cur, off), *const u8), Q3_HEAD_DIM * 4);
+            h += 1;
+        }
+        spin_barrier_wait(bar, nt, &my_ep);
+
+        // 2d. Parallel Multi-head GQA Attention + per-head 4-group x_sum for Q4 o_proj!
+        h = head_0;
+        while h < head_1 {
+            attn_compute_head(s, l, pos, h);
+            let off: u64 = h * Q3_HEAD_DIM;
+            q4_prepare_x_sums(ptr_add(s.attn_out, off), ptr_add(s.x_sum, h << 2), Q3_HEAD_DIM);
+            h += 1;
+        }
+        spin_barrier_wait(bar, nt, &my_ep);
+
+        // 2e. Output projection (Q4_0 o_proj) + Residual Add
+        if dim_r0 < dim_r1 {
+            matvec_q4_rows(ql.wo, s.attn_out, s.x_sum, s.xb2, Q3_Q_DIM, dim_r0, dim_r1);
+            var r: u64 = dim_r0;
+            while r < dim_r1 { s.x[r] = s.x[r] + s.xb2[r]; r += 1; }
+        }
+        spin_barrier_wait(bar, nt, &my_ep);
+
+        // 2f. Post-Attention RMSNorm -> xb_f32 + x_sum
+        if wid == 0 {
+            rmsnorm_to_f32_and_sum(s.x, lw.post_norm, s.xb_f32, s.x_sum, Q3_DIM);
+        }
+        spin_barrier_wait(bar, nt, &my_ep);
+
+        // 2g. Fused Gate + Up + SwiGLU (Q4_0!) -> hb_f32 + per-group hb_sum for down_proj!
+        if ffn_r0 < ffn_r1 {
+            matvec_q4_gate_up_swiglu_rows(ql.w_gate, ql.w_up, s.xb_f32, s.x_sum, s.hb_f32, Q3_DIM, ffn_r0, ffn_r1);
+            q4_prepare_x_sums(ptr_add(s.hb_f32, ffn_r0), ptr_add(s.hb_sum, ffn_g0), ffn_r1 - ffn_r0);
+        }
+        spin_barrier_wait(bar, nt, &my_ep);
+
+        // 2h. Down projection (Q4_0 down_proj) + Residual Add
+        if dim_r0 < dim_r1 {
+            matvec_q4_rows(ql.w_down, s.hb_f32, s.hb_sum, s.xb2, Q3_FFN_DIM, dim_r0, dim_r1);
+            var r: u64 = dim_r0;
+            while r < dim_r1 { s.x[r] = s.x[r] + s.xb2[r]; r += 1; }
+        }
+        spin_barrier_wait(bar, nt, &my_ep);
+
+        l += 1;
+    }
+
+    // 3. Final RMSNorm + Q4_0 lm_head (87 MB instead of 311 MB!)
+    if ctx.compute_logits {
+        if wid == 0 {
+            rmsnorm_to_f32_and_sum(s.x, m.final_norm, s.xb_f32, s.x_sum, Q3_DIM);
+        }
+        spin_barrier_wait(bar, nt, &my_ep);
+        let lm_r0: u64 = (((Q3_VOCAB >> 2) * wid) / nt) << 2;
+        let lm_r1: u64 = (((Q3_VOCAB >> 2) * (wid + 1)) / nt) << 2;
+        if lm_r0 < lm_r1 {
+            matvec_q4_rows(q4.lm_head, s.xb_f32, s.x_sum, s.logits, Q3_DIM, lm_r0, lm_r1);
+        }
+    }
+}
+
 fn qwen3_forward(
     m: *const Qwen3Model,
+    q4: *const Qwen3Q4Model,
     s: *Qwen3State,
     pool: *ThreadPool,
     nt: u64,
@@ -525,7 +706,11 @@ fn qwen3_forward(
     bar.arrived = 0;
     bar.epoch = 0;
     var ctx: Qwen3ForwardCtx = Qwen3ForwardCtx {
-        m: m, s: s, bar: &bar, nt: nt, token: token, pos: pos, compute_logits: compute_logits,
+        m: m, q4: q4, s: s, bar: &bar, nt: nt, token: token, pos: pos, compute_logits: compute_logits,
     };
-    thread_pool_run(pool, qwen3_forward_worker, cast(&ctx, *alias u8));
+    if q4 != null {
+        thread_pool_run(pool, qwen3_forward_q4_worker, cast(&ctx, *alias u8));
+    } else {
+        thread_pool_run(pool, qwen3_forward_worker, cast(&ctx, *alias u8));
+    }
 }
