@@ -119,6 +119,7 @@ class CheckedProgram:
     enums: dict[str, EnumType] = field(default_factory=dict)
     consts: dict[str, ConstInfo] = field(default_factory=dict)
     fn_uses_approx: set[str] = field(default_factory=set)
+    fn_uses_bfdot: set[str] = field(default_factory=set)
     expr_types: dict[int, LaneType] = field(default_factory=dict)
     type_node_types: dict[int, LaneType] = field(default_factory=dict)
     resolved_switch_cases: dict[int, list[int]] = field(default_factory=dict)
@@ -133,6 +134,7 @@ class Checker:
         self.consts: dict[str, ConstInfo] = {}
         self.fn_sigs: dict[str, FnSig] = {}
         self.fn_uses_approx: set[str] = set()
+        self.fn_uses_bfdot: set[str] = set()
         self.expr_types: dict[int, LaneType] = {}
         self.type_node_types: dict[int, LaneType] = {}
         self.resolved_switch_cases: dict[int, list[int]] = {}
@@ -155,6 +157,7 @@ class Checker:
             consts=self.consts,
             fn_sigs=self.fn_sigs,
             fn_uses_approx=self.fn_uses_approx,
+            fn_uses_bfdot=self.fn_uses_bfdot,
             expr_types=self.expr_types,
             type_node_types=self.type_node_types,
             resolved_switch_cases=self.resolved_switch_cases,
@@ -1161,6 +1164,28 @@ class Checker:
             if not (isinstance(ta, FloatType) or (isinstance(ta, VecType) and isinstance(ta.elem, FloatType))):
                 raise TypeError_(f"fma requires float or float vector, got {ta.pretty()}", expr.span)
             return ta
+
+        if name == "dot_bf16":
+            if len(expr.args) != 3 or not all(isinstance(a, Expr) for a in expr.args):
+                raise TypeError_("dot_bf16 expects (acc_f32xN, a_bf16x2N, b_bf16x2N)", expr.span)
+            acc_e, a_e, b_e = expr.args  # type: ignore[misc]
+            t_acc = self._check_expr(acc_e, expected=expected)
+            if not (isinstance(t_acc, VecType) and t_acc.elem == F32 and t_acc.lanes in (4, 8, 16)):
+                raise TypeError_(
+                    f"dot_bf16 accumulator must be f32x4, f32x8, or f32x16, got {t_acc.pretty()}",
+                    acc_e.span,
+                )
+            bf_ty = VecType(FloatType(16, is_bfloat=True), t_acc.lanes * 2)
+            ta = self._check_expr(a_e, expected=bf_ty)
+            tb = self._check_expr(b_e, expected=bf_ty)
+            if ta != bf_ty or tb != bf_ty:
+                raise TypeError_(
+                    f"dot_bf16 inputs for {t_acc.pretty()} must both be {bf_ty.pretty()}, got {ta.pretty()} and {tb.pretty()}",
+                    expr.span,
+                )
+            if self.current_fn is not None:
+                self.fn_uses_bfdot.add(self.current_fn.name)
+            return t_acc
 
         if name in ("sqrt", "rsqrt_approx", "rcp_approx"):
             if len(expr.args) != 1 or not isinstance(expr.args[0], Expr):

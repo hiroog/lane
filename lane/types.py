@@ -77,8 +77,11 @@ class IntType(LaneType):
 @dataclass(frozen=True)
 class FloatType(LaneType):
     bits: int  # 16, 32, or 64
+    is_bfloat: bool = False
 
     def llvm_ir(self) -> str:
+        if self.is_bfloat:
+            return "bfloat"
         if self.bits == 16:
             return "half"
         return "float" if self.bits == 32 else "double"
@@ -90,6 +93,8 @@ class FloatType(LaneType):
         return self.bits // 8
 
     def pretty(self) -> str:
+        if self.is_bfloat:
+            return "bf16"
         return f"f{self.bits}"
 
 
@@ -419,6 +424,7 @@ U32 = IntType(32, False)
 U64 = IntType(64, False)
 UPTR = IntType(64, False, is_uptr=True)
 F16 = FloatType(16)
+BF16 = FloatType(16, is_bfloat=True)
 F32 = FloatType(32)
 F64 = FloatType(64)
 
@@ -426,6 +432,10 @@ F16X4 = VecType(F16, 4)
 F16X8 = VecType(F16, 8)
 F16X16 = VecType(F16, 16)
 F16X32 = VecType(F16, 32)
+BF16X4 = VecType(BF16, 4)
+BF16X8 = VecType(BF16, 8)
+BF16X16 = VecType(BF16, 16)
+BF16X32 = VecType(BF16, 32)
 F32X4 = VecType(F32, 4)
 F32X8 = VecType(F32, 8)
 F32X16 = VecType(F32, 16)
@@ -468,12 +478,17 @@ PRIMITIVE_TYPES: dict[str, LaneType] = {
     "u64": U64,
     "uptr": UPTR,
     "f16": F16,
+    "bf16": BF16,
     "f32": F32,
     "f64": F64,
     "f16x4": F16X4,
     "f16x8": F16X8,
     "f16x16": F16X16,
     "f16x32": F16X32,
+    "bf16x4": BF16X4,
+    "bf16x8": BF16X8,
+    "bf16x16": BF16X16,
+    "bf16x32": BF16X32,
     "f32x4": F32X4,
     "f32x8": F32X8,
     "f32x16": F32X16,

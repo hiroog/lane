@@ -15,11 +15,11 @@ ARM64_SUB_SP_RE = re.compile(r"\bsub\s+sp,\s*sp,\s*#(\d+)\b")
 SPILL_COMMENT_RE = re.compile(r"(?:#|//)\s*\d+-byte\s+(?:Folded\s+)?(?:Spill|Reload)", re.IGNORECASE)
 SIMD_MNEMONIC_RE = re.compile(
     r"^(?:v?(?:mov[au]p[sd]|movnt[dp]s|movdqa|movdqu|movss|movsd|movsh|movmsk|broadcast|fmadd|fmsub|fnmadd|fnmsub|"
-    r"addp[sdh]|subp[sdh]|mulp[sdh]|divp[sdh]|sqrtp[sdh]|rsqrt|rcp|maxp[sdh]|minp[sdh]|shufp[sd]|perm|blend|gather|scatter|ptest|"
+    r"dpbf16ps|addp[sdh]|subp[sdh]|mulp[sdh]|divp[sdh]|sqrtp[sdh]|rsqrt|rcp|maxp[sdh]|minp[sdh]|shufp[sd]|perm|blend|gather|scatter|ptest|"
     r"padd|psub|pmul|pxor|por|pand|pshuf|cmpp[sdh]|cmp[a-z]+p[sdh]|cvt[a-z0-9]+|xorps|xorpd|andps|orps|andnps|zeroupper|"
     r"p?compress|p?expand)|k(?:mov|and|or|xor|not|test|ortest)[bwdq]?$)"
 )
-FMA_MNEMONIC_RE = re.compile(r"^v?f(?:n)?m(?:add|sub)\d*p?[sdh]$")
+FMA_MNEMONIC_RE = re.compile(r"^(?:v?f(?:n)?m(?:add|sub)\d*p?[sdh]|vdpbf16ps)$")
 BRANCH_MNEMONIC_RE = re.compile(r"^j[a-z]+$")
 CALL_MNEMONIC_RE = re.compile(r"^call[ql]?$")
 X86_ZMM_RE = re.compile(r"%zmm(\d+)\b")
@@ -31,12 +31,12 @@ X86_MEM_OP_RE = re.compile(r"\([^)]*%[a-z0-9]+")
 ARM64_VEC_REG_RE = re.compile(r"\b(?:v(\d+)\.[0-9]+[bhsd]|q(\d+))\b")
 ARM64_MEM_MNEMONIC_RE = re.compile(r"^(?:ld|st)[a-z0-9]*$")
 ARM64_SIMD_MNEMONIC_RE = re.compile(
-    r"^(?:fmla|fmls|fmadd|fmsub|fnmadd|fnmsub|fadd|fsub|fmul|fdiv|fsqrt|frsqrte|frsqrts|frecpe|frecps|"
+    r"^(?:fmla|fmls|fmadd|fmsub|fnmadd|fnmsub|bfdot|bfmmla|fadd|fsub|fmul|fdiv|fsqrt|frsqrte|frsqrts|frecpe|frecps|"
     r"fabs|fneg|fmax|fmin|fmaxnm|fminnm|fcm[a-z]+|cm[a-z]+|bsl|bit|bif|dup|movi|mvni|uzp\d|zip\d|trn\d|"
     r"ext|tbl|tbx|ins|umov|smov|addv|smaxv|sminv|umaxv|uminv|fmaxv|fminv|fmaxnmv|fminnmv|fcvtz[su]|"
-    r"[su]cvtf|cnt|ld[1-4]r?|st[1-4]|and|orr|eor|bic|orn|not|add|sub|mul|shl|sshr|ushr|shrn|mov|ldr|str|ldp|stp)$"
+    r"[su]cvtf|bfcvt[a-z]*|cnt|ld[1-4]r?|st[1-4]|and|orr|eor|bic|orn|not|add|sub|mul|shl|sshr|ushr|shrn|mov|ldr|str|ldp|stp)$"
 )
-ARM64_FMA_MNEMONIC_RE = re.compile(r"^(?:fmla|fmls|fmadd|fmsub|fnmadd|fnmsub)$")
+ARM64_FMA_MNEMONIC_RE = re.compile(r"^(?:fmla|fmls|fmadd|fmsub|fnmadd|fnmsub|bfdot|bfmmla)$")
 ARM64_BRANCH_MNEMONIC_RE = re.compile(r"^(?:b(?:\.[a-z]+)?|cbz|cbnz|tbz|tbnz)$")
 ARM64_CALL_MNEMONIC_RE = re.compile(r"^(?:bl|blr)$")
 

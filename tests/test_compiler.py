@@ -2028,6 +2028,125 @@ fn lane_saxpy_sum(a: f32, x: *const f32, y: *f32, n: u64) -> f32 {
             if _plat.system() == "Windows":
                 ctypes.windll.kernel32.FreeLibrary(ctypes.c_void_p(lib._handle))
 
+    def test_v091_bf16_and_dot_bf16_zen5_arm64_and_fallback(self) -> None:
+        src = """
+@inline(never)
+fn bf16_dot16(acc: *f32, a: *const bf16, b: *const bf16) -> void {
+    let vacc: f32x16 = load_unaligned(f32x16, acc);
+    let va: bf16x32 = load_unaligned(bf16x32, a);
+    let vb: bf16x32 = load_unaligned(bf16x32, b);
+    store_unaligned(acc, dot_bf16(vacc, va, vb));
+}
+
+@inline(never)
+fn bf16_dot4(acc: *f32, a: *const bf16, b: *const bf16) -> void {
+    let vacc: f32x4 = load_unaligned(f32x4, acc);
+    let va: bf16x8 = load_unaligned(bf16x8, a);
+    let vb: bf16x8 = load_unaligned(bf16x8, b);
+    store_unaligned(acc, dot_bf16(vacc, va, vb));
+}
+
+@inline(never)
+fn pack_f32x16_to_bf16(src: *const f32, dst: *bf16) -> void {
+    let v: f32x16 = load_unaligned(f32x16, src);
+    store_unaligned(dst, cast(v, bf16x16));
+}
+
+fn main() -> i32 {
+    if sizeof(bf16) != 2 { return 1; }
+    if sizeof(bf16x32) != 64 { return 2; }
+
+    // Scalar bf16 + bf16 <-> f16 <-> f32 conversions
+    let x: bf16 = 1.5;
+    let h: f16 = cast(x, f16);
+    let y: bf16 = cast(h, bf16);
+    if abs(cast(y, f32) - 1.5) > 1.0e-3 { return 3; }
+
+    var a_f32: [f32; 32];
+    var a_bf: [bf16; 32];
+    var b_bf: [bf16; 32];
+    var acc: [f32; 16];
+    var i: u64 = 0;
+    while i < 32 {
+        a_f32[i] = cast((i % 8) + 1, f32);
+        b_bf[i] = 2.0;
+        i += 1;
+    }
+    pack_f32x16_to_bf16(&a_f32[0], &a_bf[0]);
+    pack_f32x16_to_bf16(&a_f32[16], &a_bf[16]);
+
+    i = 0;
+    while i < 16 {
+        acc[i] = 10.0;
+        i += 1;
+    }
+    bf16_dot16(&acc[0], &a_bf[0], &b_bf[0]);
+
+    // Lane k accumulates acc[k] + a[2k]*2 + a[2k+1]*2
+    i = 0;
+    while i < 16 {
+        let exp: f32 = 10.0 + a_f32[i * 2] * 2.0 + a_f32[i * 2 + 1] * 2.0;
+        if abs(acc[i] - exp) > 1.0e-2 { return 4; }
+        i += 1;
+    }
+
+    var acc4: [f32; 4] = [1.0, 2.0, 3.0, 4.0];
+    bf16_dot4(&acc4[0], &a_bf[0], &b_bf[0]);
+    // Lane 0: 1 + 1*2 + 2*2 = 7
+    if abs(acc4[0] - 7.0) > 1.0e-2 { return 5; }
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            src_path = td_path / "bf16_dot.lane"
+            asm_zen = td_path / "bf16_zen.s"
+            asm_arm = td_path / "bf16_arm.s"
+            src_path.write_text(src, encoding="utf-8")
+
+            # 1. Native Zen 5 hardware execution
+            p_nat = self._run_lane("run", str(src_path))
+            self.assertEqual(p_nat.returncode, 0, msg=p_nat.stdout + p_nat.stderr)
+
+            # 2. Portable fallback execution (--march=x86-64, no AVX512-BF16!)
+            p_fb = self._run_lane("run", "--march=x86-64", str(src_path))
+            self.assertEqual(p_fb.returncode, 0, msg=p_fb.stdout + p_fb.stderr)
+
+            # 3. Verify Zen 4/5 hardware vdpbf16ps + vcvtneps2bf16 in asm & report
+            rep_zen = self._run_lane(
+                "build",
+                str(src_path),
+                "--emit-asm",
+                "--march=znver4",
+                "-o",
+                str(asm_zen),
+                "--report=json",
+                check=True,
+            )
+            zen_text = asm_zen.read_text(encoding="utf-8")
+            self.assertIn("vdpbf16ps", zen_text)
+            self.assertIn("vcvtneps2bf16", zen_text)
+            rz = json.loads(rep_zen.stdout)
+            fn_z = [f for f in rz["functions"] if f["name"] == "bf16_dot16"][0]
+            self.assertGreaterEqual(fn_z["codegen"]["fma_instruction_count"], 1)
+
+            # 4. Verify ARM64 NEON hardware bfdot in cross-compiled asm & report
+            rep_arm = self._run_lane(
+                "build",
+                str(src_path),
+                "--emit-asm",
+                "--target=aarch64-unknown-linux-gnu",
+                "-o",
+                str(asm_arm),
+                "--report=json",
+                check=True,
+            )
+            arm_text = asm_arm.read_text(encoding="utf-8")
+            self.assertIn("bfdot", arm_text)
+            ra = json.loads(rep_arm.stdout)
+            fn_a = [f for f in ra["functions"] if f["name"] == "bf16_dot4"][0]
+            self.assertGreaterEqual(fn_a["codegen"]["fma_instruction_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

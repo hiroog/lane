@@ -34,6 +34,7 @@ def compile_source(
     faithful_loops: bool = True,
     check_alias: bool = False,
     target_triple: str | None = None,
+    march: str | None = None,
 ) -> tuple[object, str, dict[str, float]]:
     eff_target = target_triple or host_target_triple()
     t0 = time.perf_counter()
@@ -46,6 +47,7 @@ def compile_source(
         faithful_loops=faithful_loops,
         check_alias=check_alias,
         target_triple=eff_target,
+        march=march,
     ).generate()
     t3 = time.perf_counter()
     timings = {
@@ -63,6 +65,7 @@ def compile_file(
     target_triple: str | None = None,
     sources_out: dict[str, str] | None = None,
     search_dirs: list[Path] | None = None,
+    march: str | None = None,
 ) -> tuple[object, str, dict[str, float]]:
     eff_target = target_triple or host_target_triple()
     t0 = time.perf_counter()
@@ -80,6 +83,7 @@ def compile_file(
         faithful_loops=faithful_loops,
         check_alias=check_alias,
         target_triple=eff_target,
+        march=march,
     ).generate()
     t3 = time.perf_counter()
     timings = {
@@ -216,12 +220,14 @@ def invoke_clang(
 
 def cmd_check(args: argparse.Namespace, sources: dict[str, str]) -> int:
     src_path = Path(args.input)
+    march = None if (args.target and args.march == "native") else args.march
     checked, ir, timings = compile_file(
         src_path,
         faithful_loops=not args.allow_backend_loop_opt,
         check_alias=args.check_alias,
         target_triple=args.target,
         sources_out=sources,
+        march=march,
     )
     if args.report == "json":
         rep = build_report(checked, str(src_path), timings_ms=timings, backend_info={"mode": "check"})
@@ -234,12 +240,14 @@ def cmd_check(args: argparse.Namespace, sources: dict[str, str]) -> int:
 def cmd_build(args: argparse.Namespace, sources: dict[str, str]) -> int:
     src_path = Path(args.input)
     faithful = not args.allow_backend_loop_opt
+    march = None if (args.target and args.march == "native") else args.march
     checked, ir, timings = compile_file(
         src_path,
         faithful_loops=faithful,
         check_alias=args.check_alias,
         target_triple=args.target,
         sources_out=sources,
+        march=march,
     )
 
     if args.emit_ir:
@@ -309,12 +317,14 @@ def cmd_build(args: argparse.Namespace, sources: dict[str, str]) -> int:
 def cmd_run(args: argparse.Namespace, sources: dict[str, str]) -> int:
     src_path = Path(args.input)
     faithful = not args.allow_backend_loop_opt
+    march = None if (args.target and args.march == "native") else args.march
     checked, ir, timings = compile_file(
         src_path,
         faithful_loops=faithful,
         check_alias=args.check_alias,
         target_triple=args.target,
         sources_out=sources,
+        march=march,
     )
     with tempfile.TemporaryDirectory() as td:
         exe_name = "lane_out.exe" if platform.system() == "Windows" else "lane_out"

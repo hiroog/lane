@@ -88,7 +88,51 @@ def host_target_triple() -> str:
     return f"{arch}-pc-linux-gnu"
 
 
-def format_llvm_float(val: float, bits: int) -> str:
+@lru_cache(maxsize=1)
+def host_supports_avx512bf16() -> bool:
+    clang_exe = "clang"
+    if platform.system() == "Windows":
+        import shutil
+        from pathlib import Path
+        found = shutil.which("clang")
+        if found:
+            clang_exe = found
+        elif Path(r"C:\Program Files\LLVM\bin\clang.exe").is_file():
+            clang_exe = r"C:\Program Files\LLVM\bin\clang.exe"
+    try:
+        proc = subprocess.run(
+            [clang_exe, "-march=native", "-dM", "-E", "-x", "c", "-"],
+            input="",
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        return proc.returncode == 0 and "__AVX512BF16__" in proc.stdout
+    except Exception:
+        return False
+
+
+AVX512_BF16_MARCHES = {
+    "znver4",
+    "znver5",
+    "sapphirerapids",
+    "emeraldrapids",
+    "graniterapids",
+    "graniterapids-d",
+    "cooperlake",
+    "diamondrapids",
+}
+
+
+def format_llvm_float(val: float, bits: int, is_bfloat: bool = False) -> str:
+    if is_bfloat:
+        u32 = struct.unpack(">I", struct.pack(">f", val))[0]
+        if (u32 & 0x7FFF_FFFF) > 0x7F80_0000:
+            raw16 = (u32 >> 16) | 0x0040
+        else:
+            rounding = 0x7FFF + ((u32 >> 16) & 1)
+            raw16 = ((u32 + rounding) >> 16) & 0xFFFF
+        return f"0xR{raw16:04X}"
     if bits == 16:
         raw16 = struct.unpack(">H", struct.pack(">e", val))[0]
         return f"0xH{raw16:04X}"
@@ -103,11 +147,12 @@ def format_llvm_float(val: float, bits: int) -> str:
 
 def llvm_intrinsic_type_suffix(ty: LaneType) -> str:
     if isinstance(ty, FloatType):
-        return f"f{ty.bits}"
+        return "bf16" if ty.is_bfloat else f"f{ty.bits}"
     if isinstance(ty, IntType):
         return f"i{ty.bits}"
     if isinstance(ty, VecType) and isinstance(ty.elem, FloatType):
-        return f"v{ty.lanes}f{ty.elem.bits}"
+        ef = "bf16" if ty.elem.is_bfloat else f"f{ty.elem.bits}"
+        return f"v{ty.lanes}{ef}"
     if isinstance(ty, VecType) and isinstance(ty.elem, IntType):
         return f"v{ty.lanes}i{ty.elem.bits}"
     raise ValueError(f"unsupported intrinsic type {ty}")
@@ -126,11 +171,13 @@ class CodeGen:
         faithful_loops: bool = True,
         check_alias: bool = False,
         target_triple: str | None = None,
+        march: str | None = None,
     ) -> None:
         self.checked = checked
         self.faithful_loops = faithful_loops
         self.check_alias = check_alias
         self.target_triple = target_triple or host_target_triple()
+        self.march = march
         self.lines: list[str] = []
         self.intrinsics: dict[str, str] = {}
         self.str_globals: list[tuple[str, bytes]] = []
@@ -212,6 +259,7 @@ class CodeGen:
             'attributes #0 = { "approx-func-fp-math"="true" "no-infs-fp-math"="true" "no-nans-fp-math"="true" "no-signed-zeros-fp-math"="true" "reciprocal-estimates"="all:1" }',
             'attributes #1 = { "approx-func-fp-math"="true" "no-infs-fp-math"="true" "no-nans-fp-math"="true" "no-signed-zeros-fp-math"="true" "reciprocal-estimates"="all:0" }',
             'attributes #2 = { "reciprocal-estimates"="all:0" }',
+            'attributes #3 = { "target-features"="+bf16" }',
             "",
         ]
         meta = [
@@ -227,7 +275,7 @@ class CodeGen:
         if isinstance(ty, (IntType, EnumType)):
             return str(int(val))  # type: ignore[arg-type]
         if isinstance(ty, FloatType):
-            return format_llvm_float(float(val), ty.bits)  # type: ignore[arg-type]
+            return format_llvm_float(float(val), ty.bits, ty.is_bfloat)  # type: ignore[arg-type]
         if isinstance(ty, BoolType):
             if storage:
                 return "1" if val else "0"
@@ -582,6 +630,8 @@ class CodeGen:
             fn_attrs.append("#0")
         elif uses_approx:
             fn_attrs.append("#2")
+        if fn.name in self.checked.fn_uses_bfdot and self.target_triple.lower().startswith(("aarch64", "arm64")):
+            fn_attrs.append("#3")
 
         param_strs: list[str] = []
         for pname, pty in sig.params:
@@ -934,7 +984,7 @@ class CodeGen:
             return str(expr.value)
         if isinstance(expr, FloatLitExpr):
             assert isinstance(ty, FloatType)
-            return format_llvm_float(expr.value, ty.bits)
+            return format_llvm_float(expr.value, ty.bits, ty.is_bfloat)
         if isinstance(expr, BoolLitExpr):
             return "true" if expr.value else "false"
         if isinstance(expr, StrLitExpr):
@@ -1260,6 +1310,109 @@ class CodeGen:
             res = self._fresh_reg("fma")
             self._emit(f"{res} = call {fmf}{t_ir} {iname}({t_ir} {va}, {t_ir} {vb}, {t_ir} {vc})")
             return res
+
+        if name == "dot_bf16":
+            acc_e, a_e, b_e = expr.args  # type: ignore[misc]
+            assert isinstance(res_ty, VecType)
+            vacc = self._gen_expr(acc_e)
+            va = self._gen_expr(a_e)
+            vb = self._gen_expr(b_e)
+            n = res_ty.lanes  # 4, 8, or 16
+            n2 = n * 2
+            tl = self.target_triple.lower()
+            use_x86_bf16 = False
+            if tl.startswith(("x86_64", "amd64")):
+                if self.march is None or self.march == "native":
+                    use_x86_bf16 = host_supports_avx512bf16()
+                else:
+                    use_x86_bf16 = self.march.lower() in AVX512_BF16_MARCHES
+
+            if use_x86_bf16:
+                bits = n * 32
+                iname = f"@llvm.x86.avx512bf16.dpbf16ps.{bits}"
+                self._declare_intrinsic(
+                    iname,
+                    f"declare <{n} x float> {iname}(<{n} x float>, <{n2} x bfloat>, <{n2} x bfloat>)",
+                )
+                res = self._fresh_reg("bfdot")
+                self._emit(f"{res} = call <{n} x float> {iname}(<{n} x float> {vacc}, <{n2} x bfloat> {va}, <{n2} x bfloat> {vb})")
+                return res
+
+            if tl.startswith(("aarch64", "arm64")):
+                iname = "@llvm.aarch64.neon.bfdot.v4f32.v8bf16"
+                self._declare_intrinsic(
+                    iname,
+                    f"declare <4 x float> {iname}(<4 x float>, <8 x bfloat>, <8 x bfloat>)",
+                )
+                if n == 4:
+                    res = self._fresh_reg("bfdot")
+                    self._emit(f"{res} = call <4 x float> {iname}(<4 x float> {vacc}, <8 x bfloat> {va}, <8 x bfloat> {vb})")
+                    return res
+                # Split 8-lane or 16-lane into 4-lane NEON bfdot chunks
+                chunks: list[str] = []
+                for c_idx in range(n // 4):
+                    f_mask = ", ".join(f"i32 {c_idx * 4 + k}" for k in range(4))
+                    b_mask = ", ".join(f"i32 {c_idx * 8 + k}" for k in range(8))
+                    c_acc = self._fresh_reg("bfacc")
+                    c_a = self._fresh_reg("bfa")
+                    c_b = self._fresh_reg("bfb")
+                    c_r = self._fresh_reg("bfdot")
+                    self._emit(f"{c_acc} = shufflevector <{n} x float> {vacc}, <{n} x float> poison, <4 x i32> <{f_mask}>")
+                    self._emit(f"{c_a} = shufflevector <{n2} x bfloat> {va}, <{n2} x bfloat> poison, <8 x i32> <{b_mask}>")
+                    self._emit(f"{c_b} = shufflevector <{n2} x bfloat> {vb}, <{n2} x bfloat> poison, <8 x i32> <{b_mask}>")
+                    self._emit(f"{c_r} = call <4 x float> {iname}(<4 x float> {c_acc}, <8 x bfloat> {c_a}, <8 x bfloat> {c_b})")
+                    chunks.append(c_r)
+                if n == 8:
+                    res = self._fresh_reg("bfjoin")
+                    self._emit(
+                        f"{res} = shufflevector <4 x float> {chunks[0]}, <4 x float> {chunks[1]}, "
+                        "<8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>"
+                    )
+                    return res
+                lo8 = self._fresh_reg("bflo")
+                hi8 = self._fresh_reg("bfhi")
+                res = self._fresh_reg("bfjoin")
+                self._emit(
+                    f"{lo8} = shufflevector <4 x float> {chunks[0]}, <4 x float> {chunks[1]}, "
+                    "<8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>"
+                )
+                self._emit(
+                    f"{hi8} = shufflevector <4 x float> {chunks[2]}, <4 x float> {chunks[3]}, "
+                    "<8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>"
+                )
+                m16 = ", ".join(f"i32 {k}" for k in range(16))
+                self._emit(f"{res} = shufflevector <8 x float> {lo8}, <8 x float> {hi8}, <16 x i32> <{m16}>")
+                return res
+
+            # Portable fallback for targets without hardware BF16 dot-product (AVX2 / Wasm)
+            even_m = ", ".join(f"i32 {k * 2}" for k in range(n))
+            odd_m = ", ".join(f"i32 {k * 2 + 1}" for k in range(n))
+            a0 = self._fresh_reg("bfa0")
+            a1 = self._fresh_reg("bfa1")
+            b0 = self._fresh_reg("bfb0")
+            b1 = self._fresh_reg("bfb1")
+            fa0 = self._fresh_reg("fa0")
+            fa1 = self._fresh_reg("fa1")
+            fb0 = self._fresh_reg("fb0")
+            fb1 = self._fresh_reg("fb1")
+            m0 = self._fresh_reg("bm0")
+            m1 = self._fresh_reg("bm1")
+            s0 = self._fresh_reg("bs0")
+            s1 = self._fresh_reg("bs1")
+            fmf = "fast " if (self.current_fn_sig and self.current_fn_sig.fastmath) else ""
+            self._emit(f"{a0} = shufflevector <{n2} x bfloat> {va}, <{n2} x bfloat> poison, <{n} x i32> <{even_m}>")
+            self._emit(f"{a1} = shufflevector <{n2} x bfloat> {va}, <{n2} x bfloat> poison, <{n} x i32> <{odd_m}>")
+            self._emit(f"{b0} = shufflevector <{n2} x bfloat> {vb}, <{n2} x bfloat> poison, <{n} x i32> <{even_m}>")
+            self._emit(f"{b1} = shufflevector <{n2} x bfloat> {vb}, <{n2} x bfloat> poison, <{n} x i32> <{odd_m}>")
+            self._emit(f"{fa0} = fpext <{n} x bfloat> {a0} to <{n} x float>")
+            self._emit(f"{fa1} = fpext <{n} x bfloat> {a1} to <{n} x float>")
+            self._emit(f"{fb0} = fpext <{n} x bfloat> {b0} to <{n} x float>")
+            self._emit(f"{fb1} = fpext <{n} x bfloat> {b1} to <{n} x float>")
+            self._emit(f"{m0} = fmul {fmf}<{n} x float> {fa0}, {fb0}")
+            self._emit(f"{m1} = fmul {fmf}<{n} x float> {fa1}, {fb1}")
+            self._emit(f"{s0} = fadd {fmf}<{n} x float> {vacc}, {m0}")
+            self._emit(f"{s1} = fadd {fmf}<{n} x float> {s0}, {m1}")
+            return s1
 
         if name == "sqrt":
             assert isinstance(expr.args[0], Expr)
@@ -1764,6 +1917,45 @@ class CodeGen:
     def _llvm_ordering(self, name: str) -> str:
         return "monotonic" if name == "relaxed" else name
 
+    def _has_hw_bf16(self) -> bool:
+        tl = self.target_triple.lower()
+        if tl.startswith(("x86_64", "amd64")):
+            if self.march is None or self.march == "native":
+                return host_supports_avx512bf16()
+            return self.march.lower() in AVX512_BF16_MARCHES
+        return False
+
+    def _emit_f32_to_bf16_soft(self, val: str, lanes: int | None) -> str:
+        """Exact IEEE-754 round-to-nearest-even f32 -> bf16 without libcall (__truncsfbf2)."""
+        if lanes is None:
+            f_ir, i32_ir, i16_ir, bf_ir = "float", "i32", "i16", "bfloat"
+            c16, c1, c7fff = "16", "1", "32767"
+        else:
+            f_ir = f"<{lanes} x float>"
+            i32_ir = f"<{lanes} x i32>"
+            i16_ir = f"<{lanes} x i16>"
+            bf_ir = f"<{lanes} x bfloat>"
+            c16 = "<" + ", ".join("i32 16" for _ in range(lanes)) + ">"
+            c1 = "<" + ", ".join("i32 1" for _ in range(lanes)) + ">"
+            c7fff = "<" + ", ".join("i32 32767" for _ in range(lanes)) + ">"
+        u = self._fresh_reg("bfu")
+        s1 = self._fresh_reg("bfs1")
+        lsb = self._fresh_reg("bflsb")
+        bias = self._fresh_reg("bfbias")
+        rnd = self._fresh_reg("bfrnd")
+        hi = self._fresh_reg("bfhi")
+        t16 = self._fresh_reg("bft16")
+        res = self._fresh_reg("bfres")
+        self._emit(f"{u} = bitcast {f_ir} {val} to {i32_ir}")
+        self._emit(f"{s1} = lshr {i32_ir} {u}, {c16}")
+        self._emit(f"{lsb} = and {i32_ir} {s1}, {c1}")
+        self._emit(f"{bias} = add {i32_ir} {lsb}, {c7fff}")
+        self._emit(f"{rnd} = add {i32_ir} {u}, {bias}")
+        self._emit(f"{hi} = lshr {i32_ir} {rnd}, {c16}")
+        self._emit(f"{t16} = trunc {i32_ir} {hi} to {i16_ir}")
+        self._emit(f"{res} = bitcast {i16_ir} {t16} to {bf_ir}")
+        return res
+
     def _gen_cast(self, val: str, src: LaneType, dst: LaneType) -> str:
         if src == dst:
             return val
@@ -1797,6 +1989,20 @@ class CodeGen:
             self._emit(f"{res} = {op} {s_ir} {val} to {d_ir}")
             return res
         if isinstance(src, FloatType) and isinstance(dst, FloatType):
+            if src.bits == dst.bits:
+                # f16 <-> bf16 goes cleanly through float
+                mid = self._fresh_reg("fmid")
+                self._emit(f"{mid} = fpext {s_ir} {val} to float")
+                if dst.is_bfloat and not self._has_hw_bf16():
+                    return self._emit_f32_to_bf16_soft(mid, None)
+                self._emit(f"{res} = fptrunc float {mid} to {d_ir}")
+                return res
+            if dst.is_bfloat and not self._has_hw_bf16():
+                f32_v = val
+                if src.bits == 64:
+                    f32_v = self._fresh_reg("f64to32")
+                    self._emit(f"{f32_v} = fptrunc double {val} to float")
+                return self._emit_f32_to_bf16_soft(f32_v, None)
             op = "fpext" if dst.bits > src.bits else "fptrunc"
             self._emit(f"{res} = {op} {s_ir} {val} to {d_ir}")
             return res
@@ -1825,6 +2031,20 @@ class CodeGen:
                 self._emit(f"{res} = {op} {s_ir} {val} to {d_ir}")
                 return res
             if isinstance(se, FloatType) and isinstance(de, FloatType):
+                if se.bits == de.bits:
+                    mid = self._fresh_reg("vfmid")
+                    m_ir = f"<{src.lanes} x float>"
+                    self._emit(f"{mid} = fpext {s_ir} {val} to {m_ir}")
+                    if de.is_bfloat and not self._has_hw_bf16():
+                        return self._emit_f32_to_bf16_soft(mid, src.lanes)
+                    self._emit(f"{res} = fptrunc {m_ir} {mid} to {d_ir}")
+                    return res
+                if de.is_bfloat and not self._has_hw_bf16():
+                    f32_v = val
+                    if se.bits == 64:
+                        f32_v = self._fresh_reg("vf64to32")
+                        self._emit(f"{f32_v} = fptrunc {s_ir} {val} to <{src.lanes} x float>")
+                    return self._emit_f32_to_bf16_soft(f32_v, src.lanes)
                 op = "fpext" if de.bits > se.bits else "fptrunc"
                 self._emit(f"{res} = {op} {s_ir} {val} to {d_ir}")
                 return res

@@ -34,11 +34,11 @@ fn step(p: *Particle, dt: f32) -> void { ... }
 ### 2.1 スカラー型
 - 符号付き整数: `i8`, `i16`, `i32`, `i64`
 - 符号なし整数: `u8`, `u16`, `u32`, `u64`, `uptr`（ポインタ幅・64bit）
-- 浮動小数点: `f16`（半精度 IEEE-754 binary16・v0.9）, `f32`, `f64`
+- 浮動小数点: `f16`（半精度 IEEE-754 binary16・v0.9）, `bf16`（Brain Float 16・v0.9.1）, `f32`, `f64`
 - 論理・空: `bool`（メモリ上 1バイト）, `void`
 
 ### 2.2 ポータブル SIMD ベクトル型 & マスク型
-- 浮動小数ベクトル: `f16x4`, `f16x8`, `f16x16`, `f16x32`（AVX-512 FP16 対応・v0.9）, `f32x4`, `f32x8`, `f32x16`, `f64x2`, `f64x4`, `f64x8`
+- 浮動小数ベクトル: `f16x4`, `f16x8`, `f16x16`, `f16x32`（AVX-512 FP16 対応）, `bf16x4`, `bf16x8`, `bf16x16`, `bf16x32`（AVX-512 BF16 / ARM64 BF16 対応・v0.9.1）, `f32x4`, `f32x8`, `f32x16`, `f64x2`, `f64x4`, `f64x8`
 - 整数ベクトル: `i32x4`, `i32x8`, `i32x16`, `i64x2`, `i64x4`, `i64x8`, `u32x4`, `u32x8`, `u32x16`, `u64x2`, `u64x4`, `u64x8`, `u8x16`, `u8x32`, `u8x64`
 - マスク型: `mask2`, `mask4`, `mask8`, `mask16`, `mask32`, `mask64`
   - ベクトル同士の比較（`<`, `<=`, `>`, `>=`, `==`, `!=`）は対応レーン長の `maskN` を返します。
@@ -148,7 +148,8 @@ musttail return table[next_op](ip, table, acc);
 
 ### SIMD・数値
 - `splat(VecType, scalar) -> VecType` — スカラーを全レーンにブロードキャスト
-- `fma(a, b, c)` — ハードウェア積和演算 `a * b + c`（`f32`, `f64`, `f32x4`, `f32x8`, `f32x16`, `f64x2`, `f64x4`, `f64x8`）
+- `fma(a, b, c)` — ハードウェア積和演算 `a * b + c`（`f16`, `bf16`, `f32`, `f64` および各浮動小数ベクトル）
+- `dot_bf16(acc_f32xN, a_bf16x2N, b_bf16x2N) -> f32xN`（v0.9.1） — BF16 ペア積和の FP32 累積（`N = 4, 8, 16`）。Zen 4/5 AVX-512 BF16 では 1 命令 `vdpbf16ps`、ARM64 NEON では `bfdot`、非対応 CPU ではポータブル展開へ自動低下
 - `sqrt(x)` / `abs(x)` / `min(a, b)` / `max(a, b)` — スカラー・SIMD 両対応
 - `rsqrt_approx(x)` / `rcp_approx(x)`（v0.6） — 1 命令の高速ハードウェア近似逆平方根・逆数（AVX-512 `vrsqrt14ps`/`vrcp14ps`、AVX2 `vrsqrtps`/`vrcpps`、ARM64 `frsqrte`/`frecpe`、Wasm フォールバックへポータブル低下）
 - `hsum(vec)` / `hmin(vec)` / `hmax(vec)`（v0.6） — SIMD ベクトルの水平リダクション（`@llvm.vector.reduce.*`）
