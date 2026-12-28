@@ -1,0 +1,531 @@
+// examples/qwen3/kernels.lane — 100% Pure-Lane AVX-512 BF16 Kernels for Qwen3-0.6B
+// Uses `dot_bf16` (`vdpbf16ps`) directly on zero-copy mmapped BF16 safetensors weights!
+import "std/mem.lane";
+import "std/thread.lane";
+import "safetensors.lane";
+
+extern "C" fn cosf(x: f32) -> f32;
+extern "C" fn sinf(x: f32) -> f32;
+extern "C" fn powf(x: f32, y: f32) -> f32;
+extern "C" fn expf(x: f32) -> f32;
+
+const Q3_RMS_EPS: f32 = 1e-6;
+const Q3_ROPE_THETA: f32 = 1000000.0;
+
+// ==================== Vectorized Math Kernels ====================
+
+@inline(always)
+@fastmath
+fn f32_to_bf16_vec(src: *const f32, dst: *bf16, n: u64) -> void {
+    var i: u64 = 0;
+    while i < n {
+        let v: f32x16 = load_aligned(f32x16, ptr_add(src, i));
+        store_aligned(ptr_add(dst, i), cast(v, bf16x16));
+        i += 16;
+    }
+}
+
+// RMSNorm: out_f32[i] = x[i] * inv_rms * w_bf16[i], and optionally also writes out_bf16[i]!
+@hot
+@fastmath
+fn rmsnorm_to_bf16(
+    x: *const f32, w: *const bf16,
+    out_bf16: *bf16, n: u64,
+) -> void {
+    var acc: f32x16 = splat(f32x16, 0.0);
+    var i: u64 = 0;
+    while i < n {
+        let v: f32x16 = load_aligned(f32x16, ptr_add(x, i));
+        acc = fma(v, v, acc);
+        i += 16;
+    }
+    let ss: f32 = hsum(acc);
+    let inv: f32 = 1.0 / sqrt(ss / cast(n, f32) + Q3_RMS_EPS);
+    let inv_v: f32x16 = splat(f32x16, inv);
+    i = 0;
+    while i < n {
+        let vx: f32x16 = load_aligned(f32x16, ptr_add(x, i));
+        let vw: f32x16 = cast(load_unaligned(bf16x16, ptr_add(w, i)), f32x16);
+        let y: f32x16 = vx * inv_v * vw;
+        store_aligned(ptr_add(out_bf16, i), cast(y, bf16x16));
+        i += 16;
+    }
+}
+
+// In-place per-head QK-Norm (dim = 128) followed by Split-Half RoPE (Qwen3!)
+@hot
+@fastmath
+fn qknorm_and_rope_head(
+    head: *f32, norm_w: *const bf16,
+    cos_p: *const f32, sin_p: *const f32,
+) -> void {
+    // 1. RMSNorm (head_dim = 128 = 8 x f32x16)
+    var acc: f32x16 = splat(f32x16, 0.0);
+    var i: u64 = 0;
+    while i < Q3_HEAD_DIM {
+        let v: f32x16 = load_unaligned(f32x16, ptr_add(head, i));
+        acc = fma(v, v, acc);
+        i += 16;
+    }
+    let inv: f32 = 1.0 / sqrt(hsum(acc) * (1.0 / 128.0) + Q3_RMS_EPS);
+    let inv_v: f32x16 = splat(f32x16, inv);
+
+    // 2. Apply norm weight + Split-Half RoPE (half = 64 = 4 x f32x16) in one fused pass!
+    i = 0;
+    while i < 64 {
+        let v0: f32x16 = load_unaligned(f32x16, ptr_add(head, i)) * inv_v * cast(load_unaligned(bf16x16, ptr_add(norm_w, i)), f32x16);
+        let v1: f32x16 = load_unaligned(f32x16, ptr_add(head, i + 64)) * inv_v * cast(load_unaligned(bf16x16, ptr_add(norm_w, i + 64)), f32x16);
+        let c: f32x16 = load_aligned(f32x16, ptr_add(cos_p, i));
+        let s: f32x16 = load_aligned(f32x16, ptr_add(sin_p, i));
+        store_unaligned(ptr_add(head, i),      v0 * c - v1 * s);
+        store_unaligned(ptr_add(head, i + 64), v1 * c + v0 * s);
+        i += 16;
+    }
+}
+
+// 4-Row-at-a-Time AVX-512 BF16 GEMV (`vdpbf16ps`) with 2x K-unroll + NTA streaming prefetch:
+// Computes out[r] = dot(W[r, 0..in_dim], x_bf16[0..in_dim]) for r in [r0, r1).
+// in_dim must be a multiple of 64 (Qwen3-0.6B: 1024, 2048, 3072 — all multiples of 1024!).
+@inline(never)
+@hot
+@fastmath
+fn matvec_bf16_rows(
+    w_base: *const bf16,
+    x_bf16: *const bf16,
+    out: *f32,
+    in_dim: u64,
+    r0: u64,
+    r1: u64,
+) -> void {
+    var r: u64 = r0;
+    while r + 4 <= r1 {
+        let w0: *const bf16 = ptr_add(w_base, (r + 0) * in_dim);
+        let w1: *const bf16 = ptr_add(w_base, (r + 1) * in_dim);
+        let w2: *const bf16 = ptr_add(w_base, (r + 2) * in_dim);
+        let w3: *const bf16 = ptr_add(w_base, (r + 3) * in_dim);
+
+        var a0: f32x16 = splat(f32x16, 0.0);
+        var a1: f32x16 = splat(f32x16, 0.0);
+        var a2: f32x16 = splat(f32x16, 0.0);
+        var a3: f32x16 = splat(f32x16, 0.0);
+
+        var k: u64 = 0;
+        while k < in_dim {
+            prefetch_r(ptr_add(w0, k + 256), 0);
+            prefetch_r(ptr_add(w1, k + 256), 0);
+            prefetch_r(ptr_add(w2, k + 256), 0);
+            prefetch_r(ptr_add(w3, k + 256), 0);
+
+            let xv0: bf16x32 = load_aligned(bf16x32, ptr_add(x_bf16, k));
+            a0 = dot_bf16(a0, xv0, load_unaligned(bf16x32, ptr_add(w0, k)));
+            a1 = dot_bf16(a1, xv0, load_unaligned(bf16x32, ptr_add(w1, k)));
+            a2 = dot_bf16(a2, xv0, load_unaligned(bf16x32, ptr_add(w2, k)));
+            a3 = dot_bf16(a3, xv0, load_unaligned(bf16x32, ptr_add(w3, k)));
+
+            let xv1: bf16x32 = load_aligned(bf16x32, ptr_add(x_bf16, k + 32));
+            a0 = dot_bf16(a0, xv1, load_unaligned(bf16x32, ptr_add(w0, k + 32)));
+            a1 = dot_bf16(a1, xv1, load_unaligned(bf16x32, ptr_add(w1, k + 32)));
+            a2 = dot_bf16(a2, xv1, load_unaligned(bf16x32, ptr_add(w2, k + 32)));
+            a3 = dot_bf16(a3, xv1, load_unaligned(bf16x32, ptr_add(w3, k + 32)));
+            k += 64;
+        }
+        out[r + 0] = hsum(a0);
+        out[r + 1] = hsum(a1);
+        out[r + 2] = hsum(a2);
+        out[r + 3] = hsum(a3);
+        r += 4;
+    }
+    while r < r1 {
+        let w0: *const bf16 = ptr_add(w_base, r * in_dim);
+        var a0: f32x16 = splat(f32x16, 0.0);
+        var k: u64 = 0;
+        while k < in_dim {
+            let xv: bf16x32 = load_aligned(bf16x32, ptr_add(x_bf16, k));
+            a0 = dot_bf16(a0, xv, load_unaligned(bf16x32, ptr_add(w0, k)));
+            k += 32;
+        }
+        out[r] = hsum(a0);
+        r += 1;
+    }
+}
+
+@inline(always)
+fn safe_silu(x: f32) -> f32 {
+    if x < -40.0 { return 0.0; }
+    return x / (1.0 + expf(-x));
+}
+
+// Fused Gate + Up + SwiGLU -> BF16 (2 rows of gate + 2 rows of up simultaneously -> 4x vdpbf16ps!)
+@inline(never)
+@hot
+@fastmath
+fn matvec_gate_up_swiglu_rows(
+    w_gate: *const bf16,
+    w_up: *const bf16,
+    x_bf16: *const bf16,
+    hb_bf16: *bf16,
+    in_dim: u64,
+    r0: u64,
+    r1: u64,
+) -> void {
+    var r: u64 = r0;
+    while r + 2 <= r1 {
+        let g0: *const bf16 = ptr_add(w_gate, (r + 0) * in_dim);
+        let g1: *const bf16 = ptr_add(w_gate, (r + 1) * in_dim);
+        let u0: *const bf16 = ptr_add(w_up,   (r + 0) * in_dim);
+        let u1: *const bf16 = ptr_add(w_up,   (r + 1) * in_dim);
+
+        var ag0: f32x16 = splat(f32x16, 0.0);
+        var ag1: f32x16 = splat(f32x16, 0.0);
+        var au0: f32x16 = splat(f32x16, 0.0);
+        var au1: f32x16 = splat(f32x16, 0.0);
+
+        var k: u64 = 0;
+        while k < in_dim {
+            prefetch_r(ptr_add(g0, k + 256), 0);
+            prefetch_r(ptr_add(g1, k + 256), 0);
+            prefetch_r(ptr_add(u0, k + 256), 0);
+            prefetch_r(ptr_add(u1, k + 256), 0);
+
+            let xv0: bf16x32 = load_aligned(bf16x32, ptr_add(x_bf16, k));
+            ag0 = dot_bf16(ag0, xv0, load_unaligned(bf16x32, ptr_add(g0, k)));
+            ag1 = dot_bf16(ag1, xv0, load_unaligned(bf16x32, ptr_add(g1, k)));
+            au0 = dot_bf16(au0, xv0, load_unaligned(bf16x32, ptr_add(u0, k)));
+            au1 = dot_bf16(au1, xv0, load_unaligned(bf16x32, ptr_add(u1, k)));
+
+            let xv1: bf16x32 = load_aligned(bf16x32, ptr_add(x_bf16, k + 32));
+            ag0 = dot_bf16(ag0, xv1, load_unaligned(bf16x32, ptr_add(g0, k + 32)));
+            ag1 = dot_bf16(ag1, xv1, load_unaligned(bf16x32, ptr_add(g1, k + 32)));
+            au0 = dot_bf16(au0, xv1, load_unaligned(bf16x32, ptr_add(u0, k + 32)));
+            au1 = dot_bf16(au1, xv1, load_unaligned(bf16x32, ptr_add(u1, k + 32)));
+            k += 64;
+        }
+        let gv0: f32 = hsum(ag0);
+        let gv1: f32 = hsum(ag1);
+        let uv0: f32 = hsum(au0);
+        let uv1: f32 = hsum(au1);
+        let s0: f32 = safe_silu(gv0) * uv0;
+        let s1: f32 = safe_silu(gv1) * uv1;
+        hb_bf16[r + 0] = cast(s0, bf16);
+        hb_bf16[r + 1] = cast(s1, bf16);
+        r += 2;
+    }
+}
+
+// ==================== Transformer Runtime State & Parallel Dispatch ====================
+
+struct Qwen3State {
+    x: *f32,          // [1024] residual stream
+    x_bf16: *bf16,    // [2048] quantized activation scratch (max in_dim for qkv/o_proj)
+    xb2: *f32,        // [1024] projection output
+    q: *f32,          // [2048] 16 x 128
+    k_cur: *f32,      // [1024] 8 x 128
+    v_cur: *f32,      // [1024] 8 x 128
+    attn_out: *f32,   // [2048] 16 x 128
+    hb_bf16: *bf16,   // [3072] SwiGLU hidden state (already BF16 for down_proj!)
+    logits: *f32,     // [151936]
+    scores: *f32,     // [16 * Q3_MAX_SEQ] per-head attention scores
+    k_cache: *f32,    // [28 * Q3_MAX_SEQ * 1024]
+    v_cache: *f32,    // [28 * Q3_MAX_SEQ * 1024]
+    cos_tab: *f32,    // [Q3_MAX_SEQ * 64]
+    sin_tab: *f32,    // [Q3_MAX_SEQ * 64]
+}
+
+fn qwen3_state_create() -> Qwen3State {
+    var s: Qwen3State;
+    mem_zero(cast(&s, *u8), sizeof(Qwen3State));
+    s.x        = cast(alloc_aligned64(Q3_DIM * 4), *f32);
+    s.x_bf16   = cast(alloc_aligned64(Q3_Q_DIM * 2), *bf16);
+    s.xb2      = cast(alloc_aligned64(Q3_DIM * 4), *f32);
+    s.q        = cast(alloc_aligned64(Q3_Q_DIM * 4), *f32);
+    s.k_cur    = cast(alloc_aligned64(Q3_KV_DIM * 4), *f32);
+    s.v_cur    = cast(alloc_aligned64(Q3_KV_DIM * 4), *f32);
+    s.attn_out = cast(alloc_aligned64(Q3_Q_DIM * 4), *f32);
+    s.hb_bf16  = cast(alloc_aligned64(Q3_FFN_DIM * 2), *bf16);
+    s.logits   = cast(alloc_aligned64(Q3_VOCAB * 4), *f32);
+    s.scores   = cast(alloc_aligned64(Q3_N_HEADS * Q3_MAX_SEQ * 4), *f32);
+    s.k_cache  = cast(alloc_aligned64(Q3_LAYERS * Q3_MAX_SEQ * Q3_KV_DIM * 4), *f32);
+    s.v_cache  = cast(alloc_aligned64(Q3_LAYERS * Q3_MAX_SEQ * Q3_KV_DIM * 4), *f32);
+    s.cos_tab  = cast(alloc_aligned64(Q3_MAX_SEQ * 64 * 4), *f32);
+    s.sin_tab  = cast(alloc_aligned64(Q3_MAX_SEQ * 64 * 4), *f32);
+
+    // Precompute Split-Half RoPE cos/sin table (theta = 1,000,000, head_dim = 128)
+    var inv_freq: [f32; 64];
+    var i: u64 = 0;
+    while i < 64 {
+        let ex: f32 = cast(i * 2, f32) / 128.0;
+        inv_freq[i] = 1.0 / powf(Q3_ROPE_THETA, ex);
+        i += 1;
+    }
+    var pos: u64 = 0;
+    while pos < Q3_MAX_SEQ {
+        let pf: f32 = cast(pos, f32);
+        i = 0;
+        while i < 64 {
+            let ang: f32 = pf * inv_freq[i];
+            s.cos_tab[pos * 64 + i] = cosf(ang);
+            s.sin_tab[pos * 64 + i] = sinf(ang);
+            i += 1;
+        }
+        pos += 1;
+    }
+    return s;
+}
+
+fn qwen3_state_free(s: *Qwen3State) -> void {
+    free_aligned64(cast(s.x, *u8));
+    free_aligned64(cast(s.x_bf16, *u8));
+    free_aligned64(cast(s.xb2, *u8));
+    free_aligned64(cast(s.q, *u8));
+    free_aligned64(cast(s.k_cur, *u8));
+    free_aligned64(cast(s.v_cur, *u8));
+    free_aligned64(cast(s.attn_out, *u8));
+    free_aligned64(cast(s.hb_bf16, *u8));
+    free_aligned64(cast(s.logits, *u8));
+    free_aligned64(cast(s.scores, *u8));
+    free_aligned64(cast(s.k_cache, *u8));
+    free_aligned64(cast(s.v_cache, *u8));
+    free_aligned64(cast(s.cos_tab, *u8));
+    free_aligned64(cast(s.sin_tab, *u8));
+}
+
+@hot
+@fastmath
+fn attn_compute_head(s: *Qwen3State, layer: u64, pos: u64, h: u64) -> void {
+    let kv_h: u64 = h >> 1; // GQA 16 Q heads : 8 KV heads (2:1)
+    let qh: *const f32 = ptr_add(s.q, h * Q3_HEAD_DIM);
+    let sc: *f32 = ptr_add(s.scores, h * Q3_MAX_SEQ);
+    let layer_off: u64 = layer * Q3_MAX_SEQ * Q3_KV_DIM;
+    let inv_sqrt_d: f32 = 0.08838834764831845; // 1 / sqrt(128)
+
+    var max_s: f32 = -1e30;
+    var t: u64 = 0;
+    while t <= pos {
+        let kh: *const f32 = ptr_add(s.k_cache, layer_off + t * Q3_KV_DIM + kv_h * Q3_HEAD_DIM);
+        var acc: f32x16 = splat(f32x16, 0.0);
+        var d: u64 = 0;
+        while d < Q3_HEAD_DIM {
+            acc = fma(load_unaligned(f32x16, ptr_add(qh, d)), load_unaligned(f32x16, ptr_add(kh, d)), acc);
+            d += 16;
+        }
+        let score: f32 = hsum(acc) * inv_sqrt_d;
+        sc[t] = score;
+        if score > max_s { max_s = score; }
+        t += 1;
+    }
+
+    var sum_e: f32 = 0.0;
+    t = 0;
+    while t <= pos {
+        let e: f32 = expf(sc[t] - max_s);
+        sc[t] = e;
+        sum_e = sum_e + e;
+        t += 1;
+    }
+    let inv_sum: f32 = 1.0 / sum_e;
+
+    var o0: f32x16 = splat(f32x16, 0.0); var o1: f32x16 = splat(f32x16, 0.0);
+    var o2: f32x16 = splat(f32x16, 0.0); var o3: f32x16 = splat(f32x16, 0.0);
+    var o4: f32x16 = splat(f32x16, 0.0); var o5: f32x16 = splat(f32x16, 0.0);
+    var o6: f32x16 = splat(f32x16, 0.0); var o7: f32x16 = splat(f32x16, 0.0);
+    t = 0;
+    while t <= pos {
+        let wv: f32x16 = splat(f32x16, sc[t] * inv_sum);
+        let vh: *const f32 = ptr_add(s.v_cache, layer_off + t * Q3_KV_DIM + kv_h * Q3_HEAD_DIM);
+        o0 = fma(wv, load_unaligned(f32x16, ptr_add(vh, 0)),   o0);
+        o1 = fma(wv, load_unaligned(f32x16, ptr_add(vh, 16)),  o1);
+        o2 = fma(wv, load_unaligned(f32x16, ptr_add(vh, 32)),  o2);
+        o3 = fma(wv, load_unaligned(f32x16, ptr_add(vh, 48)),  o3);
+        o4 = fma(wv, load_unaligned(f32x16, ptr_add(vh, 64)),  o4);
+        o5 = fma(wv, load_unaligned(f32x16, ptr_add(vh, 80)),  o5);
+        o6 = fma(wv, load_unaligned(f32x16, ptr_add(vh, 96)),  o6);
+        o7 = fma(wv, load_unaligned(f32x16, ptr_add(vh, 112)), o7);
+        t += 1;
+    }
+    let dst: *f32 = ptr_add(s.attn_out, h * Q3_HEAD_DIM);
+    store_unaligned(ptr_add(dst, 0),   o0); store_unaligned(ptr_add(dst, 16),  o1);
+    store_unaligned(ptr_add(dst, 32),  o2); store_unaligned(ptr_add(dst, 48),  o3);
+    store_unaligned(ptr_add(dst, 64),  o4); store_unaligned(ptr_add(dst, 80),  o5);
+    store_unaligned(ptr_add(dst, 96),  o6); store_unaligned(ptr_add(dst, 112), o7);
+}
+
+// Lock-free cache-line-aligned epoch spin barrier (eliminates 113 OS kernel waits per token!)
+struct align(64) SpinBarrier {
+    arrived: u64,
+    epoch: u64,
+}
+
+@inline(always)
+fn spin_barrier_wait(bar: *alias SpinBarrier, nt: u64, my_epoch: *u64) -> void {
+    if nt <= 1 { return; }
+    let target: u64 = *my_epoch + 1;
+    let prev: u64 = atomic_add(&bar.arrived, 1, acq_rel);
+    if prev + 1 == nt {
+        atomic_store(&bar.arrived, 0, relaxed);
+        atomic_store(&bar.epoch, target, release);
+    } else {
+        while atomic_load(&bar.epoch, acquire) < target {}
+    }
+    *my_epoch = target;
+}
+
+struct Qwen3ForwardCtx {
+    m: *const Qwen3Model,
+    s: *Qwen3State,
+    bar: *SpinBarrier,
+    nt: u64,
+    token: u32,
+    pos: u64,
+    compute_logits: bool,
+}
+
+// Single-dispatch full 28-layer Transformer worker:
+// All threads stay hot in user space across all 28 layers + lm_head (1 OS dispatch per token instead of 113!).
+@hot
+@fastmath
+fn qwen3_forward_worker(raw_ctx: *u8, wid: u64) -> void {
+    let ctx: *alias Qwen3ForwardCtx = cast(raw_ctx, *alias Qwen3ForwardCtx);
+    let m: *const Qwen3Model = ctx.m;
+    let s: *Qwen3State = ctx.s;
+    let bar: *alias SpinBarrier = ctx.bar;
+    let nt: u64 = ctx.nt;
+    let pos: u64 = ctx.pos;
+    var my_ep: u64 = 0;
+
+    // 1. Thread 0 loads token embedding (BF16 -> F32)
+    if wid == 0 {
+        let emb: *const bf16 = ptr_add(m.embed_tokens, cast(ctx.token, u64) * Q3_DIM);
+        var i: u64 = 0;
+        while i < Q3_DIM {
+            store_aligned(ptr_add(s.x, i), cast(load_unaligned(bf16x16, ptr_add(emb, i)), f32x16));
+            i += 16;
+        }
+    }
+
+    let cos_p: *const f32 = ptr_add(s.cos_tab, pos * 64);
+    let sin_p: *const f32 = ptr_add(s.sin_tab, pos * 64);
+
+    // Precompute per-thread row ranges once outside the 28-layer loop!
+    let qkv_r0: u64 = (((4096 >> 2) * wid) / nt) << 2;
+    let qkv_r1: u64 = (((4096 >> 2) * (wid + 1)) / nt) << 2;
+    let q_r0: u64 = qkv_r0;
+    let q_r1: u64 = min(qkv_r1, 2048);
+    let k_r0: u64 = max(qkv_r0, 2048);
+    let k_r1: u64 = min(qkv_r1, 3072);
+    let v_r0: u64 = max(qkv_r0, 3072);
+    let v_r1: u64 = min(qkv_r1, 4096);
+
+    let dim_r0: u64 = (((Q3_DIM >> 2) * wid) / nt) << 2;
+    let dim_r1: u64 = (((Q3_DIM >> 2) * (wid + 1)) / nt) << 2;
+    let ffn_r0: u64 = (((Q3_FFN_DIM >> 1) * wid) / nt) << 1;
+    let ffn_r1: u64 = (((Q3_FFN_DIM >> 1) * (wid + 1)) / nt) << 1;
+    let head_0: u64 = (Q3_N_HEADS * wid) / nt;
+    let head_1: u64 = (Q3_N_HEADS * (wid + 1)) / nt;
+    let kvh_0: u64 = (Q3_N_KV_HEADS * wid) / nt;
+    let kvh_1: u64 = (Q3_N_KV_HEADS * (wid + 1)) / nt;
+
+    var l: u64 = 0;
+    while l < Q3_LAYERS {
+        let lw: *const Qwen3LayerWeights = &m.layers[l];
+
+        // 2a. Pre-Attention RMSNorm -> x_bf16
+        if wid == 0 {
+            rmsnorm_to_bf16(s.x, lw.input_norm, s.x_bf16, Q3_DIM);
+        }
+        spin_barrier_wait(bar, nt, &my_ep);
+
+        // 2b. Fused QKV projection
+        if q_r0 < q_r1 { matvec_bf16_rows(lw.wq, s.x_bf16, s.q, Q3_DIM, q_r0, q_r1); }
+        if k_r0 < k_r1 { matvec_bf16_rows(lw.wk, s.x_bf16, s.k_cur, Q3_DIM, k_r0 - 2048, k_r1 - 2048); }
+        if v_r0 < v_r1 { matvec_bf16_rows(lw.wv, s.x_bf16, s.v_cur, Q3_DIM, v_r0 - 3072, v_r1 - 3072); }
+        spin_barrier_wait(bar, nt, &my_ep);
+
+        // 2c. Parallel per-head QK-Norm + Split-Half RoPE + KV Cache store
+        var h: u64 = head_0;
+        while h < head_1 {
+            qknorm_and_rope_head(ptr_add(s.q, h * Q3_HEAD_DIM), lw.q_norm, cos_p, sin_p);
+            h += 1;
+        }
+        let kv_dst_base: u64 = (l * Q3_MAX_SEQ + pos) * Q3_KV_DIM;
+        h = kvh_0;
+        while h < kvh_1 {
+            let off: u64 = h * Q3_HEAD_DIM;
+            qknorm_and_rope_head(ptr_add(s.k_cur, off), lw.k_norm, cos_p, sin_p);
+            mem_copy(cast(ptr_add(s.k_cache, kv_dst_base + off), *u8), cast(ptr_add(s.k_cur, off), *const u8), Q3_HEAD_DIM * 4);
+            mem_copy(cast(ptr_add(s.v_cache, kv_dst_base + off), *u8), cast(ptr_add(s.v_cur, off), *const u8), Q3_HEAD_DIM * 4);
+            h += 1;
+        }
+        spin_barrier_wait(bar, nt, &my_ep);
+
+        // 2d. Parallel Multi-head GQA Attention + quantize attn_out -> x_bf16
+        h = head_0;
+        while h < head_1 {
+            attn_compute_head(s, l, pos, h);
+            let off: u64 = h * Q3_HEAD_DIM;
+            f32_to_bf16_vec(ptr_add(s.attn_out, off), ptr_add(s.x_bf16, off), Q3_HEAD_DIM);
+            h += 1;
+        }
+        spin_barrier_wait(bar, nt, &my_ep);
+
+        // 2e. Output projection (o_proj) + Residual Add
+        if dim_r0 < dim_r1 {
+            matvec_bf16_rows(lw.wo, s.x_bf16, s.xb2, Q3_Q_DIM, dim_r0, dim_r1);
+            var r: u64 = dim_r0;
+            while r < dim_r1 { s.x[r] = s.x[r] + s.xb2[r]; r += 1; }
+        }
+        spin_barrier_wait(bar, nt, &my_ep);
+
+        // 2f. Post-Attention RMSNorm -> x_bf16
+        if wid == 0 {
+            rmsnorm_to_bf16(s.x, lw.post_norm, s.x_bf16, Q3_DIM);
+        }
+        spin_barrier_wait(bar, nt, &my_ep);
+
+        // 2g. Fused Gate + Up + SwiGLU -> hb_bf16
+        if ffn_r0 < ffn_r1 {
+            matvec_gate_up_swiglu_rows(lw.w_gate, lw.w_up, s.x_bf16, s.hb_bf16, Q3_DIM, ffn_r0, ffn_r1);
+        }
+        spin_barrier_wait(bar, nt, &my_ep);
+
+        // 2h. Down projection (down_proj) + Residual Add
+        if dim_r0 < dim_r1 {
+            matvec_bf16_rows(lw.w_down, s.hb_bf16, s.xb2, Q3_FFN_DIM, dim_r0, dim_r1);
+            var r: u64 = dim_r0;
+            while r < dim_r1 { s.x[r] = s.x[r] + s.xb2[r]; r += 1; }
+        }
+        spin_barrier_wait(bar, nt, &my_ep);
+
+        l += 1;
+    }
+
+    // 3. Final RMSNorm + lm_head (151,936 x 1024)
+    if ctx.compute_logits {
+        if wid == 0 {
+            rmsnorm_to_bf16(s.x, m.final_norm, s.x_bf16, Q3_DIM);
+        }
+        spin_barrier_wait(bar, nt, &my_ep);
+        let lm_r0: u64 = (((Q3_VOCAB >> 2) * wid) / nt) << 2;
+        let lm_r1: u64 = (((Q3_VOCAB >> 2) * (wid + 1)) / nt) << 2;
+        if lm_r0 < lm_r1 {
+            matvec_bf16_rows(m.lm_head, s.x_bf16, s.logits, Q3_DIM, lm_r0, lm_r1);
+        }
+    }
+}
+
+fn qwen3_forward(
+    m: *const Qwen3Model,
+    s: *Qwen3State,
+    pool: *ThreadPool,
+    nt: u64,
+    token: u32,
+    pos: u64,
+    compute_logits: bool,
+) -> void {
+    var bar: SpinBarrier;
+    bar.arrived = 0;
+    bar.epoch = 0;
+    var ctx: Qwen3ForwardCtx = Qwen3ForwardCtx {
+        m: m, s: s, bar: &bar, nt: nt, token: token, pos: pos, compute_logits: compute_logits,
+    };
+    thread_pool_run(pool, qwen3_forward_worker, cast(&ctx, *alias u8));
+}

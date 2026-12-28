@@ -1,0 +1,298 @@
+// examples/qwen3/main.lane — 100% Pure-Lane Qwen3-0.6B BF16 LLM Inference Engine!
+// Zero Python, zero external ML libraries, zero weight conversion (direct safetensors mmap + AVX-512 vdpbf16ps).
+// Compiles cleanly with standalone `lanec`!
+import "std/mem.lane";
+import "std/io.lane";
+import "std/time.lane";
+import "std/rand.lane";
+import "std/thread.lane";
+import "safetensors.lane";
+import "tokenizer.lane";
+import "kernels.lane";
+
+extern "C" fn fflush(stream: *u8) -> i32;
+extern "C" fn fwrite(ptr: *const u8, size: u64, count: u64, stream: *u8) -> u64;
+extern "C" fn atof(s: *const u8) -> f64;
+extern "C" fn atoi(s: *const u8) -> i32;
+
+@cfg(windows)
+extern "C" fn SetConsoleOutputCP(cp: u32) -> i32;
+@cfg(windows)
+extern "C" fn GetStdHandle(id: i32) -> *u8;
+@cfg(windows)
+extern "C" fn WriteFile(h: *u8, buf: *const u8, len: u32, written: *u32, ov: *u8) -> i32;
+
+@cfg(windows)
+fn enable_utf8_stdout() -> void {
+    SetConsoleOutputCP(65001);
+}
+
+@cfg(windows)
+fn write_stdout_bytes(data: *const u8, len: u64) -> void {
+    if len == 0 { return; }
+    // STD_OUTPUT_HANDLE = -11
+    let h: *u8 = GetStdHandle(-11);
+    var wr: u32 = 0;
+    WriteFile(h, data, cast(len, u32), &wr, null);
+}
+
+@cfg(posix)
+extern "C" fn write(fd: i32, buf: *const u8, count: u64) -> i64;
+
+@cfg(posix)
+fn enable_utf8_stdout() -> void {
+}
+
+@cfg(posix)
+fn write_stdout_bytes(data: *const u8, len: u64) -> void {
+    if len == 0 { return; }
+    write(1, data, len);
+}
+
+fn cstr_eq(a: *const u8, b: *const u8) -> bool {
+    let na: u64 = cstr_len(a);
+    let nb: u64 = cstr_len(b);
+    if na != nb { return false; }
+    return mem_eq(a, b, na);
+}
+
+// ==================== Greedy & Top-K / Top-P Sampling ====================
+
+fn sample_argmax(logits: *const f32, n: u64) -> u32 {
+    var best_i: u64 = 0;
+    var best_v: f32 = logits[0];
+    var i: u64 = 1;
+    while i < n {
+        if logits[i] > best_v {
+            best_v = logits[i];
+            best_i = i;
+        }
+        i += 1;
+    }
+    return cast(best_i, u32);
+}
+
+// Fast Top-K (K=40) + Top-P nucleus sampling in O(V) with zero full-vocab sort!
+fn sample_top_kp(logits: *const f32, n: u64, temp: f32, top_p: f32, rng: *u32) -> u32 {
+    if temp <= 1e-4 { return sample_argmax(logits, n); }
+    let K: u64 = 40;
+    var top_val: [f32; 40];
+    var top_idx: [u32; 40];
+    var k: u64 = 0;
+    while k < K { top_val[k] = -1e30; top_idx[k] = 0; k += 1; }
+
+    var min_pos: u64 = 0;
+    var min_v: f32 = -1e30;
+    var i: u64 = 0;
+    while i < n {
+        let v: f32 = logits[i];
+        if v > min_v {
+            top_val[min_pos] = v;
+            top_idx[min_pos] = cast(i, u32);
+            // Re-find minimum inside tiny 40-element buffer
+            min_v = top_val[0];
+            min_pos = 0;
+            var j: u64 = 1;
+            while j < K {
+                if top_val[j] < min_v { min_v = top_val[j]; min_pos = j; }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+
+    // Insertion-sort descending by logit
+    var a: u64 = 1;
+    while a < K {
+        let kv: f32 = top_val[a];
+        let ki: u32 = top_idx[a];
+        var b: u64 = a;
+        while b > 0 && top_val[b - 1] < kv {
+            top_val[b] = top_val[b - 1];
+            top_idx[b] = top_idx[b - 1];
+            b -= 1;
+        }
+        top_val[b] = kv;
+        top_idx[b] = ki;
+        a += 1;
+    }
+
+    // Softmax over top-K with temperature
+    let inv_t: f32 = 1.0 / temp;
+    let max_l: f32 = top_val[0];
+    var probs: [f32; 40];
+    var sum_p: f32 = 0.0;
+    k = 0;
+    while k < K {
+        let p: f32 = expf((top_val[k] - max_l) * inv_t);
+        probs[k] = p;
+        sum_p = sum_p + p;
+        k += 1;
+    }
+
+    // Apply Top-P cutoff
+    var cum: f32 = 0.0;
+    var cutoff: u64 = K;
+    k = 0;
+    while k < K {
+        probs[k] = probs[k] / sum_p;
+        cum = cum + probs[k];
+        if cum >= top_p { cutoff = k + 1; break; }
+        k += 1;
+    }
+
+    let r: f32 = rand_f32(rng) * cum;
+    var acc: f32 = 0.0;
+    k = 0;
+    while k < cutoff {
+        acc = acc + probs[k];
+        if r <= acc { return top_idx[k]; }
+        k += 1;
+    }
+    return top_idx[0];
+}
+
+// ==================== ChatML Prompt Builder ====================
+
+fn build_chatml_prompt(
+    tok: *const Qwen3Tokenizer,
+    user_prompt: *const u8,
+    enable_think: bool,
+    out_ids: *u32,
+    max_out: u64,
+) -> u64 {
+    var cnt: u64 = 0;
+    // <|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n
+    out_ids[cnt] = TOK_IM_START; cnt += 1;
+    let u_hdr: *const u8 = "user\n";
+    tok_encode_text(tok, u_hdr, cstr_len(u_hdr), out_ids, &cnt, max_out);
+    tok_encode_text(tok, user_prompt, cstr_len(user_prompt), out_ids, &cnt, max_out);
+    out_ids[cnt] = TOK_EOS_IM_END; cnt += 1;
+    let nl: *const u8 = "\n";
+    tok_encode_text(tok, nl, 1, out_ids, &cnt, max_out);
+    out_ids[cnt] = TOK_IM_START; cnt += 1;
+    let a_hdr: *const u8 = "assistant\n";
+    tok_encode_text(tok, a_hdr, cstr_len(a_hdr), out_ids, &cnt, max_out);
+
+    if !enable_think {
+        // Official Qwen3 no-think prefix: <think>\n\n</think>\n\n
+        out_ids[cnt] = TOK_THINK_OPEN; cnt += 1;
+        let nl2: *const u8 = "\n\n";
+        tok_encode_text(tok, nl2, 2, out_ids, &cnt, max_out);
+        out_ids[cnt] = TOK_THINK_CLOSE; cnt += 1;
+        tok_encode_text(tok, nl2, 2, out_ids, &cnt, max_out);
+    }
+    return cnt;
+}
+
+fn main(argc: i32, argv: **u8) -> i32 {
+    enable_utf8_stdout();
+
+    var model_path: *const u8 = "examples/qwen3/models/model.safetensors";
+    var tok_path: *const u8 = "examples/qwen3/models/tokenizer.bin";
+    var prompt_file: *const u8 = null;
+    var prompt: *const u8 = "日本の四季の魅力について、3つのポイントで簡潔に教えてください。";
+    var prompt_buf: *u8 = null;
+    var max_tokens: u64 = 160;
+    var temp: f32 = 0.0;
+    var top_p: f32 = 0.95;
+    var enable_think: bool = false;
+    var req_threads: u64 = 0;
+    var seed: u32 = 12345;
+
+    var i: i32 = 1;
+    while i < argc {
+        let a: *const u8 = argv[i];
+        if cstr_eq(a, "--model") && i + 1 < argc { i += 1; model_path = argv[i]; }
+        else if cstr_eq(a, "--tok") && i + 1 < argc { i += 1; tok_path = argv[i]; }
+        else if cstr_eq(a, "--prompt-file") && i + 1 < argc { i += 1; prompt_file = argv[i]; }
+        else if cstr_eq(a, "--max-tokens") && i + 1 < argc { i += 1; max_tokens = cast(atoi(argv[i]), u64); }
+        else if cstr_eq(a, "--temp") && i + 1 < argc { i += 1; temp = cast(atof(argv[i]), f32); }
+        else if cstr_eq(a, "--top-p") && i + 1 < argc { i += 1; top_p = cast(atof(argv[i]), f32); }
+        else if cstr_eq(a, "--threads") && i + 1 < argc { i += 1; req_threads = cast(atoi(argv[i]), u64); }
+        else if cstr_eq(a, "--seed") && i + 1 < argc { i += 1; seed = cast(atoi(argv[i]), u32); }
+        else if cstr_eq(a, "--think") { enable_think = true; }
+        else if cstr_eq(a, "--no-think") { enable_think = false; }
+        else { prompt = a; }
+        i += 1;
+    }
+
+    if prompt_file != null {
+        var plen_f: u64 = 0;
+        prompt_buf = io_read_file(prompt_file, &plen_f);
+        if prompt_buf != null {
+            while plen_f > 0 && (prompt_buf[plen_f - 1] == '\n' || prompt_buf[plen_f - 1] == '\r') {
+                plen_f -= 1;
+                prompt_buf[plen_f] = '\0';
+            }
+            prompt = prompt_buf;
+        }
+    }
+
+    let t_load0: f64 = time_now_ms();
+    var model: Qwen3Model = qwen3_load_model(model_path);
+    var tok: Qwen3Tokenizer = tok_load(tok_path);
+    var state: Qwen3State = qwen3_state_create();
+    let nt_default: u64 = max(thread_cpu_count() >> 1, 1);
+    let nt: u64 = select(req_threads > 0, req_threads, nt_default);
+    var pool: ThreadPool = thread_pool_create(nt);
+    let load_ms: f64 = time_now_ms() - t_load0;
+
+    printf("Lane v1.2 Pure-Lane Qwen3-0.6B BF16 Engine (%llu threads | mmap+init %.1f ms)\n", nt, load_ms);
+    printf("Prompt: ");
+    fflush(null);
+    write_stdout_bytes(prompt, cstr_len(prompt));
+    printf("\n---\n");
+    fflush(null);
+
+    var prompt_ids: [u32; 1024];
+    let n_prompt: u64 = build_chatml_prompt(&tok, prompt, enable_think, &prompt_ids[0], 1024);
+
+    // 1. Prompt Prefill
+    let t_pf0: f64 = time_now_ms();
+    var pos: u64 = 0;
+    while pos < n_prompt {
+        let need_logits: bool = (pos + 1 == n_prompt);
+        qwen3_forward(&model, &state, &pool, nt, prompt_ids[pos], pos, need_logits);
+        pos += 1;
+    }
+    let pf_ms: f64 = time_now_ms() - t_pf0;
+
+    // 2. Autoregressive Token Decode (live UTF-8 streaming!)
+    var next_tok: u32 = sample_top_kp(state.logits, Q3_VOCAB, temp, top_p, &seed);
+    var gen_cnt: u64 = 0;
+    let t_dec0: f64 = time_now_ms();
+
+    while gen_cnt < max_tokens && pos < Q3_MAX_SEQ {
+        if next_tok == TOK_EOS_IM_END || next_tok == TOK_EOS_EOT { break; }
+        var plen: u64 = 0;
+        let piece: *const u8 = tok_decode_piece(&tok, next_tok, &plen);
+        write_stdout_bytes(piece, plen);
+        gen_cnt += 1;
+
+        if gen_cnt >= max_tokens { break; }
+        qwen3_forward(&model, &state, &pool, nt, next_tok, pos, true);
+        pos += 1;
+        next_tok = sample_top_kp(state.logits, Q3_VOCAB, temp, top_p, &seed);
+    }
+    let dec_ms: f64 = time_now_ms() - t_dec0;
+
+    let pf_tps: f64 = cast(n_prompt, f64) / (pf_ms * 1e-3);
+    let dec_steps: u64 = select(gen_cnt > 1, gen_cnt - 1, 1);
+    let dec_tps: f64 = cast(dec_steps, f64) / (dec_ms * 1e-3);
+    let ms_per_tok: f64 = dec_ms / cast(dec_steps, f64);
+    // Active BF16 weight bytes read per decode step: 28*(12+18)MB + lm_head 311MB = 1.151 GB
+    let bw_gbs: f64 = (1.15116 * cast(dec_steps, f64)) / (dec_ms * 1e-3);
+
+    printf("\n---\n");
+    printf("Prefill : %llu tok in %.1f ms (%.1f tok/s)\n", n_prompt, pf_ms, pf_tps);
+    printf("Decode  : %llu tok in %.1f ms (%.1f tok/s | %.2f ms/tok | %.1f GB/s eff. BW)\n",
+        gen_cnt, dec_ms, dec_tps, ms_per_tok, bw_gbs);
+
+    if prompt_buf != null { free_bytes(prompt_buf); }
+    thread_pool_destroy(&pool);
+    qwen3_state_free(&state);
+    tok_free(&tok);
+    qwen3_free_model(&model);
+    return 0;
+}
