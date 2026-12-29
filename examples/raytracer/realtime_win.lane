@@ -228,7 +228,7 @@ fn main() -> i32 {
     let win_h: i32 = rect.bottom - rect.top;
 
     let hwnd: *u8 = CreateWindowExA(
-        0, cls_name, "Lane AVX-512 Realtime 3D Raytracer",
+        0, cls_name, "Lane 16-Wide SIMD Realtime 3D Raytracer",
         style,
         100, 80, win_w, win_h,
         null_p, null_p, hInst, null_p,
@@ -308,7 +308,7 @@ fn main() -> i32 {
     var title_buf: [u8; 256];
     var msg: MSG;
 
-    printf("Lane AVX-512 Realtime 3D Raytracer started (%llux%llu, %llu threads)\n", width, height, threads);
+    printf("Lane 16-Wide SIMD Realtime 3D Raytracer started (%llux%llu, %llu threads)\n", width, height, threads);
     printf("Controls: Left-Drag/Arrows=Look, WASD+QE=Move, 1=1xAA, 2=4xAA, Space=Orbit, R=Reset, Esc=Quit\n");
 
     loop {
@@ -455,7 +455,7 @@ fn main() -> i32 {
             let avg_rt: f64 = render_ms_acc / cast(fps_frames, f64);
             snprintf(
                 &title_buf[0], 256,
-                "Lane AVX-512 3D Raytracer | %llux%llu %uxAA | %.1f FPS (render %.2f ms) | %lluT | Drag/WASD | 1:1xAA 2:4xAA | Space:Orbit | Esc:Quit",
+                "Lane SIMD 3D Raytracer | %llux%llu %uxAA | %.1f FPS (render %.2f ms) | %lluT | Drag/WASD | 1:1xAA 2:4xAA | Space:Orbit | Esc:Quit",
                 width, height, job.aa_mode, fps, avg_rt, threads,
             );
             SetWindowTextA(hwnd, &title_buf[0]);

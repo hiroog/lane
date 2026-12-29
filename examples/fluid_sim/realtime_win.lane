@@ -336,7 +336,7 @@ fn main(argc: i32, argv: **u8) -> i32 {
     var rect: RECT = RECT { left: 0, top: 0, right: cast(width, i32), bottom: cast(height, i32) };
     AdjustWindowRect(&rect, WS_OVERLAPPEDWINDOW, 0);
     let hwnd: *u8 = CreateWindowExA(
-        0, cls_name, "Lane v0.6 AVX-512 Realtime Fluid Simulator (20,480 Particles)",
+        0, cls_name, "Lane v0.6 16-Wide SIMD Realtime Fluid Simulator (20,480 Particles)",
         WS_OVERLAPPEDWINDOW, 80, 60, rect.right - rect.left, rect.bottom - rect.top,
         null, null, hInst, null,
     );

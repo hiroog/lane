@@ -321,7 +321,7 @@ fn main(argc: i32, argv: **u8) -> i32 {
         let gpairs_s: f64 = (pairs / (best_phys * 1.0e-3)) * 1.0e-9;
         let gflops: f64 = gpairs_s * 20.0;
         let tot_ms: f64 = best_phys + best_rend;
-        printf("Lane AVX-512 3D N-Body Galaxy Collision (%llu stars, exact O(N^2), %lluT)\n", sim.count, threads);
+        printf("Lane 16-Wide SIMD 3D N-Body Galaxy Collision (%llu stars, exact O(N^2), %lluT)\n", sim.count, threads);
         printf("  Physics (exact N^2) : %6.3f ms (%5.2f Gpairs/s | %6.1f GFLOP/s)\n", best_phys, gpairs_s, gflops);
         printf("  HDR Glow + ACES     : %6.3f ms (1280x720 BGRA)\n", best_rend);
         printf("  Total Frame         : %6.3f ms (%6.1f FPS)\n", tot_ms, 1000.0 / tot_ms);
@@ -358,7 +358,7 @@ fn main(argc: i32, argv: **u8) -> i32 {
     var rect: RECT = RECT { left: 0, top: 0, right: cast(width, i32), bottom: cast(height, i32) };
     AdjustWindowRect(&rect, style, 0);
     let hwnd: *u8 = CreateWindowExA(
-        0, cls_name, "Lane AVX-512 3D Galaxy Collision Simulator (16,384 Stars)",
+        0, cls_name, "Lane 16-Wide SIMD 3D Galaxy Collision Simulator (16,384 Stars)",
         style, 80, 60, rect.right - rect.left, rect.bottom - rect.top,
         null_p, null_p, hInst, null_p,
     );
@@ -405,7 +405,7 @@ fn main(argc: i32, argv: **u8) -> i32 {
     var msg: MSG;
     var cl_rect: RECT;
 
-    printf("Lane AVX-512 3D Galaxy Collision started (%llu stars, %llu threads)\n", sim.count, threads);
+    printf("Lane 16-Wide SIMD 3D Galaxy Collision started (%llu stars, %llu threads)\n", sim.count, threads);
     printf("Controls: Left-Drag/Arrows=Orbit, Wheel/WS=Zoom, Right-Drag=Black Hole!, 1/2/3=8k/16k/32k, M=Mode, T=Trails, Space=Pause, R=Reset, Esc=Quit\n");
 
     loop {
@@ -543,7 +543,7 @@ fn main(argc: i32, argv: **u8) -> i32 {
             let gflops: f64 = select(avg_p > 0.001, (pairs / (avg_p * 1.0e-3)) * 20.0e-9, 0.0);
             snprintf(
                 &title_buf[0], 256,
-                "Lane AVX-512 N-Body Galaxy (%llu Stars, Mode %u) | %.1f FPS | Phys %.2f ms (%.0f GFLOP/s) | %lluT | L-Drag:Orbit R-Drag:BlackHole 1/2/3:Stars M:Mode T:Trails",
+                "Lane SIMD N-Body Galaxy (%llu Stars, Mode %u) | %.1f FPS | Phys %.2f ms (%.0f GFLOP/s) | %lluT | L-Drag:Orbit R-Drag:BlackHole 1/2/3:Stars M:Mode T:Trails",
                 sim.count, cur_scenario + 1, fps, avg_p, gflops, threads,
             );
             SetWindowTextA(hwnd, &title_buf[0]);

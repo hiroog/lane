@@ -175,7 +175,7 @@ fn run_size(M: u64, N: u64, K: u64, iters_mt: u64, run_1t: bool, pool_phys: *Thr
     job.next_tile = 0;
     thread_pool_run(pool_all, pack_b_all_worker, cast(&job, *alias u8));
 
-    printf("Lane v1.2 AVX-512 BF16 GEMM (M=%llu N=%llu K=%llu, MR=6xNR=64, 2xK-unroll)\n", M, N, K);
+    printf("Lane v1.2 BF16 SIMD GEMM (M=%llu N=%llu K=%llu, MR=6xNR=64, 2xK-unroll)\n", M, N, K);
 
     var ok: bool = true;
     if run_1t {

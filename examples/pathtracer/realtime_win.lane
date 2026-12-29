@@ -340,7 +340,7 @@ fn main(argc: i32, argv: **u8) -> i32 {
 
         let interactive_ms: f64 = best_1spp + best_denoise;
         let m_samples_s: f64 = (cast(width * height, f64) / (best_1spp * 1.0e-3)) * 1.0e-6;
-        printf("Lane v0.6 AVX-512 Realtime Path Tracer (Cornell Gallery, 1280x720, %lluT)\n", threads);
+        printf("Lane v0.6 16-Wide SIMD Realtime Path Tracer (Cornell Gallery, 1280x720, %lluT)\n", threads);
         printf("  Path Trace (1 spp, 7b+NEE) : %6.2f ms (%6.1f M primary paths/s)\n", best_1spp, m_samples_s);
         printf("  3-Pass Denoise + ACES      : %6.2f ms\n", best_denoise);
         printf("  Interactive 1 spp + Denoise: %6.2f ms (%6.1f FPS)\n", interactive_ms, 1000.0 / interactive_ms);
@@ -376,7 +376,7 @@ fn main(argc: i32, argv: **u8) -> i32 {
     var rect: RECT = RECT { left: 0, top: 0, right: cast(width, i32), bottom: cast(height, i32) };
     AdjustWindowRect(&rect, WS_OVERLAPPEDWINDOW, 0);
     let hwnd: *u8 = CreateWindowExA(
-        0, cls_name, "Lane v0.6 AVX-512 Realtime Path Tracer (Global Illumination)",
+        0, cls_name, "Lane v0.6 16-Wide SIMD Realtime Path Tracer (Global Illumination)",
         WS_OVERLAPPEDWINDOW, 80, 60, rect.right - rect.left, rect.bottom - rect.top,
         null, null, hInst, null,
     );
@@ -427,7 +427,7 @@ fn main(argc: i32, argv: **u8) -> i32 {
     var msg: MSG;
     var cl_rect: RECT;
 
-    printf("Lane v0.6 AVX-512 Realtime Path Tracer started (%llux%llu, %llu threads)\n", width, height, threads);
+    printf("Lane v0.6 16-Wide SIMD Realtime Path Tracer started (%llux%llu, %llu threads)\n", width, height, threads);
     printf("Controls: Left-Drag/Arrows=Look, WASD+QE=Fly, Space=Denoiser, F=DOF Bokeh, L=Lighting Mood, 1/2/3=1/2/4 spp, R=Reset, Esc=Quit\n");
 
     while running {
