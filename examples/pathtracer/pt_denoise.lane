@@ -2,6 +2,9 @@
 import "pt_scene.lane";
 import "pt_trace.lane";
 
+const BAND_ROWS: u64 = 24; // rows a worker denoises at a time
+const RING_ROWS: u64 = 16; // rows kept per intermediate pass (power of two, > 2 * largest step)
+
 struct align(64) AtomicRowCounter {
     next_row: u64,
 }
@@ -12,38 +15,48 @@ struct align(64) PtJob {
     cam: *const PtCamera,
     buf: *PtBuffers,
     strip_rows: u64,
-    phase: u32,        // 0 = path trace + accumulate, 1 = atrous denoise pass, 2 = ACES tonemap -> BGRA
+    phase: u32,        // 0 = path trace + accumulate, 1 = denoise + ACES tonemap -> BGRA
     frame_seed: u32,
     spp_step: u32,     // samples to trace this frame (1, 2, or 4)
     total_spp: u32,    // total accumulated samples after this frame
     write_gbuf: u32,   // 1 on first frame after camera move
-    denoise_step: i32, // 1, 2, or 4 for À-Trous pass
-    denoise_src_is_lin: u32, // 1 = read lin -> write tmp, 0 = read tmp -> write lin
+    passes: u32,       // À-Trous passes before the tonemap (0, 2 or 3)
     color_phi: f32,    // edge-stopping color sensitivity
     wide_simd: bool,   // trace 16 paths at a time instead of 8 (512-bit SIMD available)
 }
 
-fn pt_buffers_create(width: u64, height: u64) -> PtBuffers {
+// Scratch floats one denoise worker needs: 2 intermediate RGB passes of RING_ROWS rows, 1 RGB output row,
+// and 3 passes of weight rows (1 + 3 directions * 8 rows)
+fn pt_ring_floats(width: u64) -> u64 {
+    let row: u64 = width + 80;
+    return 6 * (RING_ROWS * width + 80) + 3 * row + 3 * (25 * row + 48) + 1024;
+}
+
+fn pt_buffers_create(width: u64, height: u64, workers: u64) -> PtBuffers {
     let n: u64 = width * height;
-    let fb: u64 = n * 4;
+    // Planes start 448 bytes apart within a page, so the same pixel of every plane does not compete
+    // for one L1 cache set
+    let plane: u64 = ((n * 4 + 4095) & ~cast(4095, u64)) + 4096 + 448;
+    let ring: u64 = pt_ring_floats(width);
+    let block: *u8 = alloc_aligned64(plane * 14 + ring * workers * 4);
     var b: PtBuffers;
-    b.acc_r   = cast(alloc_aligned64(fb), *f32);
-    b.acc_g   = cast(alloc_aligned64(fb), *f32);
-    b.acc_b   = cast(alloc_aligned64(fb), *f32);
-    b.lin_r   = cast(alloc_aligned64(fb), *f32);
-    b.lin_g   = cast(alloc_aligned64(fb), *f32);
-    b.lin_b   = cast(alloc_aligned64(fb), *f32);
-    b.tmp_r   = cast(alloc_aligned64(fb), *f32);
-    b.tmp_g   = cast(alloc_aligned64(fb), *f32);
-    b.tmp_b   = cast(alloc_aligned64(fb), *f32);
-    b.g_nx    = cast(alloc_aligned64(fb), *f32);
-    b.g_ny    = cast(alloc_aligned64(fb), *f32);
-    b.g_nz    = cast(alloc_aligned64(fb), *f32);
-    b.g_depth = cast(alloc_aligned64(fb), *f32);
-    b.g_alb_r = cast(alloc_aligned64(fb), *f32);
-    b.g_alb_g = cast(alloc_aligned64(fb), *f32);
-    b.g_alb_b = cast(alloc_aligned64(fb), *f32);
-    b.fb_bgra = cast(alloc_aligned64(fb), *u32);
+    b.block   = block;
+    b.acc_r   = cast(ptr_add(block, plane * 0), *f32);
+    b.acc_g   = cast(ptr_add(block, plane * 1), *f32);
+    b.acc_b   = cast(ptr_add(block, plane * 2), *f32);
+    b.lin_r   = cast(ptr_add(block, plane * 3), *f32);
+    b.lin_g   = cast(ptr_add(block, plane * 4), *f32);
+    b.lin_b   = cast(ptr_add(block, plane * 5), *f32);
+    b.g_nx    = cast(ptr_add(block, plane * 6), *f32);
+    b.g_ny    = cast(ptr_add(block, plane * 7), *f32);
+    b.g_nz    = cast(ptr_add(block, plane * 8), *f32);
+    b.g_depth = cast(ptr_add(block, plane * 9), *f32);
+    b.g_alb_r = cast(ptr_add(block, plane * 10), *f32);
+    b.g_alb_g = cast(ptr_add(block, plane * 11), *f32);
+    b.g_alb_b = cast(ptr_add(block, plane * 12), *f32);
+    b.fb_bgra = cast(ptr_add(block, plane * 13), *u32);
+    b.rings   = cast(ptr_add(block, plane * 14), *f32);
+    b.ring_floats = ring;
     b.width   = width;
     b.height  = height;
     b.npixels = n;
@@ -52,23 +65,7 @@ fn pt_buffers_create(width: u64, height: u64) -> PtBuffers {
 }
 
 fn pt_buffers_destroy(b: *PtBuffers) -> void {
-    free_aligned64(cast(b.acc_r, *u8));
-    free_aligned64(cast(b.acc_g, *u8));
-    free_aligned64(cast(b.acc_b, *u8));
-    free_aligned64(cast(b.lin_r, *u8));
-    free_aligned64(cast(b.lin_g, *u8));
-    free_aligned64(cast(b.lin_b, *u8));
-    free_aligned64(cast(b.tmp_r, *u8));
-    free_aligned64(cast(b.tmp_g, *u8));
-    free_aligned64(cast(b.tmp_b, *u8));
-    free_aligned64(cast(b.g_nx, *u8));
-    free_aligned64(cast(b.g_ny, *u8));
-    free_aligned64(cast(b.g_nz, *u8));
-    free_aligned64(cast(b.g_depth, *u8));
-    free_aligned64(cast(b.g_alb_r, *u8));
-    free_aligned64(cast(b.g_alb_g, *u8));
-    free_aligned64(cast(b.g_alb_b, *u8));
-    free_aligned64(cast(b.fb_bgra, *u8));
+    free_aligned64(b.block);
 }
 
 @fastmath
@@ -84,230 +81,14 @@ fn pt_buffers_clear_acc(b: *PtBuffers) -> void {
     }
 }
 
-// Phase 1: G-Buffer Guided Edge-Aware 3x3 À-Trous Wavelet Denoiser Pass!
-// Smooths diffuse GI noise into silky light while keeping sphere silhouettes, shadows, and corners razor-sharp!
-const KERNEL_3X3: [f32; 9] = [
-    0.0625, 0.125, 0.0625,
-    0.1250, 0.250, 0.1250,
-    0.0625, 0.125, 0.0625,
-];
-
-@inline(never)
-@fastmath
-fn pt_atrous_pixel_scalar(
-    sr: *const f32, sg: *const f32, sb: *const f32,
-    gnx: *const f32, gny: *const f32, gnz: *const f32,
-    gd: *const f32, gar: *const f32, gag: *const f32, gab: *const f32,
-    dr: *f32, dg: *f32, db: *f32,
-    xi: i64, yi: i64, w: i64, h: i64, wu: u64, st: i64, color_phi: f32,
-) -> void {
-    let p: u64 = cast(yi, u64) * wu + cast(xi, u64);
-    let cr0: f32 = sr[p]; let cg0: f32 = sg[p]; let cb0: f32 = sb[p];
-    let lum0: f32 = fma(cr0, 0.299, fma(cg0, 0.587, cb0 * 0.114));
-    let nx0: f32 = gnx[p]; let ny0: f32 = gny[p]; let nz0: f32 = gnz[p];
-    let d0: f32  = gd[p];
-    let ar0: f32 = gar[p]; let ag0: f32 = gag[p]; let ab0: f32 = gab[p];
-
-    var sum_r: f32 = cr0 * 0.25;
-    var sum_g: f32 = cg0 * 0.25;
-    var sum_b: f32 = cb0 * 0.25;
-    var sum_w: f32 = 0.25;
-
-    var ky: i64 = -1;
-    var ki: u64 = 0;
-    while ky <= 1 {
-        let qy: i64 = min(max(yi + ky * st, 0), h - 1);
-        let qrow: u64 = cast(qy, u64) * wu;
-        var kx: i64 = -1;
-        while kx <= 1 {
-            if kx != 0 || ky != 0 {
-                let qx: i64 = min(max(xi + kx * st, 0), w - 1);
-                let q: u64 = qrow + cast(qx, u64);
-                let nd: f32 = max(fma(nx0, gnx[q], fma(ny0, gny[q], nz0 * gnz[q])), 0.0);
-                let nd2: f32 = nd * nd;
-                let nd4: f32 = nd2 * nd2;
-                let wn: f32  = nd4 * nd4;
-                let dd: f32 = abs(d0 - gd[q]);
-                let da: f32 = abs(ar0 - gar[q]) + abs(ag0 - gag[q]) + abs(ab0 - gab[q]);
-                let qr: f32 = sr[q]; let qg: f32 = sg[q]; let qb: f32 = sb[q];
-                let lum1: f32 = fma(qr, 0.299, fma(qg, 0.587, qb * 0.114));
-                let dl: f32 = abs(lum0 - lum1) * color_phi;
-                let denom: f32 = 1.0 + dd * 4.5 + da * 10.0 + dl;
-                let wt: f32 = (KERNEL_3X3[ki] * wn) / (denom * denom);
-                sum_r = fma(qr, wt, sum_r);
-                sum_g = fma(qg, wt, sum_g);
-                sum_b = fma(qb, wt, sum_b);
-                sum_w += wt;
-            }
-            ki += 1;
-            kx += 1;
-        }
-        ky += 1;
-    }
-    let inv_w: f32 = 1.0 / sum_w;
-    dr[p] = sum_r * inv_w;
-    dg[p] = sum_g * inv_w;
-    db[p] = sum_b * inv_w;
-}
-
-// 16-Wide AVX-512 G-Buffer Guided Edge-Aware À-Trous Denoiser Pass!
-// Processes 16 interior pixels per ZMM step using v0.6 `rcp_approx` -> ~9x faster than scalar!
+// 16-Wide AVX-512 ACES Filmic Tonemap + Gamma + 32-bit BGRA Pack!
 @inline(never)
 @hot
 @fastmath
-fn pt_atrous_rows(
-    b: *PtBuffers,
-    y_start: u64,
-    y_end: u64,
-    step: i32,
-    src_is_lin: bool,
-    color_phi: f32,
+fn pt_tonemap_row(
+    sr: *const f32, sg: *const f32, sb: *const f32, s_off: u64,
+    out: *u32, d_off: u64, count: u64,
 ) -> void {
-    let w: i64 = cast(b.width, i64);
-    let h: i64 = cast(b.height, i64);
-    let wu: u64 = b.width;
-    let st: i64 = cast(step, i64);
-
-    let sr: *const f32 = select(src_is_lin, b.lin_r, b.tmp_r);
-    let sg: *const f32 = select(src_is_lin, b.lin_g, b.tmp_g);
-    let sb: *const f32 = select(src_is_lin, b.lin_b, b.tmp_b);
-    let dr: *f32 = select(src_is_lin, b.tmp_r, b.lin_r);
-    let dg: *f32 = select(src_is_lin, b.tmp_g, b.lin_g);
-    let db: *f32 = select(src_is_lin, b.tmp_b, b.lin_b);
-
-    let gnx: *const f32 = b.g_nx;
-    let gny: *const f32 = b.g_ny;
-    let gnz: *const f32 = b.g_nz;
-    let gd: *const f32  = b.g_depth;
-    let gar: *const f32 = b.g_alb_r;
-    let gag: *const f32 = b.g_alb_g;
-    let gab: *const f32 = b.g_alb_b;
-
-    let z16: f32x16   = splat(f32x16, 0.0);
-    let o16: f32x16   = splat(f32x16, 1.0);
-    let w0_16: f32x16 = splat(f32x16, 0.25);
-    let lr16: f32x16  = splat(f32x16, 0.299);
-    let lg16: f32x16  = splat(f32x16, 0.587);
-    let lb16: f32x16  = splat(f32x16, 0.114);
-    let dd16: f32x16  = splat(f32x16, 4.5);
-    let da16: f32x16  = splat(f32x16, 10.0);
-    let phi16: f32x16 = splat(f32x16, color_phi);
-
-    var y: u64 = y_start;
-    while y < y_end {
-        let yi: i64 = cast(y, i64);
-        let row_off: u64 = y * wu;
-
-        // Left 16-pixel border (exact clamped scalar)
-        var xb: i64 = 0;
-        while xb < 16 {
-            pt_atrous_pixel_scalar(sr, sg, sb, gnx, gny, gnz, gd, gar, gag, gab, dr, dg, db, xb, yi, w, h, wu, st, color_phi);
-            xb += 1;
-        }
-
-        // Clamped row pointers for ky = -1, 0, +1
-        let qy_m: u64 = cast(max(yi - st, 0), u64) * wu;
-        let qy_0: u64 = row_off;
-        let qy_p: u64 = cast(min(yi + st, h - 1), u64) * wu;
-        var qrows: [u64; 3] = [qy_m, qy_0, qy_p];
-
-        // Interior 16-wide AVX-512 fast path (97.5% of image, ZERO boundary checks!)
-        var x: u64 = 16;
-        let x_end: u64 = wu - 16;
-        while x < x_end {
-            let p: u64 = row_off + x;
-            let cr0: f32x16 = load_aligned(f32x16, ptr_add(sr, p));
-            let cg0: f32x16 = load_aligned(f32x16, ptr_add(sg, p));
-            let cb0: f32x16 = load_aligned(f32x16, ptr_add(sb, p));
-            let lum0: f32x16 = fma(cr0, lr16, fma(cg0, lg16, cb0 * lb16));
-
-            let nx0: f32x16 = load_aligned(f32x16, ptr_add(gnx, p));
-            let ny0: f32x16 = load_aligned(f32x16, ptr_add(gny, p));
-            let nz0: f32x16 = load_aligned(f32x16, ptr_add(gnz, p));
-            let d0: f32x16  = load_aligned(f32x16, ptr_add(gd, p));
-            let ar0: f32x16 = load_aligned(f32x16, ptr_add(gar, p));
-            let ag0: f32x16 = load_aligned(f32x16, ptr_add(gag, p));
-            let ab0: f32x16 = load_aligned(f32x16, ptr_add(gab, p));
-
-            var sum_r: f32x16 = cr0 * w0_16;
-            var sum_g: f32x16 = cg0 * w0_16;
-            var sum_b: f32x16 = cb0 * w0_16;
-            var sum_w: f32x16 = w0_16;
-
-            var ky_i: u64 = 0;
-            var ki: u64 = 0;
-            while ky_i < 3 {
-                let qrow: u64 = qrows[ky_i];
-                var kx: i64 = -1;
-                while kx <= 1 {
-                    if kx != 0 || ky_i != 1 {
-                        let q: u64 = cast(cast(qrow + x, i64) + kx * st, u64);
-                        let nd: f32x16 = max(
-                            fma(nx0, load_unaligned(f32x16, ptr_add(gnx, q)),
-                            fma(ny0, load_unaligned(f32x16, ptr_add(gny, q)),
-                                nz0 * load_unaligned(f32x16, ptr_add(gnz, q)))),
-                            z16,
-                        );
-                        let nd2: f32x16 = nd * nd;
-                        let nd4: f32x16 = nd2 * nd2;
-                        let wn: f32x16  = nd4 * nd4;
-
-                        let dd: f32x16 = abs(d0 - load_unaligned(f32x16, ptr_add(gd, q)));
-                        let da: f32x16 = abs(ar0 - load_unaligned(f32x16, ptr_add(gar, q)))
-                                       + abs(ag0 - load_unaligned(f32x16, ptr_add(gag, q)))
-                                       + abs(ab0 - load_unaligned(f32x16, ptr_add(gab, q)));
-
-                        let qr: f32x16 = load_unaligned(f32x16, ptr_add(sr, q));
-                        let qg: f32x16 = load_unaligned(f32x16, ptr_add(sg, q));
-                        let qb: f32x16 = load_unaligned(f32x16, ptr_add(sb, q));
-                        let lum1: f32x16 = fma(qr, lr16, fma(qg, lg16, qb * lb16));
-                        let dl: f32x16 = abs(lum0 - lum1) * phi16;
-
-                        let denom: f32x16 = fma(dd, dd16, fma(da, da16, dl + o16));
-                        let wt: f32x16 = (splat(f32x16, KERNEL_3X3[ki]) * wn) * rcp_approx(denom * denom);
-
-                        sum_r = fma(qr, wt, sum_r);
-                        sum_g = fma(qg, wt, sum_g);
-                        sum_b = fma(qb, wt, sum_b);
-                        sum_w += wt;
-                    }
-                    ki += 1;
-                    kx += 1;
-                }
-                ky_i += 1;
-            }
-
-            let inv_w: f32x16 = rcp_approx(sum_w);
-            store_aligned(ptr_add(dr, p), sum_r * inv_w);
-            store_aligned(ptr_add(dg, p), sum_g * inv_w);
-            store_aligned(ptr_add(db, p), sum_b * inv_w);
-            x += 16;
-        }
-
-        // Right 16-pixel border (exact clamped scalar)
-        xb = w - 16;
-        while xb < w {
-            pt_atrous_pixel_scalar(sr, sg, sb, gnx, gny, gnz, gd, gar, gag, gab, dr, dg, db, xb, yi, w, h, wu, st, color_phi);
-            xb += 1;
-        }
-
-        y += 1;
-    }
-}
-
-// Phase 2: 16-Wide AVX-512 ACES Filmic Tonemap + Gamma + 32-bit BGRA Pack!
-@inline(never)
-@hot
-@fastmath
-fn pt_tonemap_rows(b: *PtBuffers, y_start: u64, y_end: u64, read_lin: bool) -> void {
-    let w: u64 = b.width;
-    let i_start: u64 = y_start * w;
-    let i_end: u64   = y_end * w;
-    let sr: *const f32 = select(read_lin, b.lin_r, b.tmp_r);
-    let sg: *const f32 = select(read_lin, b.lin_g, b.tmp_g);
-    let sb: *const f32 = select(read_lin, b.lin_b, b.tmp_b);
-    let out: *u32 = b.fb_bgra;
-
     let exp16: f32x16 = splat(f32x16, 1.05);
     let a_c: f32x16   = splat(f32x16, 2.51);
     let b_c: f32x16   = splat(f32x16, 0.03);
@@ -320,11 +101,11 @@ fn pt_tonemap_rows(b: *PtBuffers, y_start: u64, y_end: u64, read_lin: bool) -> v
     let sh16: u32x16  = splat(u32x16, 16);
     let sh8: u32x16   = splat(u32x16, 8);
 
-    var i: u64 = i_start;
-    while i < i_end {
-        let r: f32x16 = load_aligned(f32x16, ptr_add(sr, i)) * exp16;
-        let g: f32x16 = load_aligned(f32x16, ptr_add(sg, i)) * exp16;
-        let bl: f32x16 = load_aligned(f32x16, ptr_add(sb, i)) * exp16;
+    var i: u64 = 0;
+    while i < count {
+        let r: f32x16 = load_unaligned(f32x16, ptr_add(sr, s_off + i)) * exp16;
+        let g: f32x16 = load_unaligned(f32x16, ptr_add(sg, s_off + i)) * exp16;
+        let bl: f32x16 = load_unaligned(f32x16, ptr_add(sb, s_off + i)) * exp16;
 
         let mr: f32x16 = min(max((r * fma(r, a_c, b_c)) / fma(r, fma(r, c_c, d_c), e_c), z16), o16);
         let mg: f32x16 = min(max((g * fma(g, a_c, b_c)) / fma(g, fma(g, c_c, d_c), e_c), z16), o16);
@@ -333,14 +114,406 @@ fn pt_tonemap_rows(b: *PtBuffers, y_start: u64, y_end: u64, read_lin: bool) -> v
         let ur: u32x16 = cast(sqrt(mr) * c255, u32x16);
         let ug: u32x16 = cast(sqrt(mg) * c255, u32x16);
         let ub: u32x16 = cast(sqrt(mb) * c255, u32x16);
-        store_aligned(ptr_add(out, i), (ur << sh16) | (ug << sh8) | ub);
+        store_aligned(ptr_add(out, d_off + i), (ur << sh16) | (ug << sh8) | ub);
         i += 16;
     }
 }
 
-fn pt_worker_run(job: *PtJob) -> void {
+// Phase 1: G-Buffer guided edge-aware 3x3 À-Trous denoiser + ACES tonemap, one band of rows at a time.
+// All passes advance together row by row: pass 1 runs a few rows ahead of pass 2, which runs ahead of
+// pass 3 and the tonemap. Every row is still in cache when the next pass needs it, and only the final
+// pixels go back to memory. Bands overlap by the filter reach, so band borders leave no seams.
+const KERNEL_3X3: [f32; 9] = [
+    0.0625, 0.125, 0.0625,
+    0.1250, 0.250, 0.1250,
+    0.0625, 0.125, 0.0625,
+];
+
+const PAD: u64 = 32; // stride of one clamped border row
+
+// Denoise 16 pixels. `s*` offsets index the color planes and `g*` offsets the G-buffer planes,
+// for the rows above, at and below the pixels.
+@inline(always)
+@fastmath
+fn pt_atrous_block(
+    sr: *const f32, sg: *const f32, sb: *const f32,
+    gnx: *const f32, gny: *const f32, gnz: *const f32,
+    gd: *const f32, gar: *const f32, gag: *const f32, gab: *const f32,
+    s_m: u64, s_0: u64, s_p: u64, g_m: u64, g_0: u64, g_p: u64,
+    st: i64, color_phi: f32,
+    dr: *f32, dg: *f32, db: *f32,
+) -> void {
+    let z16: f32x16   = splat(f32x16, 0.0);
+    let o16: f32x16   = splat(f32x16, 1.0);
+    let w0_16: f32x16 = splat(f32x16, 0.25);
+    let lr16: f32x16  = splat(f32x16, 0.299);
+    let lg16: f32x16  = splat(f32x16, 0.587);
+    let lb16: f32x16  = splat(f32x16, 0.114);
+    let dd16: f32x16  = splat(f32x16, 4.5);
+    let da16: f32x16  = splat(f32x16, 10.0);
+    let phi16: f32x16 = splat(f32x16, color_phi);
+
+    let cr0: f32x16 = load_unaligned(f32x16, ptr_add(sr, s_0));
+    let cg0: f32x16 = load_unaligned(f32x16, ptr_add(sg, s_0));
+    let cb0: f32x16 = load_unaligned(f32x16, ptr_add(sb, s_0));
+    let lum0: f32x16 = fma(cr0, lr16, fma(cg0, lg16, cb0 * lb16));
+    let nx0: f32x16 = load_unaligned(f32x16, ptr_add(gnx, g_0));
+    let ny0: f32x16 = load_unaligned(f32x16, ptr_add(gny, g_0));
+    let nz0: f32x16 = load_unaligned(f32x16, ptr_add(gnz, g_0));
+    let d0: f32x16  = load_unaligned(f32x16, ptr_add(gd, g_0));
+    let ar0: f32x16 = load_unaligned(f32x16, ptr_add(gar, g_0));
+    let ag0: f32x16 = load_unaligned(f32x16, ptr_add(gag, g_0));
+    let ab0: f32x16 = load_unaligned(f32x16, ptr_add(gab, g_0));
+
+    var sum_r: f32x16 = cr0 * w0_16;
+    var sum_g: f32x16 = cg0 * w0_16;
+    var sum_b: f32x16 = cb0 * w0_16;
+    var sum_w: f32x16 = w0_16;
+
+    let srows: [u64; 3] = [s_m, s_0, s_p];
+    let grows: [u64; 3] = [g_m, g_0, g_p];
+    var ky_i: u64 = 0;
+    var ki: u64 = 0;
+    while ky_i < 3 {
+        var kx: i64 = -1;
+        while kx <= 1 {
+            if kx != 0 || ky_i != 1 {
+                let q: u64 = cast(cast(srows[ky_i], i64) + kx * st, u64);
+                let g: u64 = cast(cast(grows[ky_i], i64) + kx * st, u64);
+                let nd: f32x16 = max(
+                    fma(nx0, load_unaligned(f32x16, ptr_add(gnx, g)),
+                    fma(ny0, load_unaligned(f32x16, ptr_add(gny, g)),
+                        nz0 * load_unaligned(f32x16, ptr_add(gnz, g)))),
+                    z16,
+                );
+                let nd2: f32x16 = nd * nd;
+                let nd4: f32x16 = nd2 * nd2;
+                let wn: f32x16  = nd4 * nd4;
+
+                let dd: f32x16 = abs(d0 - load_unaligned(f32x16, ptr_add(gd, g)));
+                let da: f32x16 = abs(ar0 - load_unaligned(f32x16, ptr_add(gar, g)))
+                               + abs(ag0 - load_unaligned(f32x16, ptr_add(gag, g)))
+                               + abs(ab0 - load_unaligned(f32x16, ptr_add(gab, g)));
+
+                let qr: f32x16 = load_unaligned(f32x16, ptr_add(sr, q));
+                let qg: f32x16 = load_unaligned(f32x16, ptr_add(sg, q));
+                let qb: f32x16 = load_unaligned(f32x16, ptr_add(sb, q));
+                let lum1: f32x16 = fma(qr, lr16, fma(qg, lg16, qb * lb16));
+                let dl: f32x16 = abs(lum0 - lum1) * phi16;
+
+                let denom: f32x16 = fma(dd, dd16, fma(da, da16, dl + o16));
+                let wt: f32x16 = (splat(f32x16, KERNEL_3X3[ki]) * wn) * rcp_approx(denom * denom);
+
+                sum_r = fma(qr, wt, sum_r);
+                sum_g = fma(qg, wt, sum_g);
+                sum_b = fma(qb, wt, sum_b);
+                sum_w += wt;
+            }
+            ki += 1;
+            kx += 1;
+        }
+        ky_i += 1;
+    }
+
+    let inv_w: f32x16 = rcp_approx(sum_w);
+    store_unaligned(dr, sum_r * inv_w);
+    store_unaligned(dg, sum_g * inv_w);
+    store_unaligned(db, sum_b * inv_w);
+}
+
+// Copy columns -4..19 (left) or w-20..w+3 (right) of a row, repeating the edge pixel outside the image
+@inline(always)
+fn pt_pad_row(src: *const f32, row: u64, w: u64, right: bool, out: *f32) -> void {
+    if right {
+        store_unaligned(ptr_add(out, 8), splat(f32x16, src[row + w - 1]));
+        store_unaligned(out, load_unaligned(f32x16, ptr_add(src, row + w - 20)));
+        store_unaligned(ptr_add(out, 4), load_unaligned(f32x16, ptr_add(src, row + w - 16)));
+    } else {
+        store_unaligned(out, splat(f32x16, src[row]));
+        store_unaligned(ptr_add(out, 4), load_unaligned(f32x16, ptr_add(src, row)));
+        store_unaligned(ptr_add(out, 8), load_unaligned(f32x16, ptr_add(src, row + 4)));
+    }
+}
+
+@inline(always)
+fn pt_pad_rows(src: *const f32, a: u64, b: u64, c: u64, w: u64, right: bool, out: *f32) -> void {
+    pt_pad_row(src, a, w, right, out);
+    pt_pad_row(src, b, w, right, ptr_add(out, PAD));
+    pt_pad_row(src, c, w, right, ptr_add(out, PAD * 2));
+}
+
+// Weights between each pixel of a row and its right, lower-left, lower and lower-right neighbors.
+// The weight is symmetric, so the other four directions are read back from these rows.
+@inline(never)
+@hot
+@fastmath
+fn pt_weight_row(
+    b: *PtBuffers, sr: *const f32, sg: *const f32, sb: *const f32,
+    s_0: u64, s_p: u64, g_0: u64, g_p: u64, st: u64, color_phi: f32,
+    we: *f32, wsw: *f32, ws: *f32, wse: *f32,
+) -> void {
+    let z16: f32x16   = splat(f32x16, 0.0);
+    let o16: f32x16   = splat(f32x16, 1.0);
+    let lr16: f32x16  = splat(f32x16, 0.299);
+    let lg16: f32x16  = splat(f32x16, 0.587);
+    let lb16: f32x16  = splat(f32x16, 0.114);
+    let dd16: f32x16  = splat(f32x16, 4.5);
+    let da16: f32x16  = splat(f32x16, 10.0);
+    let phi16: f32x16 = splat(f32x16, color_phi);
+    let w: u64 = b.width;
+    var x: u64 = 0;
+    while x < w {
+        let lum0: f32x16 = fma(load_unaligned(f32x16, ptr_add(sr, s_0 + x)), lr16, fma(load_unaligned(f32x16, ptr_add(sg, s_0 + x)), lg16, load_unaligned(f32x16, ptr_add(sb, s_0 + x)) * lb16));
+        let nx0: f32x16 = load_unaligned(f32x16, ptr_add(b.g_nx, g_0 + x));
+        let ny0: f32x16 = load_unaligned(f32x16, ptr_add(b.g_ny, g_0 + x));
+        let nz0: f32x16 = load_unaligned(f32x16, ptr_add(b.g_nz, g_0 + x));
+        let d0: f32x16  = load_unaligned(f32x16, ptr_add(b.g_depth, g_0 + x));
+        let ar0: f32x16 = load_unaligned(f32x16, ptr_add(b.g_alb_r, g_0 + x));
+        let ag0: f32x16 = load_unaligned(f32x16, ptr_add(b.g_alb_g, g_0 + x));
+        let ab0: f32x16 = load_unaligned(f32x16, ptr_add(b.g_alb_b, g_0 + x));
+        let nd_e: f32x16 = max(fma(nx0, load_unaligned(f32x16, ptr_add(b.g_nx, g_0 + x + st)), fma(ny0, load_unaligned(f32x16, ptr_add(b.g_ny, g_0 + x + st)), nz0 * load_unaligned(f32x16, ptr_add(b.g_nz, g_0 + x + st)))), z16);
+        let n2_e: f32x16 = nd_e * nd_e;
+        let n4_e: f32x16 = n2_e * n2_e;
+        let dd_e: f32x16 = abs(d0 - load_unaligned(f32x16, ptr_add(b.g_depth, g_0 + x + st)));
+        let da_e: f32x16 = abs(ar0 - load_unaligned(f32x16, ptr_add(b.g_alb_r, g_0 + x + st))) + abs(ag0 - load_unaligned(f32x16, ptr_add(b.g_alb_g, g_0 + x + st))) + abs(ab0 - load_unaligned(f32x16, ptr_add(b.g_alb_b, g_0 + x + st)));
+        let lu_e: f32x16 = fma(load_unaligned(f32x16, ptr_add(sr, s_0 + x + st)), lr16, fma(load_unaligned(f32x16, ptr_add(sg, s_0 + x + st)), lg16, load_unaligned(f32x16, ptr_add(sb, s_0 + x + st)) * lb16));
+        let dn_e: f32x16 = fma(dd_e, dd16, fma(da_e, da16, fma(abs(lum0 - lu_e), phi16, o16)));
+        store_unaligned(ptr_add(we, x), (splat(f32x16, 0.125) * (n4_e * n4_e)) * rcp_approx(dn_e * dn_e));
+        let nd_sw: f32x16 = max(fma(nx0, load_unaligned(f32x16, ptr_add(b.g_nx, g_p + x - st)), fma(ny0, load_unaligned(f32x16, ptr_add(b.g_ny, g_p + x - st)), nz0 * load_unaligned(f32x16, ptr_add(b.g_nz, g_p + x - st)))), z16);
+        let n2_sw: f32x16 = nd_sw * nd_sw;
+        let n4_sw: f32x16 = n2_sw * n2_sw;
+        let dd_sw: f32x16 = abs(d0 - load_unaligned(f32x16, ptr_add(b.g_depth, g_p + x - st)));
+        let da_sw: f32x16 = abs(ar0 - load_unaligned(f32x16, ptr_add(b.g_alb_r, g_p + x - st))) + abs(ag0 - load_unaligned(f32x16, ptr_add(b.g_alb_g, g_p + x - st))) + abs(ab0 - load_unaligned(f32x16, ptr_add(b.g_alb_b, g_p + x - st)));
+        let lu_sw: f32x16 = fma(load_unaligned(f32x16, ptr_add(sr, s_p + x - st)), lr16, fma(load_unaligned(f32x16, ptr_add(sg, s_p + x - st)), lg16, load_unaligned(f32x16, ptr_add(sb, s_p + x - st)) * lb16));
+        let dn_sw: f32x16 = fma(dd_sw, dd16, fma(da_sw, da16, fma(abs(lum0 - lu_sw), phi16, o16)));
+        store_unaligned(ptr_add(wsw, x), (splat(f32x16, 0.0625) * (n4_sw * n4_sw)) * rcp_approx(dn_sw * dn_sw));
+        let nd_s: f32x16 = max(fma(nx0, load_unaligned(f32x16, ptr_add(b.g_nx, g_p + x)), fma(ny0, load_unaligned(f32x16, ptr_add(b.g_ny, g_p + x)), nz0 * load_unaligned(f32x16, ptr_add(b.g_nz, g_p + x)))), z16);
+        let n2_s: f32x16 = nd_s * nd_s;
+        let n4_s: f32x16 = n2_s * n2_s;
+        let dd_s: f32x16 = abs(d0 - load_unaligned(f32x16, ptr_add(b.g_depth, g_p + x)));
+        let da_s: f32x16 = abs(ar0 - load_unaligned(f32x16, ptr_add(b.g_alb_r, g_p + x))) + abs(ag0 - load_unaligned(f32x16, ptr_add(b.g_alb_g, g_p + x))) + abs(ab0 - load_unaligned(f32x16, ptr_add(b.g_alb_b, g_p + x)));
+        let lu_s: f32x16 = fma(load_unaligned(f32x16, ptr_add(sr, s_p + x)), lr16, fma(load_unaligned(f32x16, ptr_add(sg, s_p + x)), lg16, load_unaligned(f32x16, ptr_add(sb, s_p + x)) * lb16));
+        let dn_s: f32x16 = fma(dd_s, dd16, fma(da_s, da16, fma(abs(lum0 - lu_s), phi16, o16)));
+        store_unaligned(ptr_add(ws, x), (splat(f32x16, 0.125) * (n4_s * n4_s)) * rcp_approx(dn_s * dn_s));
+        let nd_se: f32x16 = max(fma(nx0, load_unaligned(f32x16, ptr_add(b.g_nx, g_p + x + st)), fma(ny0, load_unaligned(f32x16, ptr_add(b.g_ny, g_p + x + st)), nz0 * load_unaligned(f32x16, ptr_add(b.g_nz, g_p + x + st)))), z16);
+        let n2_se: f32x16 = nd_se * nd_se;
+        let n4_se: f32x16 = n2_se * n2_se;
+        let dd_se: f32x16 = abs(d0 - load_unaligned(f32x16, ptr_add(b.g_depth, g_p + x + st)));
+        let da_se: f32x16 = abs(ar0 - load_unaligned(f32x16, ptr_add(b.g_alb_r, g_p + x + st))) + abs(ag0 - load_unaligned(f32x16, ptr_add(b.g_alb_g, g_p + x + st))) + abs(ab0 - load_unaligned(f32x16, ptr_add(b.g_alb_b, g_p + x + st)));
+        let lu_se: f32x16 = fma(load_unaligned(f32x16, ptr_add(sr, s_p + x + st)), lr16, fma(load_unaligned(f32x16, ptr_add(sg, s_p + x + st)), lg16, load_unaligned(f32x16, ptr_add(sb, s_p + x + st)) * lb16));
+        let dn_se: f32x16 = fma(dd_se, dd16, fma(da_se, da16, fma(abs(lum0 - lu_se), phi16, o16)));
+        store_unaligned(ptr_add(wse, x), (splat(f32x16, 0.0625) * (n4_se * n4_se)) * rcp_approx(dn_se * dn_se));
+        x += 16;
+    }
+}
+
+// Weighted sum of the 3x3 neighborhood for all but the first and last 16 pixels of a row.
+// `u*` are the weight rows of the row above, `w*` those of this row.
+@inline(never)
+@hot
+@fastmath
+fn pt_blend_row(
+    sr: *const f32, sg: *const f32, sb: *const f32, s_m: u64, s_0: u64, s_p: u64, st: u64, w: u64,
+    usw: *const f32, us: *const f32, ue: *const f32, we: *const f32, wsw: *const f32, ws: *const f32, wse: *const f32,
+    dr: *f32, dg: *f32, db: *f32,
+) -> void {
+    let w0_16: f32x16 = splat(f32x16, 0.25);
+    var x: u64 = 16;
+    while x < w - 16 {
+        var sum_r: f32x16 = load_unaligned(f32x16, ptr_add(sr, s_0 + x)) * w0_16;
+        var sum_g: f32x16 = load_unaligned(f32x16, ptr_add(sg, s_0 + x)) * w0_16;
+        var sum_b: f32x16 = load_unaligned(f32x16, ptr_add(sb, s_0 + x)) * w0_16;
+        var sum_w: f32x16 = w0_16;
+        let w0: f32x16 = load_unaligned(f32x16, ptr_add(usw, x + st));
+        sum_r = fma(load_unaligned(f32x16, ptr_add(sr, s_m + x + st)), w0, sum_r);
+        sum_g = fma(load_unaligned(f32x16, ptr_add(sg, s_m + x + st)), w0, sum_g);
+        sum_b = fma(load_unaligned(f32x16, ptr_add(sb, s_m + x + st)), w0, sum_b);
+        sum_w += w0;
+        let w1: f32x16 = load_unaligned(f32x16, ptr_add(us, x));
+        sum_r = fma(load_unaligned(f32x16, ptr_add(sr, s_m + x)), w1, sum_r);
+        sum_g = fma(load_unaligned(f32x16, ptr_add(sg, s_m + x)), w1, sum_g);
+        sum_b = fma(load_unaligned(f32x16, ptr_add(sb, s_m + x)), w1, sum_b);
+        sum_w += w1;
+        let w2: f32x16 = load_unaligned(f32x16, ptr_add(ue, x - st));
+        sum_r = fma(load_unaligned(f32x16, ptr_add(sr, s_m + x - st)), w2, sum_r);
+        sum_g = fma(load_unaligned(f32x16, ptr_add(sg, s_m + x - st)), w2, sum_g);
+        sum_b = fma(load_unaligned(f32x16, ptr_add(sb, s_m + x - st)), w2, sum_b);
+        sum_w += w2;
+        let w3: f32x16 = load_unaligned(f32x16, ptr_add(we, x - st));
+        sum_r = fma(load_unaligned(f32x16, ptr_add(sr, s_0 + x - st)), w3, sum_r);
+        sum_g = fma(load_unaligned(f32x16, ptr_add(sg, s_0 + x - st)), w3, sum_g);
+        sum_b = fma(load_unaligned(f32x16, ptr_add(sb, s_0 + x - st)), w3, sum_b);
+        sum_w += w3;
+        let w4: f32x16 = load_unaligned(f32x16, ptr_add(we, x));
+        sum_r = fma(load_unaligned(f32x16, ptr_add(sr, s_0 + x + st)), w4, sum_r);
+        sum_g = fma(load_unaligned(f32x16, ptr_add(sg, s_0 + x + st)), w4, sum_g);
+        sum_b = fma(load_unaligned(f32x16, ptr_add(sb, s_0 + x + st)), w4, sum_b);
+        sum_w += w4;
+        let w5: f32x16 = load_unaligned(f32x16, ptr_add(wsw, x));
+        sum_r = fma(load_unaligned(f32x16, ptr_add(sr, s_p + x - st)), w5, sum_r);
+        sum_g = fma(load_unaligned(f32x16, ptr_add(sg, s_p + x - st)), w5, sum_g);
+        sum_b = fma(load_unaligned(f32x16, ptr_add(sb, s_p + x - st)), w5, sum_b);
+        sum_w += w5;
+        let w6: f32x16 = load_unaligned(f32x16, ptr_add(ws, x));
+        sum_r = fma(load_unaligned(f32x16, ptr_add(sr, s_p + x)), w6, sum_r);
+        sum_g = fma(load_unaligned(f32x16, ptr_add(sg, s_p + x)), w6, sum_g);
+        sum_b = fma(load_unaligned(f32x16, ptr_add(sb, s_p + x)), w6, sum_b);
+        sum_w += w6;
+        let w7: f32x16 = load_unaligned(f32x16, ptr_add(wse, x));
+        sum_r = fma(load_unaligned(f32x16, ptr_add(sr, s_p + x + st)), w7, sum_r);
+        sum_g = fma(load_unaligned(f32x16, ptr_add(sg, s_p + x + st)), w7, sum_g);
+        sum_b = fma(load_unaligned(f32x16, ptr_add(sb, s_p + x + st)), w7, sum_b);
+        sum_w += w7;
+        let inv_w: f32x16 = rcp_approx(sum_w);
+        store_unaligned(ptr_add(dr, x), sum_r * inv_w);
+        store_unaligned(ptr_add(dg, x), sum_g * inv_w);
+        store_unaligned(ptr_add(db, x), sum_b * inv_w);
+        x += 16;
+    }
+}
+
+// Denoise one row with the direct kernel, or only its first and last 16 pixels when `sides_only`.
+// `s_*` / `g_*` are the offsets of the rows above, at and below it.
+@inline(never)
+@hot
+@fastmath
+fn pt_atrous_row(
+    b: *PtBuffers,
+    sr: *const f32, sg: *const f32, sb: *const f32,
+    s_m: u64, s_0: u64, s_p: u64, g_m: u64, g_0: u64, g_p: u64,
+    dr: *f32, dg: *f32, db: *f32,
+    step: i64, color_phi: f32, sides_only: bool,
+) -> void {
+    let w: u64 = b.width;
+    var x: u64 = select(sides_only, w, 16);
+    while x < w - 16 {
+        pt_atrous_block(
+            sr, sg, sb, b.g_nx, b.g_ny, b.g_nz, b.g_depth, b.g_alb_r, b.g_alb_g, b.g_alb_b,
+            s_m + x, s_0 + x, s_p + x, g_m + x, g_0 + x, g_p + x, step, color_phi,
+            ptr_add(dr, x), ptr_add(dg, x), ptr_add(db, x),
+        );
+        x += 16;
+    }
+
+    // First and last 16 pixels: same kernel on small copies with clamped columns
+    var pad: [f32; 960]; // 10 planes * 3 rows * PAD
+    var side: u64 = 0;
+    while side < 2 {
+        let right: bool = side == 1;
+        pt_pad_rows(sr, s_m, s_0, s_p, w, right, &pad[0]);
+        pt_pad_rows(sg, s_m, s_0, s_p, w, right, &pad[96]);
+        pt_pad_rows(sb, s_m, s_0, s_p, w, right, &pad[192]);
+        pt_pad_rows(b.g_nx, g_m, g_0, g_p, w, right, &pad[288]);
+        pt_pad_rows(b.g_ny, g_m, g_0, g_p, w, right, &pad[384]);
+        pt_pad_rows(b.g_nz, g_m, g_0, g_p, w, right, &pad[480]);
+        pt_pad_rows(b.g_depth, g_m, g_0, g_p, w, right, &pad[576]);
+        pt_pad_rows(b.g_alb_r, g_m, g_0, g_p, w, right, &pad[672]);
+        pt_pad_rows(b.g_alb_g, g_m, g_0, g_p, w, right, &pad[768]);
+        pt_pad_rows(b.g_alb_b, g_m, g_0, g_p, w, right, &pad[864]);
+        let xo: u64 = select(right, w - 16, 0);
+        pt_atrous_block(
+            &pad[0], &pad[96], &pad[192], &pad[288], &pad[384], &pad[480], &pad[576], &pad[672], &pad[768], &pad[864],
+            4, PAD + 4, PAD * 2 + 4, 4, PAD + 4, PAD * 2 + 4, step, color_phi,
+            ptr_add(dr, xo), ptr_add(dg, xo), ptr_add(db, xo),
+        );
+        side += 1;
+    }
+}
+
+// One À-Trous pass on row `y`. `sm` maps an image row to its row in the source planes (ring mask, or all
+// ones for full planes). `wt` holds this pass's weight rows: `we`, then 3 directions * 8 rows.
+// `fill` only computes the weights that the rows below will read back.
+@inline(never)
+fn pt_pass_row(
+    b: *PtBuffers, sr: *const f32, sg: *const f32, sb: *const f32, sm: u64,
+    y: i64, st: i64, color_phi: f32, wt: *f32, fill: bool,
+    dr: *f32, dg: *f32, db: *f32,
+) -> void {
+    let w: u64 = b.width;
+    let h: i64 = cast(b.height, i64);
+    let g_m: u64 = cast(max(y - st, 0), u64);
+    let g_0: u64 = cast(y, u64);
+    let g_p: u64 = cast(min(y + st, h - 1), u64);
+    let wp: u64 = w + 80;
+    let su: u64 = cast(st, u64);
+    let up: u64 = 1 + 3 * (g_m & 7);
+    let me: u64 = 1 + 3 * (g_0 & 7);
+    if y + st < h {
+        pt_weight_row(
+            b, sr, sg, sb, (g_0 & sm) * w, (g_p & sm) * w, g_0 * w, g_p * w, su, color_phi,
+            wt, ptr_add(wt, me * wp), ptr_add(wt, (me + 1) * wp), ptr_add(wt, (me + 2) * wp),
+        );
+    }
+    if fill { return; }
+    let inner: bool = y >= st && y + st < h;
+    if inner {
+        pt_blend_row(
+            sr, sg, sb, (g_m & sm) * w, (g_0 & sm) * w, (g_p & sm) * w, su, w,
+            ptr_add(wt, up * wp), ptr_add(wt, (up + 1) * wp), ptr_add(wt, (up + 2) * wp),
+            wt, ptr_add(wt, me * wp), ptr_add(wt, (me + 1) * wp), ptr_add(wt, (me + 2) * wp), dr, dg, db,
+        );
+    }
+    // Image borders clamp their neighbors, so they use the direct kernel
+    pt_atrous_row(
+        b, sr, sg, sb, (g_m & sm) * w, (g_0 & sm) * w, (g_p & sm) * w, g_m * w, g_0 * w, g_p * w,
+        dr, dg, db, st, color_phi, inner,
+    );
+}
+
+// Denoise and tonemap rows y_start..y_end. `passes` = 0 (tonemap only), 2 or 3, with steps 1, 2, 4.
+// `ring` is this worker's scratch (`pt_ring_floats` floats).
+fn pt_finish_rows(b: *PtBuffers, y_start: u64, y_end: u64, passes: u32, color_phi: f32, ring: *f32) -> void {
+    let w: u64 = b.width;
+    let h: i64 = cast(b.height, i64);
+    if passes == 0 {
+        pt_tonemap_row(b.lin_r, b.lin_g, b.lin_b, y_start * w, b.fb_bgra, y_start * w, (y_end - y_start) * w);
+        return;
+    }
+    let plane: u64 = RING_ROWS * w + 80;
+    let mask: u64 = RING_ROWS - 1;
+    let n: i64 = cast(passes, i64);
+    let y0: i64 = cast(y_start, i64);
+    let y1: i64 = cast(y_end, i64);
+    let last: *f32 = ptr_add(ring, 6 * plane);
+    let lp: u64 = w + 80;
+    let wts: *f32 = ptr_add(last, 3 * lp + 16);
+
+    // Rows that pass k must run ahead of the final row: the summed reach of the passes after it
+    let lead: [i64; 3] = [select(n == 3, cast(6, i64), cast(2, i64)), select(n == 3, cast(4, i64), cast(0, i64)), 0];
+    var y: i64 = y0 - 2 * lead[0] - 4;
+    while y < y1 {
+        var k: i64 = 0;
+        while k < n {
+            let yk: i64 = y + lead[k];
+            let st: i64 = cast(1, i64) << k;
+            let top: i64 = max(y0 - lead[k], 0);
+            if yk >= max(top - st, 0) && yk < min(y1 + lead[k], h) {
+                let ku: u64 = cast(k, u64);
+                let od: u64 = (cast(yk, u64) & mask) * w;
+                let mid: *f32 = ptr_add(ring, (ku & 1) * 3 * plane + od);
+                let dst: *f32 = select(k == 2, last, mid);
+                let dp: u64 = select(k == 2, lp, plane);
+                let prev: *f32 = ptr_add(ring, ((ku + 1) & 1) * 3 * plane);
+                let sr: *const f32 = select(k == 0, b.lin_r, prev);
+                let sg: *const f32 = select(k == 0, b.lin_g, ptr_add(prev, plane));
+                let sb: *const f32 = select(k == 0, b.lin_b, ptr_add(prev, plane * 2));
+                pt_pass_row(
+                    b, sr, sg, sb, select(k == 0, ~cast(0, u64), mask), yk, st, color_phi,
+                    ptr_add(wts, ku * (25 * lp + 48)), yk < top, dst, ptr_add(dst, dp), ptr_add(dst, dp * 2),
+                );
+                if k == n - 1 && yk >= y0 {
+                    pt_tonemap_row(dst, ptr_add(dst, dp), ptr_add(dst, dp * 2), 0, b.fb_bgra, cast(yk, u64) * w, w);
+                }
+            }
+            k += 1;
+        }
+        y += 1;
+    }
+}
+
+fn pt_worker_run(job: *PtJob, worker: u64) -> void {
     let h: u64 = job.buf.height;
-    let strip: u64 = job.strip_rows;
+    let strip: u64 = select(job.phase == 1, BAND_ROWS, job.strip_rows);
     loop {
         let y0: u64 = atomic_add(&job.counter.next_row, strip, relaxed);
         if y0 >= h { break; }
@@ -357,10 +530,11 @@ fn pt_worker_run(job: *PtJob) -> void {
                     job.frame_seed, job.spp_step, job.total_spp, job.write_gbuf != 0,
                 );
             }
-        } else if job.phase == 1 {
-            pt_atrous_rows(job.buf, y0, y1, job.denoise_step, job.denoise_src_is_lin != 0, job.color_phi);
         } else {
-            pt_tonemap_rows(job.buf, y0, y1, job.denoise_src_is_lin != 0);
+            pt_finish_rows(
+                job.buf, y0, y1, job.passes, job.color_phi,
+                ptr_add(job.buf.rings, worker * job.buf.ring_floats),
+            );
         }
     }
 }
