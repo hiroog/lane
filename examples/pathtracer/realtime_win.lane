@@ -16,6 +16,7 @@ const WM_LBUTTONUP: u32   = 0x0202;
 const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
 const SRCCOPY: u32        = 0x00CC_0020;
 const INFINITE_MS: u32    = 0xFFFF_FFFF;
+const PF_AVX512F_INSTRUCTIONS_AVAILABLE: u32 = 41;
 
 struct WNDCLASSEXA {
     cbSize: u32,
@@ -69,6 +70,7 @@ extern "C" fn GetModuleHandleA(name: *const u8) -> *u8;
 extern "C" fn QueryPerformanceCounter(out: *i64) -> i32;
 extern "C" fn QueryPerformanceFrequency(out: *i64) -> i32;
 extern "C" fn GetActiveProcessorCount(group: u16) -> u32;
+extern "C" fn IsProcessorFeaturePresent(feature: u32) -> i32;
 extern "C" fn CreateThread(
     attr: *const u8, stack_size: u64, start: fn(*u8) -> u32, arg: *u8, flags: u32, tid_out: *u32,
 ) -> *u8;
@@ -280,6 +282,7 @@ fn main(argc: i32, argv: **u8) -> i32 {
         denoise_step: 1,
         denoise_src_is_lin: 1,
         color_phi: 1.0,
+        wide_simd: IsProcessorFeaturePresent(PF_AVX512F_INSTRUCTIONS_AVAILABLE) != 0,
     };
 
     var slots: [WorkerSlot; 32];
@@ -340,7 +343,7 @@ fn main(argc: i32, argv: **u8) -> i32 {
 
         let interactive_ms: f64 = best_1spp + best_denoise;
         let m_samples_s: f64 = (cast(width * height, f64) / (best_1spp * 1.0e-3)) * 1.0e-6;
-        printf("Lane v0.6 16-Wide SIMD Realtime Path Tracer (Cornell Gallery, 1280x720, %lluT)\n", threads);
+        printf("Lane v0.6 SIMD Realtime Path Tracer (Cornell Gallery, 1280x720, %lluT, %d paths at a time)\n", threads, select(job.wide_simd, cast(16, i32), cast(8, i32)));
         printf("  Path Trace (1 spp, 7b+NEE) : %6.2f ms (%6.1f M primary paths/s)\n", best_1spp, m_samples_s);
         printf("  3-Pass Denoise + ACES      : %6.2f ms\n", best_denoise);
         printf("  Interactive 1 spp + Denoise: %6.2f ms (%6.1f FPS)\n", interactive_ms, 1000.0 / interactive_ms);
