@@ -1,6 +1,6 @@
-// 100% Pure-Lane v0.6 AVX-512 Physically-Based Monte Carlo Path Tracer
-// - 1-ZMM 16-sphere intersection + 6 analytic Cornell room walls (ZERO BVH overhead!)
-// - Next Event Estimation (NEE) direct ceiling area-light sampling with sqrt-free 1-ZMM shadow rays!
+// 100% Pure-Lane v0.6 SIMD Physically-Based Monte Carlo Path Tracer (8 or 16 paths at a time)
+// - 16-sphere intersection + 6 analytic Cornell room walls (ZERO BVH overhead!)
+// - Next Event Estimation (NEE) direct ceiling area-light sampling with sqrt-free shadow rays!
 // - Real Global Illumination (color bleeding, soft shadows, glossy metal, Snell+Fresnel crystal glass,
 //   thin-lens Depth of Field bokeh, Russian Roulette, G-buffer output for edge-aware denoising!)
 import "pt_scene.lane";
@@ -39,26 +39,17 @@ struct align(64) PtBuffers {
     npixels: u64,
 }
 
-struct align(16) PtHit {
-    t: f32,
-    // 0..15 = sphere index, -1=floor, -2=ceiling, -3=left wall, -4=right wall, -5=back wall, -6=front wall, -7=area light
-    id: i32,
-}
+// ---------------------------------------------------------------------------------------------
+// Stream tracer: 8 or 16 independent paths advance one bounce per iteration, and a lane whose path
+// ends immediately starts the next sample or pixel. Every pixel keeps its own RNG and draws numbers
+// in path order, so the image does not depend on the lane count.
+//
+// Do not call `rsqrt_approx` / `rcp_approx` in these kernels: one call makes the compiler lower
+// every division and sqrt of the function to an unrefined estimate, and the ray error then puts
+// bounce origins inside the spheres (dark metal).
+// ---------------------------------------------------------------------------------------------
 
-// Fast PCG-like hash RNG (excellent spectral quality, zero artifacts)
-@inline(always)
-fn pcg_next(state: *u32) -> u32 {
-    let old: u32 = *state;
-    *state = old * 747796405 + 2891336453;
-    let shifted: u32 = ((old >> ((old >> 28) + 4)) ^ old) * 277803737;
-    return (shifted >> 22) ^ shifted;
-}
-
-@inline(always)
-@fastmath
-fn rng_f32(state: *u32) -> f32 {
-    return cast(pcg_next(state) >> 8, f32) * (1.0 / 16777216.0);
-}
+const LANE_BITS: [i32; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768];
 
 @inline(always)
 fn rng_seed(x: u64, y: u64, frame: u32) -> u32 {
@@ -68,383 +59,881 @@ fn rng_seed(x: u64, y: u64, frame: u32) -> u32 {
     return (h ^ (h >> 16)) | 1;
 }
 
-// Closest-hit intersection: ALL 16 spheres in ONE single 512-bit ZMM pass + 6 Cornell room walls!
-// Supports both exterior hits (t1) and glass-interior exit hits (t2) cleanly!
-@inline(always)
-@fastmath
-fn pt_intersect_closest(
-    s: *const PtScene,
-    ox: f32, oy: f32, oz: f32,
-    dx: f32, dy: f32, dz: f32,
-    out: *PtHit,
+// Surfaces indexed by hit id + 7: 0 = area light, 1..6 = room walls, 7..22 = spheres.
+// Each 8-float row is [center or wall normal xyz, albedo rgb, param, material type].
+struct align(64) PtSurfaces {
+    row: [f32; 256],
+}
+
+fn set_row(
+    t: *PtSurfaces, k: u64,
+    x: f32, y: f32, z: f32, r: f32, g: f32, b: f32, p: f32, m: f32,
 ) -> void {
-    var best_t: f32 = 1.0e6;
-    var best_id: i32 = -5;
-
-    // 1. Analytic Cornell Room Box (6 planes + ceiling area light patch)
-    if abs(dy) > 1.0e-6 {
-        let inv_dy: f32 = 1.0 / dy;
-        let ty0: f32 = -oy * inv_dy;
-        if ty0 > 0.001 && ty0 < best_t { best_t = ty0; best_id = -1; } // Floor y=0
-        let ty1: f32 = (ROOM_H - oy) * inv_dy;
-        if ty1 > 0.001 && ty1 < best_t {
-            let hx: f32 = fma(dx, ty1, ox);
-            let hz: f32 = fma(dz, ty1, oz);
-            best_t = ty1;
-            if abs(hx) <= LIGHT_HALF_X && abs(hz) <= LIGHT_HALF_Z {
-                best_id = -7; // Ceiling Area Light!
-            } else {
-                best_id = -2; // Ceiling plaster
-            }
-        }
-    }
-    if abs(dx) > 1.0e-6 {
-        let inv_dx: f32 = 1.0 / dx;
-        let tx0: f32 = (-ROOM_HALF_X - ox) * inv_dx;
-        if tx0 > 0.001 && tx0 < best_t { best_t = tx0; best_id = -3; } // Left wall
-        let tx1: f32 = (ROOM_HALF_X - ox) * inv_dx;
-        if tx1 > 0.001 && tx1 < best_t { best_t = tx1; best_id = -4; } // Right wall
-    }
-    if abs(dz) > 1.0e-6 {
-        let inv_dz: f32 = 1.0 / dz;
-        let tz0: f32 = (ROOM_HALF_Z - oz) * inv_dz;
-        if tz0 > 0.001 && tz0 < best_t { best_t = tz0; best_id = -5; } // Back wall (+Z)
-        let tz1: f32 = (-ROOM_HALF_Z - oz) * inv_dz;
-        if tz1 > 0.001 && tz1 < best_t { best_t = tz1; best_id = -6; } // Front wall (-Z)
-    }
-
-    // 2. ALL 16 Spheres in ONE single 512-bit ZMM pass!
-    let cox: f32x16 = load_aligned(f32x16, &s.sx[0]) - splat(f32x16, ox);
-    let coy: f32x16 = load_aligned(f32x16, &s.sy[0]) - splat(f32x16, oy);
-    let coz: f32x16 = load_aligned(f32x16, &s.sz[0]) - splat(f32x16, oz);
-    let r2: f32x16  = load_aligned(f32x16, &s.sr2[0]);
-
-    let b: f32x16    = fma(cox, splat(f32x16, dx), fma(coy, splat(f32x16, dy), coz * splat(f32x16, dz)));
-    let cv: f32x16   = fma(cox, cox, fma(coy, coy, fma(coz, coz, -r2)));
-    let disc: f32x16 = fma(b, b, -cv);
-    let z16: f32x16  = splat(f32x16, 0.0);
-
-    // Supports both exterior (b > 0) and glass-interior exit (cv < 0)
-    let pos: mask16 = (disc >= z16) & ((b > z16) | (cv < z16));
-    if any(pos) {
-        let sq: f32x16   = sqrt(select(pos, disc, z16));
-        let tmin: f32x16 = splat(f32x16, 0.001);
-        let t1: f32x16   = b - sq;
-        let t2: f32x16   = b + sq;
-        let tv: f32x16   = select(t1 > tmin, t1, t2);
-        let hit_m: mask16 = pos & (tv > tmin) & (tv < splat(f32x16, best_t));
-        var hm: u32 = bitmask(hit_m);
-        if hm != 0 {
-            var ts: [f32; 16];
-            store_unaligned(&ts[0], tv);
-            while hm != 0 {
-                let lane: u64 = cast(ctz(hm), u64);
-                hm &= hm - 1;
-                if ts[lane] < best_t {
-                    best_t = ts[lane];
-                    best_id = cast(lane, i32);
-                }
-            }
-        }
-    }
-
-    out.t = best_t;
-    out.id = best_id;
+    let o: u64 = k * 8;
+    t.row[o] = x; t.row[o + 1] = y; t.row[o + 2] = z; t.row[o + 3] = r;
+    t.row[o + 4] = g; t.row[o + 5] = b; t.row[o + 6] = p; t.row[o + 7] = m;
 }
 
-// Ultra-fast SQRT-FREE 1-ZMM shadow occlusion query against all 16 spheres (distance < max_dist)
+fn set_wall(t: *PtSurfaces, k: u64, nx: f32, ny: f32, nz: f32, r: f32, g: f32, b: f32) -> void {
+    set_row(t, k, nx, ny, nz, r, g, b, 0.0, 0.0);
+}
+
+fn pt_build_surfaces(s: *const PtScene, t: *PtSurfaces) -> void {
+    set_wall(t, 0, 0.0, -1.0, 0.0, 1.0, 1.0, 1.0);
+    set_wall(t, 1, 0.0, 0.0, 1.0, 0.68, 0.67, 0.65);
+    set_wall(t, 2, 0.0, 0.0, -1.0, 0.83, 0.81, 0.77);
+    set_wall(t, 3, -1.0, 0.0, 0.0, s.right_r, s.right_g, s.right_b);
+    set_wall(t, 4, 1.0, 0.0, 0.0, s.left_r, s.left_g, s.left_b);
+    set_wall(t, 5, 0.0, -1.0, 0.0, 0.84, 0.82, 0.78);
+    set_wall(t, 6, 0.0, 1.0, 0.0, 0.84, 0.82, 0.78);
+    var k: u64 = 0;
+    while k < 16 {
+        set_row(t, k + 7, s.sx[k], s.sy[k], s.sz[k], s.mr[k], s.mg[k], s.mb[k], s.mparam[k], cast(s.mtype[k], f32));
+        k += 1;
+    }
+}
+
+// Advance the RNG of the lanes in `m` only
 @inline(always)
 @fastmath
-fn pt_shadow_occluded(
-    s: *const PtScene,
-    ox: f32, oy: f32, oz: f32,
-    dx: f32, dy: f32, dz: f32,
-    max_dist: f32,
-) -> bool {
-    let cox: f32x16 = load_aligned(f32x16, &s.sx[0]) - splat(f32x16, ox);
-    let coy: f32x16 = load_aligned(f32x16, &s.sy[0]) - splat(f32x16, oy);
-    let coz: f32x16 = load_aligned(f32x16, &s.sz[0]) - splat(f32x16, oz);
-    let r2: f32x16  = load_aligned(f32x16, &s.sr2[0]);
-
-    let b: f32x16    = fma(cox, splat(f32x16, dx), fma(coy, splat(f32x16, dy), coz * splat(f32x16, dz)));
-    let cv: f32x16   = fma(cox, cox, fma(coy, coy, fma(coz, coz, -r2)));
-    let disc: f32x16 = fma(b, b, -cv);
-    let z16: f32x16  = splat(f32x16, 0.0);
-
-    // Quick conservative cull before sqrt (only compute sqrt when a sphere is actually intersected!)
-    let cand: mask16 = (disc >= z16) & (b > splat(f32x16, 0.002));
-    if @likely(!any(cand)) { return false; }
-
-    let sq: f32x16 = sqrt(select(cand, disc, z16));
-    let t1: f32x16 = b - sq;
-    let hit: mask16 = cand & (t1 > splat(f32x16, 0.002)) & (t1 < splat(f32x16, max_dist));
-    return any(hit);
+fn rng_f32_x8(state: *u32x8, m: mask8) -> f32x8 {
+    let old: u32x8 = *state;
+    *state = select(m, old * splat(u32x8, 747796405) + splat(u32x8, 2891336453), old);
+    let shifted: u32x8 = ((old >> ((old >> splat(u32x8, 28)) + splat(u32x8, 4))) ^ old) * splat(u32x8, 277803737);
+    let v: u32x8 = (shifted >> splat(u32x8, 22)) ^ shifted;
+    return cast(bitcast(v >> splat(u32x8, 8), i32x8), f32x8) * splat(f32x8, 1.0 / 16777216.0);
 }
 
-// Build orthonormal tangent basis (t, b) around unit normal n (Duff et al. 2017 branchless ONB!)
-struct Vec3 {
-    x: f32,
-    y: f32,
-    z: f32,
-}
-
+// Advance the RNG of the lanes in `m` only
 @inline(always)
 @fastmath
-fn sample_cosine_hemisphere(nx: f32, ny: f32, nz: f32, rng: *u32) -> Vec3 {
-    // Zero-libc-call, zero-branch exact cosine-weighted hemisphere via normalize(N + uniform_unit_sphere)!
-    let u1: f32 = rng_f32(rng);
-    let u2: f32 = rng_f32(rng);
-    let sz: f32 = fma(u1, 2.0, -1.0);
-    let sr: f32 = sqrt(max(fma(-sz, sz, 1.0), 0.0));
-
-    // Fast minimax sincos on phi in [-pi, pi] (max error < 8e-4, zero calls, zero spills!)
-    let phi: f32 = fma(u2, TWO_PI, -PI);
-    let aphi: f32 = abs(phi);
-    let fold: bool = aphi > (PI * 0.5);
-    let xf: f32 = select(fold, PI - aphi, aphi);
-    let x2: f32 = xf * xf;
-    let sf: f32 = xf * fma(x2, fma(x2, 0.00833333, -0.16666667), 1.0);
-    let cf: f32 = fma(x2, fma(x2, 0.04166667, -0.5), 1.0);
-    let s_phi: f32 = select(phi < 0.0, -sf, sf);
-    let c_phi: f32 = select(fold, -cf, cf);
-
-    let dx: f32 = fma(sr, c_phi, nx);
-    let dy: f32 = fma(sr, s_phi, ny);
-    let dz: f32 = sz + nz;
-    let il: f32 = rsqrt_approx(fma(dx, dx, fma(dy, dy, fma(dz, dz, 1.0e-12))));
-    return Vec3 { x: dx * il, y: dy * il, z: dz * il };
+fn rng_f32_x16(state: *u32x16, m: mask16) -> f32x16 {
+    let old: u32x16 = *state;
+    *state = select(m, old * splat(u32x16, 747796405) + splat(u32x16, 2891336453), old);
+    let shifted: u32x16 = ((old >> ((old >> splat(u32x16, 28)) + splat(u32x16, 4))) ^ old) * splat(u32x16, 277803737);
+    let v: u32x16 = (shifted >> splat(u32x16, 22)) ^ shifted;
+    return cast(bitcast(v >> splat(u32x16, 8), i32x16), f32x16) * splat(f32x16, 1.0 / 16777216.0);
 }
 
-// Trace 1 full Monte Carlo path (up to 7 bounces + NEE direct area light + Russian Roulette)
-// Also writes primary-hit G-Buffer (normal, depth, albedo) when write_gbuf is true!
+// Phase 0: Trace `spp_step` Monte Carlo samples per pixel + accumulate + normalize into lin_r/g/b.
+// 8 paths at a time, for CPUs with 256-bit SIMD. Keep in step with `pt_trace_rows_16`: both must
+// produce the same image.
 @inline(never)
 @hot
-@cc(fast)
 @fastmath
-fn trace_path_sample(
+fn pt_trace_rows_8(
     s: *const PtScene,
-    init_ox: f32, init_oy: f32, init_oz: f32,
-    init_dx: f32, init_dy: f32, init_dz: f32,
-    rng: *u32,
+    cam: *const PtCamera,
+    b: *PtBuffers,
+    y_start: u64,
+    y_end: u64,
+    frame_seed: u32,
+    spp_step: u32,
+    total_spp: u32,
     write_gbuf: bool,
-    g_nx: *f32, g_ny: *f32, g_nz: *f32, g_depth: *f32,
-    g_ar: *f32, g_ag: *f32, g_ab: *f32,
-) -> Vec3 {
-    var ox: f32 = init_ox; var oy: f32 = init_oy; var oz: f32 = init_oz;
-    var dx: f32 = init_dx; var dy: f32 = init_dy; var dz: f32 = init_dz;
+) -> void {
+    let w: u64 = b.width;
+    let inv_w: f32x8 = splat(f32x8, 1.0 / cast(w, f32));
+    let inv_h: f32x8 = splat(f32x8, 1.0 / cast(b.height, f32));
+    let inv_spp: f32 = 1.0 / cast(total_spp, f32);
+    let aperture: f32 = cam.aperture;
 
-    var rad_r: f32 = 0.0; var rad_g: f32 = 0.0; var rad_b: f32 = 0.0;
-    var thr_r: f32 = 1.0; var thr_g: f32 = 1.0; var thr_b: f32 = 1.0;
+    var surf: PtSurfaces;
+    pt_build_surfaces(s, &surf);
 
-    // Avoid double-counting ceiling area light after a diffuse NEE bounce!
-    var last_was_specular: bool = true;
-    var hit: PtHit = PtHit { t: 0.0, id: -5 };
-    var bounce: i32 = 0;
+    let zero: f32x8 = splat(f32x8, 0.0);
+    let one: f32x8 = splat(f32x8, 1.0);
+    let two: f32x8 = splat(f32x8, 2.0);
+    let eps: f32x8 = splat(f32x8, 0.002);
+    let izero: i32x8 = splat(i32x8, 0);
+    let all_on: mask8 = zero < one;
+    let none: mask8 = one < zero;
 
-    while bounce < 7 {
-        pt_intersect_closest(s, ox, oy, oz, dx, dy, dz, &hit);
-        let hid: i32 = hit.id;
-        let ht: f32  = hit.t;
+    // Per-lane bookkeeping: which pixel, how many of its samples are done, and its running sum
+    var l_pix: [u64; 8];
+    var l_sp: [u32; 8];
+    var l_id: [i32; 8];
+    var l_xf: [f32; 8]; var l_yf: [f32; 8]; var l_half: [f32; 8];
+    var l_rng: [u32; 8];
+    var l_sr: [f32; 8]; var l_sg: [f32; 8]; var l_sb: [f32; 8];
+    var t0: [f32; 8]; var t1: [f32; 8]; var t2: [f32; 8]; var t3: [f32; 8];
+    var t4: [f32; 8]; var t5: [f32; 8]; var t6: [f32; 8];
+    var k: u64 = 0;
+    while k < 8 {
+        l_pix[k] = ~cast(0, u64); l_sp[k] = spp_step; l_xf[k] = 0.0; l_yf[k] = 0.0; l_half[k] = 0.0;
+        l_rng[k] = 1; l_sr[k] = 0.0; l_sg[k] = 0.0; l_sb[k] = 0.0;
+        k += 1;
+    }
+    var next: u64 = y_start * w;
+    let end: u64 = y_end * w;
 
-        let px: f32 = fma(dx, ht, ox);
-        let py: f32 = fma(dy, ht, oy);
-        let pz: f32 = fma(dz, ht, oz);
+    var ox: f32x8 = zero; var oy: f32x8 = zero; var oz: f32x8 = zero;
+    var dx: f32x8 = zero; var dy: f32x8 = one; var dz: f32x8 = zero;
+    var rr: f32x8 = zero; var rg: f32x8 = zero; var rb: f32x8 = zero;
+    var tr: f32x8 = one; var tg: f32x8 = one; var tb: f32x8 = one;
+    var rng: u32x8 = splat(u32x8, 1);
+    var bounce: i32x8 = izero;
+    var spec: mask8 = all_on;
+    var gbuf: mask8 = none;
+    var active: mask8 = none;
+    var dead: mask8 = all_on;
 
-        // --- Ceiling Area Light Hit ---
-        if hid == -7 {
-            if write_gbuf && bounce == 0 {
-                *g_nx = 0.0; *g_ny = -1.0; *g_nz = 0.0; *g_depth = ht;
-                *g_ar = 1.0; *g_ag = 1.0; *g_ab = 1.0;
-            }
-            if last_was_specular {
-                rad_r = fma(thr_r, s.light_r, rad_r);
-                rad_g = fma(thr_g, s.light_g, rad_g);
-                rad_b = fma(thr_b, s.light_b, rad_b);
-            }
-            break;
-        }
-
-        // Determine geometric normal & material
-        var nx: f32 = 0.0; var ny: f32 = 1.0; var nz: f32 = 0.0;
-        var alb_r: f32 = 0.82; var alb_g: f32 = 0.80; var alb_b: f32 = 0.76;
-        var mtype: u8 = MAT_DIFFUSE;
-        var mparam: f32 = 0.0;
-
-        if hid < 0 {
-            // Cornell Room Walls
-            switch hid {
-                case -1: {
-                    // Subtle warm gallery tile pattern on floor
-                    nx = 0.0; ny = 1.0; nz = 0.0;
-                    let ix: i32 = cast(px + 100.0, i32);
-                    let iz: i32 = cast(pz + 100.0, i32);
-                    let chk: bool = ((ix ^ iz) & 1) == 0;
-                    alb_r = select(chk, 0.84, 0.70);
-                    alb_g = select(chk, 0.82, 0.68);
-                    alb_b = select(chk, 0.78, 0.65);
+    loop {
+        // --- Finish dead paths and refill their lanes ---
+        if any(dead) {
+            store_unaligned(&l_rng[0], rng);
+            let cap: f32x8 = splat(f32x8, 18.0);
+            store_unaligned(&t0[0], min(rr, cap));
+            store_unaligned(&t1[0], min(rg, cap));
+            store_unaligned(&t2[0], min(rb, cap));
+            var bits: u32 = bitmask(dead);
+            var live: u32 = bitmask(active) & ~bits;
+            var gb: u32 = bitmask(gbuf) & ~bits;
+            var started: u32 = 0;
+            while bits != 0 {
+                let i: u64 = cast(ctz(bits), u64);
+                let bit: u32 = bits & (~bits + 1);
+                bits &= bits - 1;
+                if l_pix[i] != ~cast(0, u64) {
+                    l_sr[i] += t0[i]; l_sg[i] += t1[i]; l_sb[i] += t2[i];
+                    l_sp[i] += 1;
+                    if l_sp[i] >= spp_step {
+                        let p: u64 = l_pix[i];
+                        b.acc_r[p] = l_sr[i]; b.acc_g[p] = l_sg[i]; b.acc_b[p] = l_sb[i];
+                        b.lin_r[p] = l_sr[i] * inv_spp; b.lin_g[p] = l_sg[i] * inv_spp; b.lin_b[p] = l_sb[i] * inv_spp;
+                    }
                 }
-                case -2: { nx = 0.0; ny = -1.0; nz = 0.0; alb_r = 0.84; alb_g = 0.82; alb_b = 0.78; }
-                case -3: { nx = 1.0; ny = 0.0; nz = 0.0; alb_r = s.left_r; alb_g = s.left_g; alb_b = s.left_b; }
-                case -4: { nx = -1.0; ny = 0.0; nz = 0.0; alb_r = s.right_r; alb_g = s.right_g; alb_b = s.right_b; }
-                case -5: { nx = 0.0; ny = 0.0; nz = -1.0; alb_r = 0.83; alb_g = 0.81; alb_b = 0.77; }
-                default: { nx = 0.0; ny = 0.0; nz = 1.0; alb_r = 0.68; alb_g = 0.67; alb_b = 0.65; }
+                if l_sp[i] >= spp_step {
+                    if next >= end { l_pix[i] = ~cast(0, u64); continue; }
+                    let p: u64 = next;
+                    next += 1;
+                    let x: u64 = p % w;
+                    let y: u64 = p / w;
+                    l_pix[i] = p; l_sp[i] = 0;
+                    l_xf[i] = cast(x, f32); l_yf[i] = cast(y, f32);
+                    l_rng[i] = rng_seed(x, y, frame_seed);
+                    l_sr[i] = select(write_gbuf, 0.0, b.acc_r[p]);
+                    l_sg[i] = select(write_gbuf, 0.0, b.acc_g[p]);
+                    l_sb[i] = select(write_gbuf, 0.0, b.acc_b[p]);
+                }
+                let first: bool = write_gbuf && l_sp[i] == 0;
+                l_half[i] = select(first, 1.0, 0.0);
+                if first { gb |= bit; }
+                live |= bit;
+                started |= bit;
             }
-        } else {
-            let sid: u64 = cast(hid, u64);
-            let gx: f32 = px - s.sx[sid];
-            let gy: f32 = py - s.sy[sid];
-            let gz: f32 = pz - s.sz[sid];
-            let inv_l: f32 = rsqrt_approx(fma(gx, gx, fma(gy, gy, gz * gz)));
-            nx = gx * inv_l; ny = gy * inv_l; nz = gz * inv_l;
-            alb_r = s.mr[sid]; alb_g = s.mg[sid]; alb_b = s.mb[sid];
-            mtype = s.mtype[sid];
-            mparam = s.mparam[sid];
+            if live == 0 { break; }
+
+            // Camera rays for the refilled lanes
+            let fresh: mask8 = (splat(i32x8, bitcast(started, i32)) & load_unaligned(i32x8, &LANE_BITS[0])) != izero;
+            active = (splat(i32x8, bitcast(live, i32)) & load_unaligned(i32x8, &LANE_BITS[0])) != izero;
+            gbuf = (splat(i32x8, bitcast(gb, i32)) & load_unaligned(i32x8, &LANE_BITS[0])) != izero;
+            rng = load_unaligned(u32x8, &l_rng[0]);
+            let center: mask8 = load_unaligned(f32x8, &l_half[0]) > splat(f32x8, 0.5);
+            let jx: f32x8 = select(center, splat(f32x8, 0.5), rng_f32_x8(&rng, fresh));
+            let jy: f32x8 = select(center, splat(f32x8, 0.5), rng_f32_x8(&rng, fresh));
+            let u: f32x8 = ((load_unaligned(f32x8, &l_xf[0]) + jx) * inv_w * two - one) * splat(f32x8, cam.aspect_fov);
+            let v: f32x8 = (one - (load_unaligned(f32x8, &l_yf[0]) + jy) * inv_h * two) * splat(f32x8, cam.fov);
+            let qx: f32x8 = fma(u, splat(f32x8, cam.rx), fma(v, splat(f32x8, cam.ux), splat(f32x8, cam.fx)));
+            let qy: f32x8 = fma(u, splat(f32x8, cam.ry), fma(v, splat(f32x8, cam.uy), splat(f32x8, cam.fy)));
+            let qz: f32x8 = fma(u, splat(f32x8, cam.rz), fma(v, splat(f32x8, cam.uz), splat(f32x8, cam.fz)));
+            let ql: f32x8 = one / sqrt(fma(qx, qx, fma(qy, qy, qz * qz)));
+            var cox: f32x8 = splat(f32x8, cam.px); var coy: f32x8 = splat(f32x8, cam.py); var coz: f32x8 = splat(f32x8, cam.pz);
+            var cdx: f32x8 = qx * ql; var cdy: f32x8 = qy * ql; var cdz: f32x8 = qz * ql;
+
+            // Optional physical Thin-Lens Depth of Field Bokeh!
+            if @unlikely(aperture > 0.0001) {
+                let lens_r: f32x8 = sqrt(rng_f32_x8(&rng, fresh)) * splat(f32x8, aperture);
+                store_unaligned(&t0[0], splat(f32x8, TWO_PI) * rng_f32_x8(&rng, fresh));
+                k = 0;
+                while k < 8 { t1[k] = cosf(t0[k]); t2[k] = sinf(t0[k]); k += 1; }
+                let lx: f32x8 = load_unaligned(f32x8, &t1[0]) * lens_r;
+                let ly: f32x8 = load_unaligned(f32x8, &t2[0]) * lens_r;
+                let fdist: f32x8 = splat(f32x8, cam.focus_dist);
+                let fpx: f32x8 = fma(cdx, fdist, cox);
+                let fpy: f32x8 = fma(cdy, fdist, coy);
+                let fpz: f32x8 = fma(cdz, fdist, coz);
+                cox = fma(splat(f32x8, cam.rx), lx, fma(splat(f32x8, cam.ux), ly, cox));
+                coy = fma(splat(f32x8, cam.ry), lx, fma(splat(f32x8, cam.uy), ly, coy));
+                coz = fma(splat(f32x8, cam.rz), lx, fma(splat(f32x8, cam.uz), ly, coz));
+                let ex: f32x8 = fpx - cox; let ey: f32x8 = fpy - coy; let ez: f32x8 = fpz - coz;
+                let el: f32x8 = one / sqrt(fma(ex, ex, fma(ey, ey, ez * ez)));
+                cdx = ex * el; cdy = ey * el; cdz = ez * el;
+            }
+            ox = select(fresh, cox, ox); oy = select(fresh, coy, oy); oz = select(fresh, coz, oz);
+            dx = select(fresh, cdx, dx); dy = select(fresh, cdy, dy); dz = select(fresh, cdz, dz);
+            rr = select(fresh, zero, rr); rg = select(fresh, zero, rg); rb = select(fresh, zero, rb);
+            tr = select(fresh, one, tr); tg = select(fresh, one, tg); tb = select(fresh, one, tb);
+            bounce = select(fresh, izero, bounce);
+            spec = spec | fresh;
         }
 
-        if write_gbuf && bounce == 0 {
-            *g_nx = nx; *g_ny = ny; *g_nz = nz; *g_depth = ht;
-            *g_ar = alb_r; *g_ag = alb_g; *g_ab = alb_b;
+        // --- Closest hit: 6 analytic Cornell room walls ---
+        var best: f32x8 = splat(f32x8, 1.0e6);
+        var id: i32x8 = splat(i32x8, -5);
+        let tiny: f32x8 = splat(f32x8, 1.0e-6);
+        let tmin: f32x8 = splat(f32x8, 0.001);
+        let ok_y: mask8 = abs(dy) > tiny;
+        let iy: f32x8 = one / select(ok_y, dy, one);
+        let ty0: f32x8 = (zero - oy) * iy;
+        let hy0: mask8 = ok_y & (ty0 > tmin) & (ty0 < best);
+        best = select(hy0, ty0, best); id = select(hy0, splat(i32x8, -1), id);
+        let ty1: f32x8 = (splat(f32x8, ROOM_H) - oy) * iy;
+        let hy1: mask8 = ok_y & (ty1 > tmin) & (ty1 < best);
+        let on_light: mask8 = (abs(fma(dx, ty1, ox)) <= splat(f32x8, LIGHT_HALF_X)) & (abs(fma(dz, ty1, oz)) <= splat(f32x8, LIGHT_HALF_Z));
+        best = select(hy1, ty1, best); id = select(hy1, select(on_light, splat(i32x8, -7), splat(i32x8, -2)), id);
+        let ok_x: mask8 = abs(dx) > tiny;
+        let ix: f32x8 = one / select(ok_x, dx, one);
+        let tx0: f32x8 = (splat(f32x8, -ROOM_HALF_X) - ox) * ix;
+        let hx0: mask8 = ok_x & (tx0 > tmin) & (tx0 < best);
+        best = select(hx0, tx0, best); id = select(hx0, splat(i32x8, -3), id);
+        let tx1: f32x8 = (splat(f32x8, ROOM_HALF_X) - ox) * ix;
+        let hx1: mask8 = ok_x & (tx1 > tmin) & (tx1 < best);
+        best = select(hx1, tx1, best); id = select(hx1, splat(i32x8, -4), id);
+        let ok_z: mask8 = abs(dz) > tiny;
+        let iz: f32x8 = one / select(ok_z, dz, one);
+        let tz0: f32x8 = (splat(f32x8, ROOM_HALF_Z) - oz) * iz;
+        let hz0: mask8 = ok_z & (tz0 > tmin) & (tz0 < best);
+        best = select(hz0, tz0, best); id = select(hz0, splat(i32x8, -5), id);
+        let tz1: f32x8 = (splat(f32x8, -ROOM_HALF_Z) - oz) * iz;
+        let hz1: mask8 = ok_z & (tz1 > tmin) & (tz1 < best);
+        best = select(hz1, tz1, best); id = select(hz1, splat(i32x8, -6), id);
+
+        // --- Closest hit: 16 spheres, supporting exterior hits (t1) and glass-interior exits (t2) ---
+        k = 0;
+        while k < 16 {
+            let cx: f32x8 = splat(f32x8, s.sx[k]) - ox;
+            let cy: f32x8 = splat(f32x8, s.sy[k]) - oy;
+            let cz: f32x8 = splat(f32x8, s.sz[k]) - oz;
+            let bb: f32x8 = fma(cx, dx, fma(cy, dy, cz * dz));
+            let cc: f32x8 = fma(cx, cx, fma(cy, cy, fma(cz, cz, splat(f32x8, -s.sr2[k]))));
+            let disc: f32x8 = fma(bb, bb, zero - cc);
+            let pos: mask8 = (disc >= zero) & ((bb > zero) | (cc < zero));
+            if any(pos) {
+                let sq: f32x8 = sqrt(max(disc, zero));
+                let n1: f32x8 = bb - sq;
+                let tv: f32x8 = select(n1 > tmin, n1, bb + sq);
+                let hs: mask8 = pos & (tv > tmin) & (tv < best);
+                best = select(hs, tv, best);
+                id = select(hs, splat(i32x8, cast(k, i32)), id);
+            }
+            k += 1;
         }
 
-        // --- Emissive Local Light Orb ---
-        if mtype == MAT_EMISSIVE {
-            rad_r = fma(thr_r, alb_r * mparam, rad_r);
-            rad_g = fma(thr_g, alb_g * mparam, rad_g);
-            rad_b = fma(thr_b, alb_b * mparam, rad_b);
-            break;
+        let px: f32x8 = fma(dx, best, ox);
+        let py: f32x8 = fma(dy, best, oy);
+        let pz: f32x8 = fma(dz, best, oz);
+
+        // --- Surface lookup: geometric normal + material ---
+        let sid: i32x8 = id + splat(i32x8, 7);
+        store_unaligned(&l_id[0], sid);
+        let q0: f32x8 = load_aligned(f32x8, &surf.row[cast(l_id[0], u64) * 8]);
+        let q1: f32x8 = load_aligned(f32x8, &surf.row[cast(l_id[1], u64) * 8]);
+        let q2: f32x8 = load_aligned(f32x8, &surf.row[cast(l_id[2], u64) * 8]);
+        let q3: f32x8 = load_aligned(f32x8, &surf.row[cast(l_id[3], u64) * 8]);
+        let q4: f32x8 = load_aligned(f32x8, &surf.row[cast(l_id[4], u64) * 8]);
+        let q5: f32x8 = load_aligned(f32x8, &surf.row[cast(l_id[5], u64) * 8]);
+        let q6: f32x8 = load_aligned(f32x8, &surf.row[cast(l_id[6], u64) * 8]);
+        let q7: f32x8 = load_aligned(f32x8, &surf.row[cast(l_id[7], u64) * 8]);
+        let u0: f32x8 = shuffle(q0, q1, 0, 8, 1, 9, 4, 12, 5, 13);
+        let u1: f32x8 = shuffle(q0, q1, 2, 10, 3, 11, 6, 14, 7, 15);
+        let u2: f32x8 = shuffle(q2, q3, 0, 8, 1, 9, 4, 12, 5, 13);
+        let u3: f32x8 = shuffle(q2, q3, 2, 10, 3, 11, 6, 14, 7, 15);
+        let u4: f32x8 = shuffle(q4, q5, 0, 8, 1, 9, 4, 12, 5, 13);
+        let u5: f32x8 = shuffle(q4, q5, 2, 10, 3, 11, 6, 14, 7, 15);
+        let u6: f32x8 = shuffle(q6, q7, 0, 8, 1, 9, 4, 12, 5, 13);
+        let u7: f32x8 = shuffle(q6, q7, 2, 10, 3, 11, 6, 14, 7, 15);
+        let w0: f32x8 = shuffle(u0, u2, 0, 1, 8, 9, 4, 5, 12, 13);
+        let w1: f32x8 = shuffle(u0, u2, 2, 3, 10, 11, 6, 7, 14, 15);
+        let w2: f32x8 = shuffle(u1, u3, 0, 1, 8, 9, 4, 5, 12, 13);
+        let w3: f32x8 = shuffle(u1, u3, 2, 3, 10, 11, 6, 7, 14, 15);
+        let w4: f32x8 = shuffle(u4, u6, 0, 1, 8, 9, 4, 5, 12, 13);
+        let w5: f32x8 = shuffle(u4, u6, 2, 3, 10, 11, 6, 7, 14, 15);
+        let w6: f32x8 = shuffle(u5, u7, 0, 1, 8, 9, 4, 5, 12, 13);
+        let w7: f32x8 = shuffle(u5, u7, 2, 3, 10, 11, 6, 7, 14, 15);
+        let gcx: f32x8 = shuffle(w0, w4, 0, 1, 2, 3, 8, 9, 10, 11);
+        let gcy: f32x8 = shuffle(w1, w5, 0, 1, 2, 3, 8, 9, 10, 11);
+        let gcz: f32x8 = shuffle(w2, w6, 0, 1, 2, 3, 8, 9, 10, 11);
+        var ar: f32x8 = shuffle(w3, w7, 0, 1, 2, 3, 8, 9, 10, 11);
+        var ag: f32x8 = shuffle(w0, w4, 4, 5, 6, 7, 12, 13, 14, 15);
+        var ab: f32x8 = shuffle(w1, w5, 4, 5, 6, 7, 12, 13, 14, 15);
+        let mp: f32x8 = shuffle(w2, w6, 4, 5, 6, 7, 12, 13, 14, 15);
+        let mt: f32x8 = shuffle(w3, w7, 4, 5, 6, 7, 12, 13, 14, 15);
+        let ball: mask8 = id >= izero;
+        let sgx: f32x8 = px - gcx; let sgy: f32x8 = py - gcy; let sgz: f32x8 = pz - gcz;
+        let sgl: f32x8 = one / sqrt(max(fma(sgx, sgx, fma(sgy, sgy, sgz * sgz)), splat(f32x8, 1.0e-12)));
+        let nx: f32x8 = select(ball, sgx * sgl, gcx);
+        let ny: f32x8 = select(ball, sgy * sgl, gcy);
+        let nz: f32x8 = select(ball, sgz * sgl, gcz);
+
+        // Subtle warm gallery tile pattern on floor
+        let tile: i32x8 = (cast(px + splat(f32x8, 100.0), i32x8) ^ cast(pz + splat(f32x8, 100.0), i32x8)) & splat(i32x8, 1);
+        let dark: mask8 = (id == splat(i32x8, -1)) & (tile != izero);
+        ar = select(dark, splat(f32x8, 0.70), ar); ag = select(dark, splat(f32x8, 0.68), ag); ab = select(dark, splat(f32x8, 0.65), ab);
+
+        if any(gbuf) {
+            store_unaligned(&t0[0], nx); store_unaligned(&t1[0], ny); store_unaligned(&t2[0], nz);
+            store_unaligned(&t3[0], best);
+            store_unaligned(&t4[0], ar); store_unaligned(&t5[0], ag); store_unaligned(&t6[0], ab);
+            var bits: u32 = bitmask(gbuf);
+            while bits != 0 {
+                let i: u64 = cast(ctz(bits), u64);
+                bits &= bits - 1;
+                let p: u64 = l_pix[i];
+                b.g_nx[p] = t0[i]; b.g_ny[p] = t1[i]; b.g_nz[p] = t2[i]; b.g_depth[p] = t3[i];
+                b.g_alb_r[p] = t4[i]; b.g_alb_g[p] = t5[i]; b.g_alb_b[p] = t6[i];
+            }
+            gbuf = none;
         }
+
+        // --- Lights end the path. The area light counts only when NEE has not sampled it already ---
+        let m_area: mask8 = active & (id == splat(i32x8, -7));
+        let m_orb: mask8 = active & (mt == splat(f32x8, 3.0));
+        let m_glass: mask8 = active & (mt == two);
+        let m_metal: mask8 = active & (mt == one);
+        let m_diff: mask8 = active & (mt == zero) & !m_area;
+        let lit: mask8 = (m_area & spec) | m_orb;
+        rr = select(lit, fma(tr, select(m_orb, ar * mp, splat(f32x8, s.light_r)), rr), rr);
+        rg = select(lit, fma(tg, select(m_orb, ag * mp, splat(f32x8, s.light_g)), rg), rg);
+        rb = select(lit, fma(tb, select(m_orb, ab * mp, splat(f32x8, s.light_b)), rb), rb);
+        dead = m_area | m_orb;
+
+        let ddn: f32x8 = fma(dx, nx, fma(dy, ny, dz * nz));
+        var ndx: f32x8 = dx; var ndy: f32x8 = dy; var ndz: f32x8 = dz;
+        var side: f32x8 = eps; // origin offset along the geometric normal
+        var tint: mask8 = m_metal | m_diff;
 
         // --- Dielectric Crystal Glass (Exact Snell + Stochastic Schlick Fresnel + TIR!) ---
-        if mtype == MAT_GLASS {
-            let ddot_n: f32 = fma(dx, nx, fma(dy, ny, dz * nz));
-            let entering: bool = ddot_n < 0.0;
-            let fnx: f32 = select(entering, nx, -nx);
-            let fny: f32 = select(entering, ny, -ny);
-            let fnz: f32 = select(entering, nz, -nz);
-            let cos_i: f32 = min(max(select(entering, -ddot_n, ddot_n), 0.0), 1.0);
-            let eta: f32 = select(entering, 1.0 / mparam, mparam);
-
-            let r0_s: f32 = (1.0 - mparam) / (1.0 + mparam);
-            let r0: f32 = r0_s * r0_s;
-            let om: f32 = 1.0 - cos_i;
-            let om2: f32 = om * om;
-            let fresnel: f32 = r0 + (1.0 - r0) * (om2 * om2 * om);
-
-            let sin2_t: f32 = eta * eta * max(1.0 - cos_i * cos_i, 0.0);
-            if sin2_t >= 1.0 || rng_f32(rng) < fresnel {
-                // Reflection / Total Internal Reflection
-                let two_dn: f32 = 2.0 * fma(dx, fnx, fma(dy, fny, dz * fnz));
-                dx = fma(-two_dn, fnx, dx);
-                dy = fma(-two_dn, fny, dy);
-                dz = fma(-two_dn, fnz, dz);
-                ox = fma(fnx, 0.002, px);
-                oy = fma(fny, 0.002, py);
-                oz = fma(fnz, 0.002, pz);
-            } else {
-                // Snell Refraction
-                let cos_t: f32 = sqrt(max(1.0 - sin2_t, 0.0));
-                let ck: f32 = eta * cos_i - cos_t;
-                let ndx: f32 = fma(eta, dx, ck * fnx);
-                let ndy: f32 = fma(eta, dy, ck * fny);
-                let ndz: f32 = fma(eta, dz, ck * fnz);
-                let il: f32 = 1.0 / sqrt(fma(ndx, ndx, fma(ndy, ndy, ndz * ndz)));
-                dx = ndx * il; dy = ndy * il; dz = ndz * il;
-                ox = fma(fnx, -0.002, px);
-                oy = fma(fny, -0.002, py);
-                oz = fma(fnz, -0.002, pz);
-                if !entering {
-                    thr_r *= alb_r;
-                    thr_g *= alb_g;
-                    thr_b *= alb_b;
-                }
-            }
-            last_was_specular = true;
-            bounce += 1;
-            continue;
+        let enter: mask8 = ddn < zero;
+        let ior: f32x8 = select(m_glass, mp, one);
+        let cos_i: f32x8 = min(abs(ddn), one);
+        let eta: f32x8 = select(enter, one / ior, ior);
+        let sin2: f32x8 = eta * eta * max(one - cos_i * cos_i, zero);
+        let u_a: f32x8 = rng_f32_x8(&rng, m_diff | (m_glass & (sin2 < one)));
+        if any(m_glass) {
+            let fnx: f32x8 = select(enter, nx, zero - nx);
+            let fny: f32x8 = select(enter, ny, zero - ny);
+            let fnz: f32x8 = select(enter, nz, zero - nz);
+            let r0s: f32x8 = (one - ior) / (one + ior);
+            let r0: f32x8 = r0s * r0s;
+            let om: f32x8 = one - cos_i;
+            let om2: f32x8 = om * om;
+            let fresnel: f32x8 = r0 + (one - r0) * (om2 * om2 * om);
+            let refl: mask8 = (sin2 >= one) | (u_a < fresnel);
+            let ck: f32x8 = eta * cos_i - sqrt(max(one - sin2, zero));
+            let tx: f32x8 = fma(eta, dx, ck * fnx);
+            let ty: f32x8 = fma(eta, dy, ck * fny);
+            let tz: f32x8 = fma(eta, dz, ck * fnz);
+            let tl: f32x8 = one / sqrt(max(fma(tx, tx, fma(ty, ty, tz * tz)), splat(f32x8, 1.0e-12)));
+            let two_dn: f32x8 = two * ddn;
+            ndx = select(m_glass, select(refl, dx - two_dn * nx, tx * tl), ndx);
+            ndy = select(m_glass, select(refl, dy - two_dn * ny, ty * tl), ndy);
+            ndz = select(m_glass, select(refl, dz - two_dn * nz, tz * tl), ndz);
+            // Reflection stays on the incoming side of the surface, refraction crosses it
+            side = select(m_glass & ((refl & !enter) | (!refl & enter)), zero - eps, side);
+            tint = tint | (m_glass & !refl & !enter);
         }
 
-        // --- Glossy / Brushed Metal ---
-        if mtype == MAT_METAL {
-            let two_dn: f32 = 2.0 * fma(dx, nx, fma(dy, ny, dz * nz));
-            let rdx: f32 = fma(-two_dn, nx, dx);
-            let rdy: f32 = fma(-two_dn, ny, dy);
-            let rdz: f32 = fma(-two_dn, nz, dz);
-            if mparam > 0.005 {
-                let hemi: Vec3 = sample_cosine_hemisphere(nx, ny, nz, rng);
-                let r2_m: f32 = mparam * mparam;
-                let ndx: f32 = rdx + hemi.x * r2_m;
-                let ndy: f32 = rdy + hemi.y * r2_m;
-                let ndz: f32 = rdz + hemi.z * r2_m;
-                let il: f32 = 1.0 / sqrt(fma(ndx, ndx, fma(ndy, ndy, ndz * ndz)));
-                dx = ndx * il; dy = ndy * il; dz = ndz * il;
-                if fma(dx, nx, fma(dy, ny, dz * nz)) <= 0.0 { break; }
-            } else {
-                dx = rdx; dy = rdy; dz = rdz;
+        // --- Matte diffuse: NEE direct area-light sampling with sqrt-free shadow rays ---
+        let sox: f32x8 = fma(nx, side, px);
+        let soy: f32x8 = fma(ny, side, py);
+        let soz: f32x8 = fma(nz, side, pz);
+        var gone: mask8 = none;
+        if any(m_diff) {
+            let u_b: f32x8 = rng_f32_x8(&rng, m_diff);
+            let lvx: f32x8 = (u_a * two - one) * splat(f32x8, LIGHT_HALF_X) - sox;
+            let lvy: f32x8 = splat(f32x8, LIGHT_Y) - soy;
+            let lvz: f32x8 = (u_b * two - one) * splat(f32x8, LIGHT_HALF_Z) - soz;
+            let dist2: f32x8 = max(fma(lvx, lvx, fma(lvy, lvy, lvz * lvz)), splat(f32x8, 1.0e-12));
+            let idist: f32x8 = one / sqrt(dist2);
+            let ldx: f32x8 = lvx * idist; let ldy: f32x8 = lvy * idist; let ldz: f32x8 = lvz * idist;
+            let cos_s: f32x8 = fma(nx, ldx, fma(ny, ldy, nz * ldz));
+            let facing: mask8 = m_diff & (cos_s > zero) & (ldy > zero);
+            var block: f32x8 = splat(f32x8, -1.0); // positive once any sphere blocks the lane
+            k = 0;
+            while k < 16 {
+                let cx: f32x8 = splat(f32x8, s.sx[k]) - sox;
+                let cy: f32x8 = splat(f32x8, s.sy[k]) - soy;
+                let cz: f32x8 = splat(f32x8, s.sz[k]) - soz;
+                let bb: f32x8 = fma(cx, ldx, fma(cy, ldy, cz * ldz));
+                let cc: f32x8 = fma(cx, cx, fma(cy, cy, fma(cz, cz, splat(f32x8, -s.sr2[k]))));
+                let disc: f32x8 = fma(bb, bb, zero - cc);
+                // Entry point farther than eps along the ray: bb - sqrt(disc) > eps, squared.
+                // Every sphere lies below the light, so a hit is always nearer than the light.
+                let near_b: f32x8 = bb - eps;
+                block = max(block, min(near_b, min(near_b * near_b - disc, disc)));
+                k += 1;
             }
-            ox = fma(nx, 0.002, px);
-            oy = fma(ny, 0.002, py);
-            oz = fma(nz, 0.002, pz);
-            thr_r *= alb_r;
-            thr_g *= alb_g;
-            thr_b *= alb_b;
-            last_was_specular = true;
-            bounce += 1;
-            continue;
+            let sun: mask8 = facing & (block <= zero);
+            let geom: f32x8 = (cos_s * ldy * splat(f32x8, LIGHT_AREA * INV_PI)) / dist2;
+            rr = select(sun, fma(tr * ar, splat(f32x8, s.light_r) * geom, rr), rr);
+            rg = select(sun, fma(tg * ag, splat(f32x8, s.light_g) * geom, rg), rg);
+            rb = select(sun, fma(tb * ab, splat(f32x8, s.light_b) * geom, rb), rb);
         }
 
-        // --- Matte Diffuse Surface: NEE Direct Area-Light Sampling + Cosine GI Bounce! ---
-        let sox: f32 = fma(nx, 0.002, px);
-        let soy: f32 = fma(ny, 0.002, py);
-        let soz: f32 = fma(nz, 0.002, pz);
-
-        // 1. Next Event Estimation (NEE): sample random point on overhead area light!
-        let lx_p: f32 = (rng_f32(rng) * 2.0 - 1.0) * LIGHT_HALF_X;
-        let lz_p: f32 = (rng_f32(rng) * 2.0 - 1.0) * LIGHT_HALF_Z;
-        let to_lx: f32 = lx_p - sox;
-        let to_ly: f32 = LIGHT_Y - soy;
-        let to_lz: f32 = lz_p - soz;
-        let dist2: f32 = fma(to_lx, to_lx, fma(to_ly, to_ly, to_lz * to_lz));
-        let inv_dist: f32 = rsqrt_approx(dist2);
-        let ldx: f32 = to_lx * inv_dist;
-        let ldy: f32 = to_ly * inv_dist;
-        let ldz: f32 = to_lz * inv_dist;
-
-        let cos_s: f32 = fma(nx, ldx, fma(ny, ldy, nz * ldz));
-        let cos_l: f32 = ldy; // Light normal is (0, -1, 0), so dot(N_light, -L) = ldy
-        if cos_s > 0.0 && cos_l > 0.0 {
-            let max_d: f32 = dist2 * inv_dist - 0.01;
-            if !pt_shadow_occluded(s, sox, soy, soz, ldx, ldy, ldz, max_d) {
-                let geom: f32 = (cos_s * cos_l * LIGHT_AREA * INV_PI) / dist2;
-                rad_r = fma(thr_r * alb_r, s.light_r * geom, rad_r);
-                rad_g = fma(thr_g * alb_g, s.light_g * geom, rad_g);
-                rad_b = fma(thr_b * alb_b, s.light_b * geom, rad_b);
-            }
-        }
-
-        // 2. Indirect Global Illumination Bounce (cosine-weighted hemisphere -> pdf = cos/pi cancels!)
-        thr_r *= alb_r;
-        thr_g *= alb_g;
-        thr_b *= alb_b;
+        tr = select(tint, tr * ar, tr);
+        tg = select(tint, tg * ag, tg);
+        tb = select(tint, tb * ab, tb);
 
         // Russian Roulette after bounce 2
-        if bounce >= 2 {
-            let p_surv: f32 = min(max(thr_r, max(thr_g, thr_b)), 0.92);
-            if p_surv < 0.02 || rng_f32(rng) > p_surv { break; }
-            let inv_p: f32 = 1.0 / p_surv;
-            thr_r *= inv_p; thr_g *= inv_p; thr_b *= inv_p;
+        let m_rr: mask8 = m_diff & (bounce >= splat(i32x8, 2));
+        if any(m_rr) {
+            let p_surv: f32x8 = min(max(tr, max(tg, tb)), splat(f32x8, 0.92));
+            let dim: mask8 = p_surv < splat(f32x8, 0.02);
+            let u_r: f32x8 = rng_f32_x8(&rng, m_rr & !dim);
+            gone = m_rr & (dim | (u_r > p_surv));
+            let inv_p: f32x8 = select(m_rr & !gone, one / max(p_surv, splat(f32x8, 0.02)), one);
+            tr = tr * inv_p; tg = tg * inv_p; tb = tb * inv_p;
         }
 
-        let nd: Vec3 = sample_cosine_hemisphere(nx, ny, nz, rng);
-        dx = nd.x; dy = nd.y; dz = nd.z;
-        ox = sox; oy = soy; oz = soz;
-        last_was_specular = false;
-        bounce += 1;
-    }
+        // --- Cosine hemisphere: diffuse bounce direction, or brushed-metal roughness ---
+        let rough: mask8 = m_metal & (mp > splat(f32x8, 0.005));
+        let m_hemi: mask8 = (m_diff & !gone) | rough;
+        if any(m_hemi) {
+            let u1: f32x8 = rng_f32_x8(&rng, m_hemi);
+            let u2: f32x8 = rng_f32_x8(&rng, m_hemi);
+            let sz: f32x8 = fma(u1, two, zero - one);
+            let sr: f32x8 = sqrt(max(one - sz * sz, zero));
+            // Fast minimax sincos on phi in [-pi, pi] (max error < 8e-4)
+            let phi: f32x8 = fma(u2, splat(f32x8, TWO_PI), splat(f32x8, -PI));
+            let aphi: f32x8 = abs(phi);
+            let fold: mask8 = aphi > splat(f32x8, PI * 0.5);
+            let xf: f32x8 = select(fold, splat(f32x8, PI) - aphi, aphi);
+            let x2: f32x8 = xf * xf;
+            let sf: f32x8 = xf * fma(x2, fma(x2, splat(f32x8, 0.00833333), splat(f32x8, -0.16666667)), one);
+            let cf: f32x8 = fma(x2, fma(x2, splat(f32x8, 0.04166667), splat(f32x8, -0.5)), one);
+            let hx: f32x8 = fma(sr, select(fold, zero - cf, cf), nx);
+            let hy: f32x8 = fma(sr, select(phi < zero, zero - sf, sf), ny);
+            let hz: f32x8 = sz + nz;
+            let hl: f32x8 = one / sqrt(fma(hx, hx, fma(hy, hy, fma(hz, hz, splat(f32x8, 1.0e-12)))));
+            ndx = select(m_diff, hx * hl, ndx);
+            ndy = select(m_diff, hy * hl, ndy);
+            ndz = select(m_diff, hz * hl, ndz);
 
-    // Fireflies clamp (prevents rare extreme caustic spikes while preserving crisp highlights)
-    return Vec3 {
-        x: min(rad_r, 18.0),
-        y: min(rad_g, 18.0),
-        z: min(rad_b, 18.0),
-    };
+            if any(m_metal) {
+                let two_dn: f32x8 = two * ddn;
+                let mx: f32x8 = dx - two_dn * nx;
+                let my: f32x8 = dy - two_dn * ny;
+                let mz: f32x8 = dz - two_dn * nz;
+                let m2: f32x8 = mp * mp;
+                let bx: f32x8 = fma(hx * hl, m2, mx);
+                let by: f32x8 = fma(hy * hl, m2, my);
+                let bz: f32x8 = fma(hz * hl, m2, mz);
+                let bl: f32x8 = one / sqrt(max(fma(bx, bx, fma(by, by, bz * bz)), splat(f32x8, 1.0e-12)));
+                ndx = select(m_metal, select(rough, bx * bl, mx), ndx);
+                ndy = select(m_metal, select(rough, by * bl, my), ndy);
+                ndz = select(m_metal, select(rough, bz * bl, mz), ndz);
+                gone = gone | (rough & (fma(ndx, nx, fma(ndy, ny, ndz * nz)) <= zero));
+            }
+        } else if any(m_metal) {
+            let two_dn: f32x8 = two * ddn;
+            ndx = select(m_metal, dx - two_dn * nx, ndx);
+            ndy = select(m_metal, dy - two_dn * ny, ndy);
+            ndz = select(m_metal, dz - two_dn * nz, ndz);
+        }
+
+        ox = sox; oy = soy; oz = soz;
+        dx = ndx; dy = ndy; dz = ndz;
+        spec = m_glass | m_metal;
+        bounce = bounce + splat(i32x8, 1);
+        dead = dead | gone | (active & (bounce >= splat(i32x8, 7)));
+    }
+}
+
+// Same as `pt_trace_rows_8` with 16 paths at a time, for CPUs with 512-bit SIMD.
+@inline(never)
+@hot
+@fastmath
+fn pt_trace_rows_16(
+    s: *const PtScene,
+    cam: *const PtCamera,
+    b: *PtBuffers,
+    y_start: u64,
+    y_end: u64,
+    frame_seed: u32,
+    spp_step: u32,
+    total_spp: u32,
+    write_gbuf: bool,
+) -> void {
+    let w: u64 = b.width;
+    let inv_w: f32x16 = splat(f32x16, 1.0 / cast(w, f32));
+    let inv_h: f32x16 = splat(f32x16, 1.0 / cast(b.height, f32));
+    let inv_spp: f32 = 1.0 / cast(total_spp, f32);
+    let aperture: f32 = cam.aperture;
+
+    var surf: PtSurfaces;
+    pt_build_surfaces(s, &surf);
+
+    let zero: f32x16 = splat(f32x16, 0.0);
+    let one: f32x16 = splat(f32x16, 1.0);
+    let two: f32x16 = splat(f32x16, 2.0);
+    let eps: f32x16 = splat(f32x16, 0.002);
+    let izero: i32x16 = splat(i32x16, 0);
+    let all_on: mask16 = zero < one;
+    let none: mask16 = one < zero;
+
+    // Per-lane bookkeeping: which pixel, how many of its samples are done, and its running sum
+    var l_pix: [u64; 16];
+    var l_sp: [u32; 16];
+    var l_xf: [f32; 16]; var l_yf: [f32; 16]; var l_half: [f32; 16];
+    var l_rng: [u32; 16];
+    var l_sr: [f32; 16]; var l_sg: [f32; 16]; var l_sb: [f32; 16];
+    var t0: [f32; 16]; var t1: [f32; 16]; var t2: [f32; 16]; var t3: [f32; 16];
+    var t4: [f32; 16]; var t5: [f32; 16]; var t6: [f32; 16];
+    var k: u64 = 0;
+    while k < 16 {
+        l_pix[k] = ~cast(0, u64); l_sp[k] = spp_step; l_xf[k] = 0.0; l_yf[k] = 0.0; l_half[k] = 0.0;
+        l_rng[k] = 1; l_sr[k] = 0.0; l_sg[k] = 0.0; l_sb[k] = 0.0;
+        k += 1;
+    }
+    var next: u64 = y_start * w;
+    let end: u64 = y_end * w;
+
+    var ox: f32x16 = zero; var oy: f32x16 = zero; var oz: f32x16 = zero;
+    var dx: f32x16 = zero; var dy: f32x16 = one; var dz: f32x16 = zero;
+    var rr: f32x16 = zero; var rg: f32x16 = zero; var rb: f32x16 = zero;
+    var tr: f32x16 = one; var tg: f32x16 = one; var tb: f32x16 = one;
+    var rng: u32x16 = splat(u32x16, 1);
+    var bounce: i32x16 = izero;
+    var spec: mask16 = all_on;
+    var gbuf: mask16 = none;
+    var active: mask16 = none;
+    var dead: mask16 = all_on;
+
+    loop {
+        // --- Finish dead paths and refill their lanes ---
+        if any(dead) {
+            store_unaligned(&l_rng[0], rng);
+            let cap: f32x16 = splat(f32x16, 18.0);
+            store_unaligned(&t0[0], min(rr, cap));
+            store_unaligned(&t1[0], min(rg, cap));
+            store_unaligned(&t2[0], min(rb, cap));
+            var bits: u32 = bitmask(dead);
+            var live: u32 = bitmask(active) & ~bits;
+            var gb: u32 = bitmask(gbuf) & ~bits;
+            var started: u32 = 0;
+            while bits != 0 {
+                let i: u64 = cast(ctz(bits), u64);
+                let bit: u32 = bits & (~bits + 1);
+                bits &= bits - 1;
+                if l_pix[i] != ~cast(0, u64) {
+                    l_sr[i] += t0[i]; l_sg[i] += t1[i]; l_sb[i] += t2[i];
+                    l_sp[i] += 1;
+                    if l_sp[i] >= spp_step {
+                        let p: u64 = l_pix[i];
+                        b.acc_r[p] = l_sr[i]; b.acc_g[p] = l_sg[i]; b.acc_b[p] = l_sb[i];
+                        b.lin_r[p] = l_sr[i] * inv_spp; b.lin_g[p] = l_sg[i] * inv_spp; b.lin_b[p] = l_sb[i] * inv_spp;
+                    }
+                }
+                if l_sp[i] >= spp_step {
+                    if next >= end { l_pix[i] = ~cast(0, u64); continue; }
+                    let p: u64 = next;
+                    next += 1;
+                    let x: u64 = p % w;
+                    let y: u64 = p / w;
+                    l_pix[i] = p; l_sp[i] = 0;
+                    l_xf[i] = cast(x, f32); l_yf[i] = cast(y, f32);
+                    l_rng[i] = rng_seed(x, y, frame_seed);
+                    l_sr[i] = select(write_gbuf, 0.0, b.acc_r[p]);
+                    l_sg[i] = select(write_gbuf, 0.0, b.acc_g[p]);
+                    l_sb[i] = select(write_gbuf, 0.0, b.acc_b[p]);
+                }
+                let first: bool = write_gbuf && l_sp[i] == 0;
+                l_half[i] = select(first, 1.0, 0.0);
+                if first { gb |= bit; }
+                live |= bit;
+                started |= bit;
+            }
+            if live == 0 { break; }
+
+            // Camera rays for the refilled lanes
+            let fresh: mask16 = (splat(i32x16, bitcast(started, i32)) & load_unaligned(i32x16, &LANE_BITS[0])) != izero;
+            active = (splat(i32x16, bitcast(live, i32)) & load_unaligned(i32x16, &LANE_BITS[0])) != izero;
+            gbuf = (splat(i32x16, bitcast(gb, i32)) & load_unaligned(i32x16, &LANE_BITS[0])) != izero;
+            rng = load_unaligned(u32x16, &l_rng[0]);
+            let center: mask16 = load_unaligned(f32x16, &l_half[0]) > splat(f32x16, 0.5);
+            let jx: f32x16 = select(center, splat(f32x16, 0.5), rng_f32_x16(&rng, fresh));
+            let jy: f32x16 = select(center, splat(f32x16, 0.5), rng_f32_x16(&rng, fresh));
+            let u: f32x16 = ((load_unaligned(f32x16, &l_xf[0]) + jx) * inv_w * two - one) * splat(f32x16, cam.aspect_fov);
+            let v: f32x16 = (one - (load_unaligned(f32x16, &l_yf[0]) + jy) * inv_h * two) * splat(f32x16, cam.fov);
+            let qx: f32x16 = fma(u, splat(f32x16, cam.rx), fma(v, splat(f32x16, cam.ux), splat(f32x16, cam.fx)));
+            let qy: f32x16 = fma(u, splat(f32x16, cam.ry), fma(v, splat(f32x16, cam.uy), splat(f32x16, cam.fy)));
+            let qz: f32x16 = fma(u, splat(f32x16, cam.rz), fma(v, splat(f32x16, cam.uz), splat(f32x16, cam.fz)));
+            let ql: f32x16 = one / sqrt(fma(qx, qx, fma(qy, qy, qz * qz)));
+            var cox: f32x16 = splat(f32x16, cam.px); var coy: f32x16 = splat(f32x16, cam.py); var coz: f32x16 = splat(f32x16, cam.pz);
+            var cdx: f32x16 = qx * ql; var cdy: f32x16 = qy * ql; var cdz: f32x16 = qz * ql;
+
+            // Optional physical Thin-Lens Depth of Field Bokeh!
+            if @unlikely(aperture > 0.0001) {
+                let lens_r: f32x16 = sqrt(rng_f32_x16(&rng, fresh)) * splat(f32x16, aperture);
+                store_unaligned(&t0[0], splat(f32x16, TWO_PI) * rng_f32_x16(&rng, fresh));
+                k = 0;
+                while k < 16 { t1[k] = cosf(t0[k]); t2[k] = sinf(t0[k]); k += 1; }
+                let lx: f32x16 = load_unaligned(f32x16, &t1[0]) * lens_r;
+                let ly: f32x16 = load_unaligned(f32x16, &t2[0]) * lens_r;
+                let fdist: f32x16 = splat(f32x16, cam.focus_dist);
+                let fpx: f32x16 = fma(cdx, fdist, cox);
+                let fpy: f32x16 = fma(cdy, fdist, coy);
+                let fpz: f32x16 = fma(cdz, fdist, coz);
+                cox = fma(splat(f32x16, cam.rx), lx, fma(splat(f32x16, cam.ux), ly, cox));
+                coy = fma(splat(f32x16, cam.ry), lx, fma(splat(f32x16, cam.uy), ly, coy));
+                coz = fma(splat(f32x16, cam.rz), lx, fma(splat(f32x16, cam.uz), ly, coz));
+                let ex: f32x16 = fpx - cox; let ey: f32x16 = fpy - coy; let ez: f32x16 = fpz - coz;
+                let el: f32x16 = one / sqrt(fma(ex, ex, fma(ey, ey, ez * ez)));
+                cdx = ex * el; cdy = ey * el; cdz = ez * el;
+            }
+            ox = select(fresh, cox, ox); oy = select(fresh, coy, oy); oz = select(fresh, coz, oz);
+            dx = select(fresh, cdx, dx); dy = select(fresh, cdy, dy); dz = select(fresh, cdz, dz);
+            rr = select(fresh, zero, rr); rg = select(fresh, zero, rg); rb = select(fresh, zero, rb);
+            tr = select(fresh, one, tr); tg = select(fresh, one, tg); tb = select(fresh, one, tb);
+            bounce = select(fresh, izero, bounce);
+            spec = spec | fresh;
+        }
+
+        // --- Closest hit: 6 analytic Cornell room walls ---
+        var best: f32x16 = splat(f32x16, 1.0e6);
+        var id: i32x16 = splat(i32x16, -5);
+        let tiny: f32x16 = splat(f32x16, 1.0e-6);
+        let tmin: f32x16 = splat(f32x16, 0.001);
+        let ok_y: mask16 = abs(dy) > tiny;
+        let iy: f32x16 = one / select(ok_y, dy, one);
+        let ty0: f32x16 = (zero - oy) * iy;
+        let hy0: mask16 = ok_y & (ty0 > tmin) & (ty0 < best);
+        best = select(hy0, ty0, best); id = select(hy0, splat(i32x16, -1), id);
+        let ty1: f32x16 = (splat(f32x16, ROOM_H) - oy) * iy;
+        let hy1: mask16 = ok_y & (ty1 > tmin) & (ty1 < best);
+        let on_light: mask16 = (abs(fma(dx, ty1, ox)) <= splat(f32x16, LIGHT_HALF_X)) & (abs(fma(dz, ty1, oz)) <= splat(f32x16, LIGHT_HALF_Z));
+        best = select(hy1, ty1, best); id = select(hy1, select(on_light, splat(i32x16, -7), splat(i32x16, -2)), id);
+        let ok_x: mask16 = abs(dx) > tiny;
+        let ix: f32x16 = one / select(ok_x, dx, one);
+        let tx0: f32x16 = (splat(f32x16, -ROOM_HALF_X) - ox) * ix;
+        let hx0: mask16 = ok_x & (tx0 > tmin) & (tx0 < best);
+        best = select(hx0, tx0, best); id = select(hx0, splat(i32x16, -3), id);
+        let tx1: f32x16 = (splat(f32x16, ROOM_HALF_X) - ox) * ix;
+        let hx1: mask16 = ok_x & (tx1 > tmin) & (tx1 < best);
+        best = select(hx1, tx1, best); id = select(hx1, splat(i32x16, -4), id);
+        let ok_z: mask16 = abs(dz) > tiny;
+        let iz: f32x16 = one / select(ok_z, dz, one);
+        let tz0: f32x16 = (splat(f32x16, ROOM_HALF_Z) - oz) * iz;
+        let hz0: mask16 = ok_z & (tz0 > tmin) & (tz0 < best);
+        best = select(hz0, tz0, best); id = select(hz0, splat(i32x16, -5), id);
+        let tz1: f32x16 = (splat(f32x16, -ROOM_HALF_Z) - oz) * iz;
+        let hz1: mask16 = ok_z & (tz1 > tmin) & (tz1 < best);
+        best = select(hz1, tz1, best); id = select(hz1, splat(i32x16, -6), id);
+
+        // --- Closest hit: 16 spheres, supporting exterior hits (t1) and glass-interior exits (t2) ---
+        k = 0;
+        while k < 16 {
+            let cx: f32x16 = splat(f32x16, s.sx[k]) - ox;
+            let cy: f32x16 = splat(f32x16, s.sy[k]) - oy;
+            let cz: f32x16 = splat(f32x16, s.sz[k]) - oz;
+            let bb: f32x16 = fma(cx, dx, fma(cy, dy, cz * dz));
+            let cc: f32x16 = fma(cx, cx, fma(cy, cy, fma(cz, cz, splat(f32x16, -s.sr2[k]))));
+            let disc: f32x16 = fma(bb, bb, zero - cc);
+            let pos: mask16 = (disc >= zero) & ((bb > zero) | (cc < zero));
+            if any(pos) {
+                let sq: f32x16 = sqrt(max(disc, zero));
+                let n1: f32x16 = bb - sq;
+                let tv: f32x16 = select(n1 > tmin, n1, bb + sq);
+                let hs: mask16 = pos & (tv > tmin) & (tv < best);
+                best = select(hs, tv, best);
+                id = select(hs, splat(i32x16, cast(k, i32)), id);
+            }
+            k += 1;
+        }
+
+        let px: f32x16 = fma(dx, best, ox);
+        let py: f32x16 = fma(dy, best, oy);
+        let pz: f32x16 = fma(dz, best, oz);
+
+        // --- Surface lookup: geometric normal + material ---
+        let sid: i32x16 = id + splat(i32x16, 7);
+        let row: i32x16 = sid << splat(i32x16, 3);
+        let gcx: f32x16 = gather(f32x16, &surf.row[0], row, all_on, zero);
+        let gcy: f32x16 = gather(f32x16, &surf.row[1], row, all_on, zero);
+        let gcz: f32x16 = gather(f32x16, &surf.row[2], row, all_on, zero);
+        var ar: f32x16 = gather(f32x16, &surf.row[3], row, all_on, zero);
+        var ag: f32x16 = gather(f32x16, &surf.row[4], row, all_on, zero);
+        var ab: f32x16 = gather(f32x16, &surf.row[5], row, all_on, zero);
+        let mp: f32x16 = gather(f32x16, &surf.row[6], row, all_on, zero);
+        let mt: f32x16 = gather(f32x16, &surf.row[7], row, all_on, zero);
+        let ball: mask16 = id >= izero;
+        let sgx: f32x16 = px - gcx; let sgy: f32x16 = py - gcy; let sgz: f32x16 = pz - gcz;
+        let sgl: f32x16 = one / sqrt(max(fma(sgx, sgx, fma(sgy, sgy, sgz * sgz)), splat(f32x16, 1.0e-12)));
+        let nx: f32x16 = select(ball, sgx * sgl, gcx);
+        let ny: f32x16 = select(ball, sgy * sgl, gcy);
+        let nz: f32x16 = select(ball, sgz * sgl, gcz);
+
+        // Subtle warm gallery tile pattern on floor
+        let tile: i32x16 = (cast(px + splat(f32x16, 100.0), i32x16) ^ cast(pz + splat(f32x16, 100.0), i32x16)) & splat(i32x16, 1);
+        let dark: mask16 = (id == splat(i32x16, -1)) & (tile != izero);
+        ar = select(dark, splat(f32x16, 0.70), ar); ag = select(dark, splat(f32x16, 0.68), ag); ab = select(dark, splat(f32x16, 0.65), ab);
+
+        if any(gbuf) {
+            store_unaligned(&t0[0], nx); store_unaligned(&t1[0], ny); store_unaligned(&t2[0], nz);
+            store_unaligned(&t3[0], best);
+            store_unaligned(&t4[0], ar); store_unaligned(&t5[0], ag); store_unaligned(&t6[0], ab);
+            var bits: u32 = bitmask(gbuf);
+            while bits != 0 {
+                let i: u64 = cast(ctz(bits), u64);
+                bits &= bits - 1;
+                let p: u64 = l_pix[i];
+                b.g_nx[p] = t0[i]; b.g_ny[p] = t1[i]; b.g_nz[p] = t2[i]; b.g_depth[p] = t3[i];
+                b.g_alb_r[p] = t4[i]; b.g_alb_g[p] = t5[i]; b.g_alb_b[p] = t6[i];
+            }
+            gbuf = none;
+        }
+
+        // --- Lights end the path. The area light counts only when NEE has not sampled it already ---
+        let m_area: mask16 = active & (id == splat(i32x16, -7));
+        let m_orb: mask16 = active & (mt == splat(f32x16, 3.0));
+        let m_glass: mask16 = active & (mt == two);
+        let m_metal: mask16 = active & (mt == one);
+        let m_diff: mask16 = active & (mt == zero) & !m_area;
+        let lit: mask16 = (m_area & spec) | m_orb;
+        rr = select(lit, fma(tr, select(m_orb, ar * mp, splat(f32x16, s.light_r)), rr), rr);
+        rg = select(lit, fma(tg, select(m_orb, ag * mp, splat(f32x16, s.light_g)), rg), rg);
+        rb = select(lit, fma(tb, select(m_orb, ab * mp, splat(f32x16, s.light_b)), rb), rb);
+        dead = m_area | m_orb;
+
+        let ddn: f32x16 = fma(dx, nx, fma(dy, ny, dz * nz));
+        var ndx: f32x16 = dx; var ndy: f32x16 = dy; var ndz: f32x16 = dz;
+        var side: f32x16 = eps; // origin offset along the geometric normal
+        var tint: mask16 = m_metal | m_diff;
+
+        // --- Dielectric Crystal Glass (Exact Snell + Stochastic Schlick Fresnel + TIR!) ---
+        let enter: mask16 = ddn < zero;
+        let ior: f32x16 = select(m_glass, mp, one);
+        let cos_i: f32x16 = min(abs(ddn), one);
+        let eta: f32x16 = select(enter, one / ior, ior);
+        let sin2: f32x16 = eta * eta * max(one - cos_i * cos_i, zero);
+        let u_a: f32x16 = rng_f32_x16(&rng, m_diff | (m_glass & (sin2 < one)));
+        if any(m_glass) {
+            let fnx: f32x16 = select(enter, nx, zero - nx);
+            let fny: f32x16 = select(enter, ny, zero - ny);
+            let fnz: f32x16 = select(enter, nz, zero - nz);
+            let r0s: f32x16 = (one - ior) / (one + ior);
+            let r0: f32x16 = r0s * r0s;
+            let om: f32x16 = one - cos_i;
+            let om2: f32x16 = om * om;
+            let fresnel: f32x16 = r0 + (one - r0) * (om2 * om2 * om);
+            let refl: mask16 = (sin2 >= one) | (u_a < fresnel);
+            let ck: f32x16 = eta * cos_i - sqrt(max(one - sin2, zero));
+            let tx: f32x16 = fma(eta, dx, ck * fnx);
+            let ty: f32x16 = fma(eta, dy, ck * fny);
+            let tz: f32x16 = fma(eta, dz, ck * fnz);
+            let tl: f32x16 = one / sqrt(max(fma(tx, tx, fma(ty, ty, tz * tz)), splat(f32x16, 1.0e-12)));
+            let two_dn: f32x16 = two * ddn;
+            ndx = select(m_glass, select(refl, dx - two_dn * nx, tx * tl), ndx);
+            ndy = select(m_glass, select(refl, dy - two_dn * ny, ty * tl), ndy);
+            ndz = select(m_glass, select(refl, dz - two_dn * nz, tz * tl), ndz);
+            // Reflection stays on the incoming side of the surface, refraction crosses it
+            side = select(m_glass & ((refl & !enter) | (!refl & enter)), zero - eps, side);
+            tint = tint | (m_glass & !refl & !enter);
+        }
+
+        // --- Matte diffuse: NEE direct area-light sampling with sqrt-free shadow rays ---
+        let sox: f32x16 = fma(nx, side, px);
+        let soy: f32x16 = fma(ny, side, py);
+        let soz: f32x16 = fma(nz, side, pz);
+        var gone: mask16 = none;
+        if any(m_diff) {
+            let u_b: f32x16 = rng_f32_x16(&rng, m_diff);
+            let lvx: f32x16 = (u_a * two - one) * splat(f32x16, LIGHT_HALF_X) - sox;
+            let lvy: f32x16 = splat(f32x16, LIGHT_Y) - soy;
+            let lvz: f32x16 = (u_b * two - one) * splat(f32x16, LIGHT_HALF_Z) - soz;
+            let dist2: f32x16 = max(fma(lvx, lvx, fma(lvy, lvy, lvz * lvz)), splat(f32x16, 1.0e-12));
+            let idist: f32x16 = one / sqrt(dist2);
+            let ldx: f32x16 = lvx * idist; let ldy: f32x16 = lvy * idist; let ldz: f32x16 = lvz * idist;
+            let cos_s: f32x16 = fma(nx, ldx, fma(ny, ldy, nz * ldz));
+            let facing: mask16 = m_diff & (cos_s > zero) & (ldy > zero);
+            var block: f32x16 = splat(f32x16, -1.0); // positive once any sphere blocks the lane
+            k = 0;
+            while k < 16 {
+                let cx: f32x16 = splat(f32x16, s.sx[k]) - sox;
+                let cy: f32x16 = splat(f32x16, s.sy[k]) - soy;
+                let cz: f32x16 = splat(f32x16, s.sz[k]) - soz;
+                let bb: f32x16 = fma(cx, ldx, fma(cy, ldy, cz * ldz));
+                let cc: f32x16 = fma(cx, cx, fma(cy, cy, fma(cz, cz, splat(f32x16, -s.sr2[k]))));
+                let disc: f32x16 = fma(bb, bb, zero - cc);
+                // Entry point farther than eps along the ray: bb - sqrt(disc) > eps, squared.
+                // Every sphere lies below the light, so a hit is always nearer than the light.
+                let near_b: f32x16 = bb - eps;
+                block = max(block, min(near_b, min(near_b * near_b - disc, disc)));
+                k += 1;
+            }
+            let sun: mask16 = facing & (block <= zero);
+            let geom: f32x16 = (cos_s * ldy * splat(f32x16, LIGHT_AREA * INV_PI)) / dist2;
+            rr = select(sun, fma(tr * ar, splat(f32x16, s.light_r) * geom, rr), rr);
+            rg = select(sun, fma(tg * ag, splat(f32x16, s.light_g) * geom, rg), rg);
+            rb = select(sun, fma(tb * ab, splat(f32x16, s.light_b) * geom, rb), rb);
+        }
+
+        tr = select(tint, tr * ar, tr);
+        tg = select(tint, tg * ag, tg);
+        tb = select(tint, tb * ab, tb);
+
+        // Russian Roulette after bounce 2
+        let m_rr: mask16 = m_diff & (bounce >= splat(i32x16, 2));
+        if any(m_rr) {
+            let p_surv: f32x16 = min(max(tr, max(tg, tb)), splat(f32x16, 0.92));
+            let dim: mask16 = p_surv < splat(f32x16, 0.02);
+            let u_r: f32x16 = rng_f32_x16(&rng, m_rr & !dim);
+            gone = m_rr & (dim | (u_r > p_surv));
+            let inv_p: f32x16 = select(m_rr & !gone, one / max(p_surv, splat(f32x16, 0.02)), one);
+            tr = tr * inv_p; tg = tg * inv_p; tb = tb * inv_p;
+        }
+
+        // --- Cosine hemisphere: diffuse bounce direction, or brushed-metal roughness ---
+        let rough: mask16 = m_metal & (mp > splat(f32x16, 0.005));
+        let m_hemi: mask16 = (m_diff & !gone) | rough;
+        if any(m_hemi) {
+            let u1: f32x16 = rng_f32_x16(&rng, m_hemi);
+            let u2: f32x16 = rng_f32_x16(&rng, m_hemi);
+            let sz: f32x16 = fma(u1, two, zero - one);
+            let sr: f32x16 = sqrt(max(one - sz * sz, zero));
+            // Fast minimax sincos on phi in [-pi, pi] (max error < 8e-4)
+            let phi: f32x16 = fma(u2, splat(f32x16, TWO_PI), splat(f32x16, -PI));
+            let aphi: f32x16 = abs(phi);
+            let fold: mask16 = aphi > splat(f32x16, PI * 0.5);
+            let xf: f32x16 = select(fold, splat(f32x16, PI) - aphi, aphi);
+            let x2: f32x16 = xf * xf;
+            let sf: f32x16 = xf * fma(x2, fma(x2, splat(f32x16, 0.00833333), splat(f32x16, -0.16666667)), one);
+            let cf: f32x16 = fma(x2, fma(x2, splat(f32x16, 0.04166667), splat(f32x16, -0.5)), one);
+            let hx: f32x16 = fma(sr, select(fold, zero - cf, cf), nx);
+            let hy: f32x16 = fma(sr, select(phi < zero, zero - sf, sf), ny);
+            let hz: f32x16 = sz + nz;
+            let hl: f32x16 = one / sqrt(fma(hx, hx, fma(hy, hy, fma(hz, hz, splat(f32x16, 1.0e-12)))));
+            ndx = select(m_diff, hx * hl, ndx);
+            ndy = select(m_diff, hy * hl, ndy);
+            ndz = select(m_diff, hz * hl, ndz);
+
+            if any(m_metal) {
+                let two_dn: f32x16 = two * ddn;
+                let mx: f32x16 = dx - two_dn * nx;
+                let my: f32x16 = dy - two_dn * ny;
+                let mz: f32x16 = dz - two_dn * nz;
+                let m2: f32x16 = mp * mp;
+                let bx: f32x16 = fma(hx * hl, m2, mx);
+                let by: f32x16 = fma(hy * hl, m2, my);
+                let bz: f32x16 = fma(hz * hl, m2, mz);
+                let bl: f32x16 = one / sqrt(max(fma(bx, bx, fma(by, by, bz * bz)), splat(f32x16, 1.0e-12)));
+                ndx = select(m_metal, select(rough, bx * bl, mx), ndx);
+                ndy = select(m_metal, select(rough, by * bl, my), ndy);
+                ndz = select(m_metal, select(rough, bz * bl, mz), ndz);
+                gone = gone | (rough & (fma(ndx, nx, fma(ndy, ny, ndz * nz)) <= zero));
+            }
+        } else if any(m_metal) {
+            let two_dn: f32x16 = two * ddn;
+            ndx = select(m_metal, dx - two_dn * nx, ndx);
+            ndy = select(m_metal, dy - two_dn * ny, ndy);
+            ndz = select(m_metal, dz - two_dn * nz, ndz);
+        }
+
+        ox = sox; oy = soy; oz = soz;
+        dx = ndx; dy = ndy; dz = ndz;
+        spec = m_glass | m_metal;
+        bounce = bounce + splat(i32x16, 1);
+        dead = dead | gone | (active & (bounce >= splat(i32x16, 7)));
+    }
 }

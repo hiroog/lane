@@ -20,6 +20,7 @@ struct align(64) PtJob {
     denoise_step: i32, // 1, 2, or 4 for À-Trous pass
     denoise_src_is_lin: u32, // 1 = read lin -> write tmp, 0 = read tmp -> write lin
     color_phi: f32,    // edge-stopping color sensitivity
+    wide_simd: bool,   // trace 16 paths at a time instead of 8 (512-bit SIMD available)
 }
 
 fn pt_buffers_create(width: u64, height: u64) -> PtBuffers {
@@ -80,107 +81,6 @@ fn pt_buffers_clear_acc(b: *PtBuffers) -> void {
         store_aligned(ptr_add(b.acc_g, i), z);
         store_aligned(ptr_add(b.acc_b, i), z);
         i += 16;
-    }
-}
-
-// Phase 0: Trace `spp_step` Monte Carlo samples per pixel + accumulate + normalize into lin_r/g/b
-@inline(never)
-@hot
-@fastmath
-fn pt_trace_rows(
-    s: *const PtScene,
-    cam: *const PtCamera,
-    b: *PtBuffers,
-    y_start: u64,
-    y_end: u64,
-    frame_seed: u32,
-    spp_step: u32,
-    total_spp: u32,
-    write_gbuf: bool,
-) -> void {
-    let w: u64 = b.width;
-    let inv_w: f32 = 1.0 / cast(w, f32);
-    let inv_h: f32 = 1.0 / cast(b.height, f32);
-    let inv_spp: f32 = 1.0 / cast(total_spp, f32);
-    let afov: f32 = cam.aspect_fov;
-    let fov: f32  = cam.fov;
-    let aperture: f32 = cam.aperture;
-    let fdist: f32 = cam.focus_dist;
-
-    var y: u64 = y_start;
-    while y < y_end {
-        let row_off: u64 = y * w;
-        let yf: f32 = cast(y, f32);
-        var x: u64 = 0;
-        while x < w {
-            let pidx: u64 = row_off + x;
-            let xf: f32 = cast(x, f32);
-            var rng: u32 = rng_seed(x, y, frame_seed);
-
-            var sum_r: f32 = select(write_gbuf, 0.0, b.acc_r[pidx]);
-            var sum_g: f32 = select(write_gbuf, 0.0, b.acc_g[pidx]);
-            var sum_b: f32 = select(write_gbuf, 0.0, b.acc_b[pidx]);
-
-            var sp: u32 = 0;
-            while sp < spp_step {
-                let jx: f32 = select(write_gbuf && sp == 0, 0.5, rng_f32(&rng));
-                let jy: f32 = select(write_gbuf && sp == 0, 0.5, rng_f32(&rng));
-                let u: f32 = ((xf + jx) * inv_w * 2.0 - 1.0) * afov;
-                let v: f32 = (1.0 - (yf + jy) * inv_h * 2.0) * fov;
-
-                let raw_x: f32 = fma(u, cam.rx, fma(v, cam.ux, cam.fx));
-                let raw_y: f32 = fma(u, cam.ry, fma(v, cam.uy, cam.fy));
-                let raw_z: f32 = fma(u, cam.rz, fma(v, cam.uz, cam.fz));
-                let il: f32    = 1.0 / sqrt(fma(raw_x, raw_x, fma(raw_y, raw_y, raw_z * raw_z)));
-
-                var rox: f32 = cam.px;
-                var roy: f32 = cam.py;
-                var roz: f32 = cam.pz;
-                var rdx: f32 = raw_x * il;
-                var rdy: f32 = raw_y * il;
-                var rdz: f32 = raw_z * il;
-
-                // Optional physical Thin-Lens Depth of Field Bokeh!
-                if @unlikely(aperture > 0.0001) {
-                    let lr: f32 = sqrt(rng_f32(&rng)) * aperture;
-                    let la: f32 = TWO_PI * rng_f32(&rng);
-                    let lx: f32 = cosf(la) * lr;
-                    let ly: f32 = sinf(la) * lr;
-                    let fpx: f32 = fma(rdx, fdist, rox);
-                    let fpy: f32 = fma(rdy, fdist, roy);
-                    let fpz: f32 = fma(rdz, fdist, roz);
-                    rox = fma(cam.rx, lx, fma(cam.ux, ly, rox));
-                    roy = fma(cam.ry, lx, fma(cam.uy, ly, roy));
-                    roz = fma(cam.rz, lx, fma(cam.uz, ly, roz));
-                    let ndx: f32 = fpx - rox;
-                    let ndy: f32 = fpy - roy;
-                    let ndz: f32 = fpz - roz;
-                    let nil: f32 = 1.0 / sqrt(fma(ndx, ndx, fma(ndy, ndy, ndz * ndz)));
-                    rdx = ndx * nil; rdy = ndy * nil; rdz = ndz * nil;
-                }
-
-                let do_gbuf: bool = write_gbuf && sp == 0;
-                let col: Vec3 = trace_path_sample(
-                    s, rox, roy, roz, rdx, rdy, rdz, &rng, do_gbuf,
-                    ptr_add(b.g_nx, pidx), ptr_add(b.g_ny, pidx), ptr_add(b.g_nz, pidx),
-                    ptr_add(b.g_depth, pidx),
-                    ptr_add(b.g_alb_r, pidx), ptr_add(b.g_alb_g, pidx), ptr_add(b.g_alb_b, pidx),
-                );
-                sum_r += col.x;
-                sum_g += col.y;
-                sum_b += col.z;
-                sp += 1;
-            }
-
-            b.acc_r[pidx] = sum_r;
-            b.acc_g[pidx] = sum_g;
-            b.acc_b[pidx] = sum_b;
-            b.lin_r[pidx] = sum_r * inv_spp;
-            b.lin_g[pidx] = sum_g * inv_spp;
-            b.lin_b[pidx] = sum_b * inv_spp;
-            x += 1;
-        }
-        y += 1;
     }
 }
 
@@ -446,10 +346,17 @@ fn pt_worker_run(job: *PtJob) -> void {
         if y0 >= h { break; }
         let y1: u64 = min(y0 + strip, h);
         if job.phase == 0 {
-            pt_trace_rows(
-                job.scene, job.cam, job.buf, y0, y1,
-                job.frame_seed, job.spp_step, job.total_spp, job.write_gbuf != 0,
-            );
+            if job.wide_simd {
+                pt_trace_rows_16(
+                    job.scene, job.cam, job.buf, y0, y1,
+                    job.frame_seed, job.spp_step, job.total_spp, job.write_gbuf != 0,
+                );
+            } else {
+                pt_trace_rows_8(
+                    job.scene, job.cam, job.buf, y0, y1,
+                    job.frame_seed, job.spp_step, job.total_spp, job.write_gbuf != 0,
+                );
+            }
         } else if job.phase == 1 {
             pt_atrous_rows(job.buf, y0, y1, job.denoise_step, job.denoise_src_is_lin != 0, job.color_phi);
         } else {

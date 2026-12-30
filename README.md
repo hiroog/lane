@@ -56,7 +56,7 @@
 | **100% Lane 3Dレイトレーサー（同上, 16T, ネイティブ Windows）** | — | **7.61 ms** (131.34 FPS) | 1T: **51.72 ms** (19.33 FPS) | LLVM 23 + `@fastmath` + Win32 `CreateThread`（WSL2 と共通コア・`vcvarsall` 不要で自動リンク） |
 | **100% Lane 4,096球 BVH16 + ガラス屈折（1280×720 6反射, 16T Win）** | — | **6.54 ms** (**153.0 FPS**, 1xAA) | 4xAA: **24.13 ms** (**41.4 FPS**) | 4×4 16レイパケット BVH16＋コーンカリング＋並列シャドウ＆仮想カメラ床反射＋解析ガラス屈折（動的再構築 **0.035 ms**） |
 | **100% Lane 3D N-Body 銀河衝突（16,384星・厳密 $O(N^2)$・16T Win）** | — | **2.82 ms** (**354.4 FPS**) | 物理 **2.37 ms** (**113.1 Gpairs/s**) | v0.6 `rsqrt_approx`（1命令 `vrsqrt14ps`）+ `32×2` AVX-512（換算 **2.26 TFLOP/s**）＋16T HDR Bloom & ACES |
-| **100% Lane リアルタイム・パストレーサー（1280×720 7反射 GI, 16T Win）** | — | **18.67 ms** (**53.6 FPS**, 1spp+Denoise) | 128 spp 収束 **1.92 秒** | 1-ZMM 16球交差＋NEE 面光源サンプリング＋16-wide G-Buffer エッジ保持 À-Trous デノイザ（**60.5M パス/秒**） |
+| **100% Lane リアルタイム・パストレーサー（1280×720 7反射 GI, 16T Win）** | — | **8.89 ms** (**112.4 FPS**, 1spp+Denoise) | 128 spp 収束 **0.67 秒** | 16 パス同時追跡（終わったレーンに次の光線を即補充）＋NEE 面光源サンプリング＋16-wide G-Buffer エッジ保持 À-Trous デノイザ（**170.4M パス/秒**） |
 | **100% Lane リアルタイム粒子流体シミュレータ（20,480粒子・720p, 16T Win）** | — | **0.687 ms** (**1,454.8 FPS**) | 物理 **0.419 ms** + 描画 **0.269 ms** | O(N) 空間ハッシュ連続ソート＋2サブステップ DDR 流体物理（近傍 16 並列 SIMD）＋表面張力＋染料混合＋720p メタボール透明液体シェーダー |
 | **100% Lane Qwen3-0.6B LLM 推論エンジン（BF16 / Q4_1, Win）** | — | **Q4_1: 114.8 tok/s**（8.7 ms/tok）<br>BF16: **40.6 tok/s**（24.6 ms/tok） | Q4 Prefill **159.0 tok/s**<br>12T量子化 **118 ms**（355 MB） | **ゼロ外部MLライブラリ・ゼロ変換**で 1.5 GB `model.safetensors` を直接 `mmap`＋64B完全アライン非対称 Q4_1（`vpmovzxbd`+`vcvtdq2ps`+`fma`）/ BF16（`vdpbf16ps`）＋ロックフリースピンバリア＋UTF-8 BPE。自前 `lanec` 単体 **3.2 ms** でビルド＆日本語爆速生成！ |
 | **100% Lane AVX-512 BF16 GEMM（`1536³` / `3072³`, 8物理コア Win）** | 39.03 ms (185.7 GFLOP/s) | **1.466 ms** (**4.94 TFLOP/s**!) | **26.6x**（1T: **673.4 GFLOP/s** / **19.0x**） | `dot_bf16`（`vdpbf16ps` 64 FLOPs/命令）+ `6×64` 24-ZMM ループ内 0スピル＋`bf16x16` SIMD VNNI パック（パック込み **4.28 TFLOP/s**、`3072³` 持続 **4.09 TFLOP/s**、Pythonゼロ `lanec` 単体ビルド実行！） |
@@ -68,13 +68,16 @@
 
 | 3D リアルタイムデモ（1280×720） | **Ryzen 9 3950X**（Zen 2 / 16C32T / **AVX2**） | **Ryzen 7 9700X**（Zen 5 / 8C16T / **AVX-512**） |
 | :--- | ---: | ---: |
-| **パストレーシング**（GI＋デノイザ） | **55.3 FPS** | 53.6 FPS |
+| **パストレーシング**（GI＋デノイザ）※ | **82.8 FPS** | 112.4 FPS |
 | **BVH16 レイトレーシング**（4,096球・反射屈折・1xAA） | **141.8 FPS** | 153.0 FPS |
 | **粒子流体シミュレーション**（20,480粒子・メタボール液体）※ | **590.1 FPS** | 1,454.8 FPS |
 | **3D N-Body 銀河衝突**（16,384星・厳密 $O(N^2)$） | **169.8 FPS** | 354.4 FPS |
 | **3D レイトレーシング**（64球・4xAA・4反射） | **74.6 FPS** | 131.3 FPS |
 
-※ 粒子流体は高速化後の値です（`--bench` 計測。高速化前は 3950X で 184.8 FPS、9700X で 270.3 FPS）。同一ソースのまま、起動時に CPU を調べて近傍計算を AVX-512 では 16 並列、AVX2 では 8 並列に切り替えます。Core i7-13700（AVX2・24T）では約 960〜1,090 FPS です。
+※ パストレーシングと粒子流体は高速化後の値です（`--bench` 計測の中央値）。同一ソースのまま、起動時に CPU を調べて AVX-512 では 16 並列、AVX2 では 8 並列に切り替えます。
+
+- **パストレーシング**: 高速化前は 3950X で 55.3 FPS、9700X で 53.6 FPS。Core i7-13700（AVX2・24T）では約 100 FPS です。
+- **粒子流体**: 高速化前は 3950X で 184.8 FPS、9700X で 270.3 FPS。Core i7-13700 では約 960〜1,090 FPS です。
 
 ### 100% Lane v0.6 製 リアルタイム粒子流体シミュレータ（20,480〜32,768粒子・表面張力・染料混合・1,450 FPS）
 
@@ -86,7 +89,7 @@
 
 ![Realtime Monte Carlo Path Tracer](examples/pathtracer/render_pt.png)
 
-> `bin\lane.cmd run examples\pathtracer\realtime_win.lane -l user32 -l gdi32` 一発で起動（100% Pure Lane v0.6・4ファイル構成）。GPU なしで **本物のグローバルイルミネーション（色移り・面光源ソフトシャドウ・ガラス集光コースティクス・ブラシ仕上げ金属・薄レンズ被写界深度ボケ）** を **60.5M パス/秒** で計算。操作中は 16-wide AVX-512 エッジ保持 À-Trous デノイザで **53.6 FPS** リアルタイム描画し、カメラを止めると約 1.9 秒で 128 spp のフォトリアル GI へ収束します。
+> `bin\lane.cmd run examples\pathtracer\realtime_win.lane -l user32 -l gdi32` 一発で起動（100% Pure Lane v0.6・4ファイル構成）。GPU なしで **本物のグローバルイルミネーション（色移り・面光源ソフトシャドウ・ガラス集光コースティクス・ブラシ仕上げ金属・薄レンズ被写界深度ボケ）** を **170.4M パス/秒** で計算。操作中は 16-wide エッジ保持 À-Trous デノイザと合わせて 1 フレーム **8.89 ms（112.4 FPS）** で描画し、128 spp のフォトリアル GI は **0.67 秒** で計算できます（Ryzen 7 9700X・`--bench` 計測。ウィンドウ表示時は画面転送などが加わります）。
 
 ### 100% Lane 製 3D 銀河衝突シミュレーション（16,384〜32,768星・厳密 $O(N^2)$ 重力・113 Gpairs/s）
 
@@ -120,7 +123,7 @@ bin\lane.cmd run examples\raytracer\main_win.lane                           # 10
 bin\lane.cmd run examples\raytracer\realtime_win.lane -l user32 -l gdi32        # 100% Lane リアルタイム 3D ウィンドウ（64球・133〜480 FPS）
 bin\lane.cmd run examples\bvh_raytracer\realtime_win.lane -l user32 -l gdi32    # 4,096球 BVH16 + クリスタルガラス屈折 リアルタイムウィンドウ
 bin\lane.cmd run examples\galaxy_sim\realtime_win.lane -l user32 -l gdi32       # 3D 銀河衝突 N-Body（16,384星・113 Gpairs/s・354 FPS）
-bin\lane.cmd run examples\pathtracer\realtime_win.lane -l user32 -l gdi32       # リアルタイム・パストレーサー（GI/色移り/集光/デノイザ・53.6 FPS）
+bin\lane.cmd run examples\pathtracer\realtime_win.lane -l user32 -l gdi32       # リアルタイム・パストレーサー（GI/色移り/集光/デノイザ・112 FPS）
 bin\lane.cmd run examples\fluid_sim\realtime_win.lane -l user32 -l gdi32        # リアルタイム粒子流体シミュレータ（20,480粒子・メタボール液体・1,450 FPS）
 bin\lane.cmd build lanec\main.lane -o lanec.exe                                # セルフホストコンパイラをビルド → 以降は Python 不要！
 .\lanec.exe build lanec\main.lane -o lanec2.exe                                # Python ゼロで自分自身を直接ネイティブビルド（フロントエンド 7.8 ms!）
@@ -187,7 +190,7 @@ fn integrate_x(px: *f32, vx: *const f32, count: u64, dt: f32) -> void {
   - `examples/qwen3/` — **100% Lane Qwen3-0.6B BF16 / Q4_1 LLM 推論エンジン**（`safetensors` 直接 `mmap`＋64Bアライン非対称 Q4_1 **114.8 tok/s（Prefill 159 tok/s・118 ms オンザフライ並列量子化）** / BF16 `vdpbf16ps` **40.6 tok/s**＋ロックフリースピンバリア＋QK-Norm/Split-Half RoPE/GQA/SwiGLU＋UTF-8 BPE、日本語 & `--think` 推論対応、自前 `lanec` 単体ビルド対応）
   - `examples/bf16_gemm/` — **100% Lane AVX-512 BF16 GEMM（`vdpbf16ps`・4.94 TFLOP/s）**（`6×64` 24-ZMM マイクロカーネル＋`bf16x16` SIMD VNNI パック＋`std/thread.lane` 並列、C `-O3 -march=znver5 -ffast-math` 比 **26.6x**、スタンドアロン `lanec` 単体ビルド対応）
   - `examples/fluid_sim/` — **100% Lane v0.6 リアルタイム粒子流体シミュレータ**（20,480〜32,768粒子・O(N) 空間ハッシュソート＋2サブステップ DDR 流体物理 0.419 ms＋1280×720 メタボール透明液体シェーダー 0.269 ms＝**1,454.8 FPS**・左かき混ぜ／右渦ジェット／4シナリオ）
-  - `examples/pathtracer/` — **100% Lane v0.6 リアルタイム・モンテカルロ・パストレーサー**（コーネルギャラリー GI・色移り・ガラス集光・NEE・16-wide G-Buffer エッジ保持デノイザ **53.6 FPS**・128 spp 1.92 秒収束）
+  - `examples/pathtracer/` — **100% Lane v0.6 リアルタイム・モンテカルロ・パストレーサー**（コーネルギャラリー GI・色移り・ガラス集光・NEE・16-wide G-Buffer エッジ保持デノイザ **112.4 FPS**・128 spp 0.67 秒収束）
   - `examples/galaxy_sim/` — **100% Lane 3D 銀河衝突 N-Body シミュレーション**（16,384〜32,768星・厳密 $O(N^2)$ 重力 **113 Gpairs/s / 354 FPS**・HDR グロー＋ACES トーンマップ・右ドラッグでブラックホール操作）
   - `examples/bvh_raytracer/` — **100% Lane 4,096球 BVH16 + クリスタルガラス屈折リアルタイム 3D レイトレーサー**（16-wide AVX-512 パケット BVH16 動的再構築 0.035 ms、1280×720 6反射 **153.0 FPS** / 4xAA **41.4 FPS**）
   - `examples/raytracer/` — **100% Lane マルチファイル 3D レイトレーサー**（1280×720 4xAA、16T Win 7.61 ms / 131 FPS、リアルタイム版 133〜480 FPS）
