@@ -17,13 +17,10 @@ struct align(64) PtBuffers {
     acc_r: *f32,
     acc_g: *f32,
     acc_b: *f32,
-    // Normalized linear RGB (acc / spp) -> denoiser input / ping-pong
+    // Normalized linear RGB (acc / spp) -> denoiser input
     lin_r: *f32,
     lin_g: *f32,
     lin_b: *f32,
-    tmp_r: *f32,
-    tmp_g: *f32,
-    tmp_b: *f32,
     // Primary-hit G-Buffer for Edge-Aware À-Trous Denoiser
     g_nx: *f32,
     g_ny: *f32,
@@ -37,6 +34,9 @@ struct align(64) PtBuffers {
     width: u64,
     height: u64,
     npixels: u64,
+    block: *u8,        // the one allocation behind every plane
+    rings: *f32,       // per-worker scratch rows of the denoiser
+    ring_floats: u64,
 }
 
 // ---------------------------------------------------------------------------------------------

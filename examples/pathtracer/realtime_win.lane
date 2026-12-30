@@ -124,6 +124,7 @@ struct align(64) WorkerSlot {
     go_ev: *u8,
     done_ev: *u8,
     job: *PtJob,
+    index: u64,
     quit_flag: *u32,
 }
 
@@ -136,7 +137,7 @@ fn pool_worker(arg: *u8) -> u32 {
             SetEvent(slot.done_ev);
             break;
         }
-        pt_worker_run(slot.job);
+        pt_worker_run(slot.job, slot.index);
         fence(release);
         SetEvent(slot.done_ev);
     }
@@ -151,7 +152,7 @@ fn dispatch_phase(
     fence(release);
     var t: u64 = 0;
     while t < worker_count { SetEvent(slots[t].go_ev); t += 1; }
-    pt_worker_run(job);
+    pt_worker_run(job, 0);
     t = 0;
     while t < worker_count { WaitForSingleObject(slots[t].done_ev, INFINITE_MS); t += 1; }
 }
@@ -223,30 +224,14 @@ fn run_denoise_and_tonemap(
     slots: *WorkerSlot, worker_count: u64, job: *PtJob, counter: *AtomicRowCounter,
     denoise_on: bool, total_spp: u32,
 ) -> void {
-    var read_lin_for_tm: u32 = 1;
+    job.passes = 0;
     if denoise_on && total_spp < 32 {
         // Adaptive color sensitivity: aggressive smoothing at 1-4 spp, gentle polish at 8-24 spp
-        let phi: f32 = 0.55 + sqrt(cast(total_spp, f32)) * 0.55;
-        job.color_phi = phi;
-        // Pass 1: step=1 (lin -> tmp)
-        job.denoise_step = 1;
-        job.denoise_src_is_lin = 1;
-        dispatch_phase(slots, worker_count, job, counter, 1);
-        // Pass 2: step=2 (tmp -> lin)
-        job.denoise_step = 2;
-        job.denoise_src_is_lin = 0;
-        dispatch_phase(slots, worker_count, job, counter, 1);
-        read_lin_for_tm = 1;
-        // Pass 3: step=4 (lin -> tmp) only when ultra-low spp (while moving!)
-        if total_spp <= 4 {
-            job.denoise_step = 4;
-            job.denoise_src_is_lin = 1;
-            dispatch_phase(slots, worker_count, job, counter, 1);
-            read_lin_for_tm = 0;
-        }
+        job.color_phi = 0.55 + sqrt(cast(total_spp, f32)) * 0.55;
+        // The third, widest pass only runs at ultra-low spp (while moving!)
+        job.passes = select(total_spp <= 4, cast(3, u32), cast(2, u32));
     }
-    job.denoise_src_is_lin = read_lin_for_tm;
-    dispatch_phase(slots, worker_count, job, counter, 2);
+    dispatch_phase(slots, worker_count, job, counter, 1);
 }
 
 fn main(argc: i32, argv: **u8) -> i32 {
@@ -263,7 +248,7 @@ fn main(argc: i32, argv: **u8) -> i32 {
     let bench_mode: bool = argc > 1;
 
     var scene: PtScene = pt_scene_create();
-    var buf: PtBuffers = pt_buffers_create(width, height);
+    var buf: PtBuffers = pt_buffers_create(width, height, threads);
     var cam: PtCamera;
 
     var counter: AtomicRowCounter = AtomicRowCounter { next_row: 0 };
@@ -279,8 +264,7 @@ fn main(argc: i32, argv: **u8) -> i32 {
         spp_step: 1,
         total_spp: 1,
         write_gbuf: 1,
-        denoise_step: 1,
-        denoise_src_is_lin: 1,
+        passes: 0,
         color_phi: 1.0,
         wide_simd: IsProcessorFeaturePresent(PF_AVX512F_INSTRUCTIONS_AVAILABLE) != 0,
     };
@@ -292,6 +276,7 @@ fn main(argc: i32, argv: **u8) -> i32 {
         slots[t].go_ev = CreateEventA(null, 0, 0, null);
         slots[t].done_ev = CreateEventA(null, 0, 0, null);
         slots[t].job = &job;
+        slots[t].index = t + 1;
         slots[t].quit_flag = &quit_flag;
         thandles[t] = CreateThread(null, 0, pool_worker, cast(&slots[t], *u8), 0, null);
         t += 1;
@@ -337,8 +322,8 @@ fn main(argc: i32, argv: **u8) -> i32 {
             dispatch_phase(&slots[0], worker_count, &job, &counter, 0);
             f += 1;
         }
-        job.denoise_src_is_lin = 1;
-        dispatch_phase(&slots[0], worker_count, &job, &counter, 2);
+        job.passes = 0;
+        dispatch_phase(&slots[0], worker_count, &job, &counter, 1);
         let conv_ms: f64 = (now_sec(inv_freq) - tc0) * 1000.0;
 
         let interactive_ms: f64 = best_1spp + best_denoise;
