@@ -1,6 +1,6 @@
 // 100% Pure-Lane v0.6 Metaball Liquid Surface Renderer + AVX-512 Glossy Water Shading (1280x720)
 // - Accumulates smooth radial metaball density + dye RGB + turbulent foam onto 640x360 SoA field
-// - Full 1280x720 bilinear-sampled liquid surface shading across 16T with:
+// - Full 1280x720 bilinear-sampled liquid surface shading (16-wide SIMD, multi-threaded) with:
 //   * Screen-space normal gradient (dD/dx, dD/dy)
 //   * Crisp wet specular highlights & Fresnel rim lighting
 //   * Beer-Lambert depth absorption + translucent splash glow + white-water foam!
@@ -10,6 +10,8 @@ import "fluid_physics.lane";
 const FIELD_W: u64 = 640;
 const FIELD_H: u64 = 360;
 const FIELD_N: u64 = FIELD_W * FIELD_H;
+const BAND_H: u64 = 8;
+const BANDS: u64 = FIELD_H / BAND_H; // 45 (must be <= 63)
 
 struct align(64) FluidField {
     dens: *f32,
@@ -18,6 +20,8 @@ struct align(64) FluidField {
     col_b: *f32,
     foam: *f32,
     fb_bgra: *u32,
+    bin_idx: *u32,   // particle indices grouped by band (each particle touches exactly 1-2 bands)
+    bin_start: *u32, // BANDS + 1 offsets
     width: u64,
     height: u64,
 }
@@ -26,7 +30,7 @@ struct align(64) FluidRenderJob {
     counter: *AtomicWorkCounter,
     sim: *const FluidSim,
     field: *FluidField,
-    phase: u32, // 0 = clear 640x360 field (16T AVX-512), 1 = shade full 1280x720 liquid surface (16T)
+    phase: u32, // 0 = clear + splat one 640x8 field band per chunk (lock-free), 1 = shade full 1280x720 liquid surface (16T)
     chunk: u64,
 }
 
@@ -52,6 +56,8 @@ fn fluid_field_create(width: u64, height: u64) -> FluidField {
     f.col_b   = cast(alloc_aligned64(fb), *f32);
     f.foam    = cast(alloc_aligned64(fb), *f32);
     f.fb_bgra = cast(alloc_aligned64(width * height * 4), *u32);
+    f.bin_idx   = cast(alloc_aligned64(2 * 32768 * 4), *u32); // max 32,768 particles x 2 bands
+    f.bin_start = cast(alloc_aligned64(64 * 4), *u32);
     f.width   = width;
     f.height  = height;
     return f;
@@ -64,6 +70,8 @@ fn fluid_field_destroy(f: *FluidField) -> void {
     free_aligned64(cast(f.col_b, *u8));
     free_aligned64(cast(f.foam, *u8));
     free_aligned64(cast(f.fb_bgra, *u8));
+    free_aligned64(cast(f.bin_idx, *u8));
+    free_aligned64(cast(f.bin_start, *u8));
 }
 
 @inline(never)
@@ -82,11 +90,53 @@ fn fluid_clear_field_range(f: *FluidField, start: u64, end: u64) -> void {
     }
 }
 
-// Splat all fluid particles into smooth 640x360 metaball density + dye + speed/foam field!
+@inline(always)
+@fastmath
+fn splat_row_of(y: f32) -> i64 {
+    return min(max(cast((WORLD_H - y) * (cast(FIELD_H, f32) / WORLD_H), i64), 4), cast(FIELD_H - 5, i64));
+}
+
+// Stable counting sort of particles into row bands (keeps particle order inside each band -> bit-exact sums)
+@inline(never)
+@hot
+fn fluid_bin_particles(s: *const FluidSim, f: *FluidField) -> void {
+    let n: u64 = s.count;
+    let py: *const f32 = s.py;
+    var cur: [u32; 64];
+    var b: u64 = 0;
+    while b < 64 { cur[b] = 0; b += 1; }
+    var i: u64 = 0;
+    while i < n {
+        let fy: u64 = cast(splat_row_of(py[i]), u64);
+        let b0: u64 = (fy - 4) / BAND_H;
+        let b1: u64 = (fy + 4) / BAND_H;
+        cur[b0] += 1;
+        if b1 != b0 { cur[b1] += 1; }
+        i += 1;
+    }
+    var acc: u32 = 0;
+    b = 0;
+    while b < BANDS { let c: u32 = cur[b]; f.bin_start[b] = acc; cur[b] = acc; acc += c; b += 1; }
+    f.bin_start[BANDS] = acc;
+    i = 0;
+    while i < n {
+        let fy: u64 = cast(splat_row_of(py[i]), u64);
+        let b0: u64 = (fy - 4) / BAND_H;
+        let b1: u64 = (fy + 4) / BAND_H;
+        f.bin_idx[cur[b0]] = cast(i, u32); cur[b0] += 1;
+        if b1 != b0 { f.bin_idx[cur[b1]] = cast(i, u32); cur[b1] += 1; }
+        i += 1;
+    }
+}
+
+// Splat one band of the smooth 640x360 metaball density + dye + speed/foam field (9 columns = f32x8 + 1 scalar)!
+// Bands never share rows, so workers write without synchronization.
 @inline(never)
 @hot
 @fastmath
-fn fluid_splat_metaballs(s: *const FluidSim, f: *FluidField) -> void {
+fn fluid_splat_band(s: *const FluidSim, f: *FluidField, band: u64) -> void {
+    let row_lo: i64 = cast(band * BAND_H, i64);
+    let row_hi: i64 = row_lo + cast(BAND_H, i64) - 1;
     let n: u64 = s.count;
     let px: *const f32 = s.px; let py: *const f32 = s.py;
     let vx: *const f32 = s.vx; let vy: *const f32 = s.vy;
@@ -97,18 +147,18 @@ fn fluid_splat_metaballs(s: *const FluidSim, f: *FluidField) -> void {
     let ff: *f32 = f.foam;
 
     let sx_scale: f32 = cast(FIELD_W, f32) / WORLD_W;
-    let sy_scale: f32 = cast(FIELD_H, f32) / WORLD_H;
     // Normalize density across 12k / 20k / 32k particle presets!
     let d_scale: f32 = 0.52 * (20480.0 / cast(n, f32));
 
     let fw_m5: i64 = cast(FIELD_W - 5, i64);
-    let fh_m5: i64 = cast(FIELD_H - 5, i64);
 
-    var i: u64 = 0;
-    while i < n {
+    var q: u64 = cast(f.bin_start[band], u64);
+    let q_end: u64 = cast(f.bin_start[band + 1], u64);
+    while q < q_end {
+        let i: u64 = cast(f.bin_idx[q], u64);
         let fx: i64 = min(max(cast(px[i] * sx_scale, i64), 4), fw_m5);
         // Flip Y so y=0 is bottom of window, y=WORLD_H is top!
-        let fy: i64 = min(max(cast((WORLD_H - py[i]) * sy_scale, i64), 4), fh_m5);
+        let fy: i64 = splat_row_of(py[i]);
 
         let sp2: f32 = fma(vx[i], vx[i], vy[i] * vy[i]);
         // Only genuinely violent splash spray generates white-water foam (preserves rich jewel dye colors!)
@@ -117,27 +167,32 @@ fn fluid_splat_metaballs(s: *const FluidSim, f: *FluidField) -> void {
         let pg: f32 = cg[i] * d_scale;
         let pb: f32 = cb[i] * d_scale;
 
-        var ky: i64 = -4;
-        var ki: u64 = 0;
-        while ky <= 4 {
+        var ky: i64 = max(row_lo - fy, -4);
+        let ky_end: i64 = min(row_hi - fy, 4);
+        var ki: u64 = cast(ky + 4, u64) * 9;
+        while ky <= ky_end {
             let row_base: u64 = cast(fy + ky, u64) * FIELD_W + cast(fx - 4, u64);
-            var kx: u64 = 0;
-            while kx < 9 {
-                let w: f32 = SPLAT_K9[ki];
-                if w > 0.0 {
-                    let idx: u64 = row_base + kx;
-                    fd[idx] = fma(w, d_scale, fd[idx]);
-                    fr[idx] = fma(w, pr, fr[idx]);
-                    fg[idx] = fma(w, pg, fg[idx]);
-                    fb[idx] = fma(w, pb, fb[idx]);
-                    ff[idx] = fma(w, foam_v, ff[idx]);
-                }
-                ki += 1;
-                kx += 1;
-            }
+            let w8: f32x8 = load_unaligned(f32x8, ptr_add(&SPLAT_K9[0], ki));
+            let w1: f32 = SPLAT_K9[ki + 8];
+            let p_fd: *f32 = ptr_add(fd, row_base);
+            store_unaligned(p_fd, fma(w8, splat(f32x8, d_scale), load_unaligned(f32x8, p_fd)));
+            p_fd[8] = fma(w1, d_scale, p_fd[8]);
+            let p_fr: *f32 = ptr_add(fr, row_base);
+            store_unaligned(p_fr, fma(w8, splat(f32x8, pr), load_unaligned(f32x8, p_fr)));
+            p_fr[8] = fma(w1, pr, p_fr[8]);
+            let p_fg: *f32 = ptr_add(fg, row_base);
+            store_unaligned(p_fg, fma(w8, splat(f32x8, pg), load_unaligned(f32x8, p_fg)));
+            p_fg[8] = fma(w1, pg, p_fg[8]);
+            let p_fb: *f32 = ptr_add(fb, row_base);
+            store_unaligned(p_fb, fma(w8, splat(f32x8, pb), load_unaligned(f32x8, p_fb)));
+            p_fb[8] = fma(w1, pb, p_fb[8]);
+            let p_ff: *f32 = ptr_add(ff, row_base);
+            store_unaligned(p_ff, fma(w8, splat(f32x8, foam_v), load_unaligned(f32x8, p_ff)));
+            p_ff[8] = fma(w1, foam_v, p_ff[8]);
+            ki += 9;
             ky += 1;
         }
-        i += 1;
+        q += 1;
     }
 }
 
@@ -153,11 +208,13 @@ fn bilerp_field(arr: *const f32, r0: u64, r1: u64, x0: u64, x1: u64, fx: f32, fy
     return fma(bot - top, fy, top);
 }
 
-// Full 1280x720 Glossy Liquid Surface Shader (Bilinear Metaball Normals + Specular + Beer Absorption + Foam!)
+// Scalar reference shader for pixels [x_start, x_end) of each row: Glossy Liquid Surface (Bilinear Metaball Normals + Specular + Beer Absorption + Foam!)
 @inline(never)
 @hot
 @fastmath
-fn fluid_shade_rows(s: *const FluidSim, f: *FluidField, y_start: u64, y_end: u64) -> void {
+fn fluid_shade_span(
+    s: *const FluidSim, f: *FluidField, y_start: u64, y_end: u64, x_start: u64, x_end: u64,
+) -> void {
     let w: u64 = f.width;
     let h: u64 = f.height;
     let fd: *const f32 = f.dens;
@@ -198,8 +255,8 @@ fn fluid_shade_rows(s: *const FluidSim, f: *FluidField, y_start: u64, y_end: u64
         let bg_g_row: f32 = 0.018 + 0.022 * (1.0 - bg_t);
         let bg_b_row: f32 = 0.032 + 0.036 * (1.0 - bg_t);
 
-        var x: u64 = 0;
-        while x < w {
+        var x: u64 = x_start;
+        while x < x_end {
             let wx: f32 = (cast(x, f32) + 0.5) * inv_w_world;
             let fx_full: f32 = (cast(x, f32) + 0.5) * 0.5 - 0.5;
             let fx0_i: i64 = min(max(cast(fx_full, i64), 0), cast(FIELD_W - 2, i64));
@@ -335,14 +392,232 @@ fn fluid_shade_rows(s: *const FluidSim, f: *FluidField, y_start: u64, y_end: u64
     }
 }
 
+const LANE_IOTA: [f32; 16] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0];
+const LANE_FRAC: [f32; 16] = [0.75, 0.25, 0.75, 0.25, 0.75, 0.25, 0.75, 0.25, 0.75, 0.25, 0.75, 0.25, 0.75, 0.25, 0.75, 0.25];
+
+// 2x-upsampling bilinear fetch of 16 consecutive pixels: fixed shuffles instead of gathers!
+// p0 / p1 point at field column (x / 2 - 2) of the upper / lower row.
+@inline(always)
+@fastmath
+fn bilerp_16(p0: *const alias f32, p1: *const alias f32, fx: f32x16, fy: f32x16) -> f32x16 {
+    let u: f32x16 = load_unaligned(f32x16, p0);
+    let l: f32x16 = load_unaligned(f32x16, p1);
+    let a: f32x16 = shuffle(u, u, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9);
+    let b: f32x16 = shuffle(u, u, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10);
+    let c: f32x16 = shuffle(l, l, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9);
+    let d: f32x16 = shuffle(l, l, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10);
+    let top: f32x16 = fma(b - a, fx, a);
+    let bot: f32x16 = fma(d - c, fx, c);
+    return fma(bot - top, fy, top);
+}
+
+@inline(always)
+@fastmath
+fn tonemap_16(v: f32x16) -> u32x16 {
+    let one: f32x16 = splat(f32x16, 1.0);
+    let t: f32x16 = min(max(v / (one + v * splat(f32x16, 0.25)), splat(f32x16, 0.0)), one);
+    return bitcast(cast(sqrt(t) * splat(f32x16, 255.0), i32x16), u32x16);
+}
+
+@inline(always)
+@fastmath
+fn tonemap_1(v: f32) -> u32 {
+    return cast(sqrt(min(max(v / (1.0 + v * 0.25), 0.0), 1.0)) * 255.0, u32);
+}
+
+// 16-wide liquid surface shader. Row ends and the mouse-tool ring fall back to the scalar fluid_shade_span.
+@inline(never)
+@hot
+@fastmath
+fn fluid_shade_rows(s: *const FluidSim, f: *FluidField, y_start: u64, y_end: u64) -> void {
+    let w: u64 = f.width;
+    let h: u64 = f.height;
+    let fd: *const f32 = f.dens;
+    let fr: *const f32 = f.col_r; let fg: *const f32 = f.col_g; let fb: *const f32 = f.col_b;
+    let ff: *const f32 = f.foam;
+    let out: *u32 = f.fb_bgra;
+    let inv_w_world: f32 = WORLD_W / cast(w, f32);
+    let inv_h_world: f32 = WORLD_H / cast(h, f32);
+    let n_obs: u64 = s.obs_count;
+    let tool: u32 = s.tool_mode;
+
+    let lx: f32 = -0.42; let ly: f32 = -0.68; let lz: f32 = 0.60;
+    let hx: f32 = -0.42; let hy: f32 = -0.68; let hz: f32 = 1.60;
+    let h_inv: f32 = 1.0 / sqrt(hx * hx + hy * hy + hz * hz);
+    let hnx: f32 = hx * h_inv; let hny: f32 = hy * h_inv; let hnz: f32 = hz * h_inv;
+
+    let zero: f32x16 = splat(f32x16, 0.0);
+    let one: f32x16 = splat(f32x16, 1.0);
+    let iota: f32x16 = load_unaligned(f32x16, &LANE_IOTA[0]);
+    let fx: f32x16 = load_unaligned(f32x16, &LANE_FRAC[0]);
+    let lane0: mask16 = iota < splat(f32x16, 0.5);
+
+    var y: u64 = y_start;
+    while y < y_end {
+        fluid_shade_span(s, f, y, y + 1, 0, 16);
+        fluid_shade_span(s, f, y, y + 1, w - 16, w);
+
+        let wy: f32 = WORLD_H - (cast(y, f32) + 0.5) * inv_h_world;
+        let fy_full: f32 = (cast(y, f32) + 0.5) * 0.5 - 0.5;
+        let fy0_i: i64 = min(max(cast(fy_full, i64), 0), cast(FIELD_H - 2, i64));
+        let fy: f32x16 = splat(f32x16, min(max(fy_full - cast(fy0_i, f32), 0.0), 1.0));
+        let r0: u64 = cast(fy0_i, u64) * FIELD_W;
+        let r1: u64 = r0 + FIELD_W;
+        let rm: u64 = cast(max(fy0_i - 1, 0), u64) * FIELD_W;
+        let rp: u64 = cast(min(fy0_i + 2, cast(FIELD_H - 1, i64)), u64) * FIELD_W;
+
+        // Row background, its grid-line variant, and both already packed for empty blocks
+        let bg_t: f32 = cast(y, f32) / cast(h, f32);
+        let gl_r: f32 = 0.012 + 0.014 * (1.0 - bg_t) + 0.008;
+        let gl_g: f32 = 0.018 + 0.022 * (1.0 - bg_t) + 0.012;
+        let gl_b: f32 = 0.032 + 0.036 * (1.0 - bg_t) + 0.018;
+        let grid_row: bool = (y & 63) == 0;
+        let bg_r: f32 = select(grid_row, gl_r, 0.012 + 0.014 * (1.0 - bg_t));
+        let bg_g: f32 = select(grid_row, gl_g, 0.018 + 0.022 * (1.0 - bg_t));
+        let bg_b: f32 = select(grid_row, gl_b, 0.032 + 0.036 * (1.0 - bg_t));
+        let bg_px: u32x16 = splat(u32x16, (tonemap_1(bg_r) << 16) | (tonemap_1(bg_g) << 8) | tonemap_1(bg_b));
+        let gl_px: u32x16 = select(lane0, splat(u32x16, (tonemap_1(gl_r) << 16) | (tonemap_1(gl_g) << 8) | tonemap_1(gl_b)), bg_px);
+
+        var obs_row: bool = false;
+        var oi: u64 = 0;
+        while oi < n_obs {
+            let oy: f32 = wy - s.obs_y[oi];
+            if oy * oy < s.obs_r[oi] * s.obs_r[oi] { obs_row = true; }
+            oi += 1;
+        }
+
+        var x: u64 = 16;
+        while x < w - 16 {
+            let o: *u32 = ptr_add(out, y * w + x);
+            let c0: u64 = x / 2 - 2;
+            let wx: f32x16 = (splat(f32x16, cast(x, f32)) + iota + splat(f32x16, 0.5)) * splat(f32x16, inv_w_world);
+
+            if @unlikely(tool != 0) {
+                let tx: f32x16 = wx - splat(f32x16, s.tool_x);
+                let ty: f32x16 = splat(f32x16, wy - s.tool_y);
+                let ring: f32x16 = abs(sqrt(fma(tx, tx, ty * ty)) - splat(f32x16, s.tool_rad));
+                if any(ring < splat(f32x16, 0.76)) {
+                    fluid_shade_span(s, f, y, y + 1, x, x + 16);
+                    x += 16;
+                    continue;
+                }
+            }
+
+            let d: f32x16 = bilerp_16(ptr_add(fd, r0 + c0), ptr_add(fd, r1 + c0), fx, fy);
+            let wet: mask16 = d > splat(f32x16, 0.35);
+            let is_wet: bool = any(wet);
+            let grid_x: bool = (x & 63) == 0;
+            if !is_wet && !obs_row {
+                if grid_x { store_unaligned(o, gl_px); } else { store_unaligned(o, bg_px); }
+                x += 16;
+                continue;
+            }
+
+            var rr: f32x16 = splat(f32x16, bg_r);
+            var gg: f32x16 = splat(f32x16, bg_g);
+            var bb: f32x16 = splat(f32x16, bg_b);
+            if grid_x {
+                rr = select(lane0, splat(f32x16, gl_r), rr);
+                gg = select(lane0, splat(f32x16, gl_g), gg);
+                bb = select(lane0, splat(f32x16, gl_b), bb);
+            }
+
+            if is_wet {
+                let alpha: f32x16 = min(max((d - splat(f32x16, 0.35)) * splat(f32x16, 4.2), zero), one);
+                let inv_d: f32x16 = rcp_approx(d);
+                let base_r: f32x16 = bilerp_16(ptr_add(fr, r0 + c0), ptr_add(fr, r1 + c0), fx, fy) * inv_d;
+                let base_g: f32x16 = bilerp_16(ptr_add(fg, r0 + c0), ptr_add(fg, r1 + c0), fx, fy) * inv_d;
+                let base_b: f32x16 = bilerp_16(ptr_add(fb, r0 + c0), ptr_add(fb, r1 + c0), fx, fy) * inv_d;
+                let foam_raw: f32x16 = bilerp_16(ptr_add(ff, r0 + c0), ptr_add(ff, r1 + c0), fx, fy) * inv_d;
+
+                let cap: f32x16 = splat(f32x16, 1.15);
+                let row0: f32x16 = load_unaligned(f32x16, ptr_add(fd, r0 + c0));
+                let rowm: f32x16 = load_unaligned(f32x16, ptr_add(fd, rm + c0));
+                let rowp: f32x16 = load_unaligned(f32x16, ptr_add(fd, rp + c0));
+                let d_l: f32x16 = min(shuffle(row0, row0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8), cap);
+                let d_r: f32x16 = min(shuffle(row0, row0, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11), cap);
+                let d_u: f32x16 = min(shuffle(rowm, rowm, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9), cap);
+                let d_b: f32x16 = min(shuffle(rowp, rowp, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9), cap);
+                let gx: f32x16 = (d_r - d_l) * splat(f32x16, 1.65);
+                let gy: f32x16 = (d_b - d_u) * splat(f32x16, 1.65);
+                let gz: f32x16 = splat(f32x16, 0.72);
+                let n_inv: f32x16 = rsqrt_approx(fma(gx, gx, fma(gy, gy, gz * gz)));
+                let nx: f32x16 = zero - gx * n_inv;
+                let ny: f32x16 = zero - gy * n_inv;
+                let nz: f32x16 = gz * n_inv;
+
+                let depth_w: f32x16 = min(max((d - splat(f32x16, 0.75)) * splat(f32x16, 0.16), zero), splat(f32x16, 0.72));
+                let transm: f32x16 = one - depth_w * splat(f32x16, 0.45);
+                let sheen: f32x16 = min(max((d - one) * splat(f32x16, 0.06), zero), splat(f32x16, 0.16));
+                let lr: f32x16 = base_r * transm + base_r * sheen;
+                let lg: f32x16 = base_g * transm + base_g * sheen;
+                let lb: f32x16 = base_b * (splat(f32x16, 0.76) + splat(f32x16, 0.30) * transm) + base_b * sheen;
+
+                let ndotl: f32x16 = max(fma(nx, splat(f32x16, lx), fma(ny, splat(f32x16, ly), nz * splat(f32x16, lz))), zero);
+                let ndoth: f32x16 = max(fma(nx, splat(f32x16, hnx), fma(ny, splat(f32x16, hny), nz * splat(f32x16, hnz))), zero);
+                let p2: f32x16 = ndoth * ndoth;
+                let p4: f32x16 = p2 * p2;
+                let p16: f32x16 = p4 * p4 * p4 * p4;
+                let spec: f32x16 = p16 * p16 * splat(f32x16, 1.55);
+                let om: f32x16 = max(one - nz, zero);
+                let rim: f32x16 = (om * om) * splat(f32x16, 0.62);
+
+                let surf_mask: f32x16 = min(max(splat(f32x16, 2.4) - d * splat(f32x16, 0.55), splat(f32x16, 0.20)), one);
+                let foam_w: f32x16 = min(max(foam_raw * surf_mask * splat(f32x16, 0.85), zero), splat(f32x16, 0.58));
+                let lit: f32x16 = splat(f32x16, 0.44) + ndotl * splat(f32x16, 0.72);
+                let dry: f32x16 = one - foam_w;
+                let wr: f32x16 = fma(lr * lit, dry, splat(f32x16, 0.95) * foam_w) + spec + rim * (splat(f32x16, 0.40) + base_r * splat(f32x16, 0.60));
+                let wg: f32x16 = fma(lg * lit, dry, splat(f32x16, 0.97) * foam_w) + spec + rim * (splat(f32x16, 0.50) + base_g * splat(f32x16, 0.50));
+                let wb: f32x16 = fma(lb * lit, dry, foam_w) + spec + rim * (splat(f32x16, 0.60) + base_b * splat(f32x16, 0.40));
+
+                let inv_a: f32x16 = one - alpha;
+                rr = select(wet, fma(wr, alpha, rr * inv_a), rr);
+                gg = select(wet, fma(wg, alpha, gg * inv_a), gg);
+                bb = select(wet, fma(wb, alpha, bb * inv_a), bb);
+            }
+
+            if obs_row {
+                oi = 0;
+                while oi < n_obs {
+                    let r_o: f32 = s.obs_r[oi];
+                    let ox: f32x16 = wx - splat(f32x16, s.obs_x[oi]);
+                    let oy: f32x16 = splat(f32x16, wy - s.obs_y[oi]);
+                    let rr2: f32x16 = splat(f32x16, r_o * r_o);
+                    let d2: f32x16 = fma(ox, ox, oy * oy);
+                    let hit: mask16 = d2 < rr2;
+                    if any(hit) {
+                        let ro: f32x16 = splat(f32x16, r_o);
+                        let rn: f32x16 = sqrt(max(one - d2 / rr2, zero));
+                        let onx: f32x16 = ox / ro;
+                        let ony: f32x16 = zero - oy / ro;
+                        let ndl: f32x16 = max(fma(onx, splat(f32x16, lx), fma(ony, splat(f32x16, ly), rn * splat(f32x16, lz))), zero);
+                        let ndh: f32x16 = max(fma(onx, splat(f32x16, hnx), fma(ony, splat(f32x16, hny), rn * splat(f32x16, hnz))), zero);
+                        let sp2: f32x16 = ndh * ndh;
+                        let sp8: f32x16 = sp2 * sp2 * sp2 * sp2;
+                        let sp: f32x16 = sp8 * sp8 * splat(f32x16, 0.75);
+                        rr = select(hit, splat(f32x16, 0.16) + ndl * splat(f32x16, 0.24) + sp, rr);
+                        gg = select(hit, splat(f32x16, 0.20) + ndl * splat(f32x16, 0.28) + sp, gg);
+                        bb = select(hit, splat(f32x16, 0.26) + ndl * splat(f32x16, 0.34) + sp, bb);
+                    }
+                    oi += 1;
+                }
+            }
+
+            store_unaligned(o, (tonemap_16(rr) << splat(u32x16, 16)) | (tonemap_16(gg) << splat(u32x16, 8)) | tonemap_16(bb));
+            x += 16;
+        }
+        y += 1;
+    }
+}
+
 fn fluid_render_worker(job: *FluidRenderJob) -> void {
     let chunk: u64 = job.chunk;
     if job.phase == 0 {
         loop {
             let p0: u64 = atomic_add(&job.counter.next_idx, chunk, relaxed);
-            if p0 >= FIELD_N { break; }
-            let p1: u64 = min(p0 + chunk, FIELD_N);
-            fluid_clear_field_range(job.field, p0, p1);
+            if p0 >= BANDS { break; }
+            fluid_clear_field_range(job.field, p0 * BAND_H * FIELD_W, (p0 + 1) * BAND_H * FIELD_W);
+            fluid_splat_band(job.sim, job.field, p0);
         }
     } else {
         let h: u64 = job.field.height;

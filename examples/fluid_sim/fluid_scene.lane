@@ -86,29 +86,37 @@ fn rand01(state: *u32) -> f32 {
     return cast(xorshift32(state) & 0x00FF_FFFF, f32) * (1.0 / 16777216.0);
 }
 
+// Particle buffers start zeroed so the unused tail never holds NaN/Inf garbage
+fn alloc_particles(bytes: u64) -> *f32 {
+    let p: *f32 = cast(alloc_aligned64(bytes), *f32);
+    var i: u64 = 0;
+    while i < bytes / 4 { p[i] = 0.0; i += 1; }
+    return p;
+}
+
 fn fluid_create(capacity: u64) -> FluidSim {
-    let fb: u64 = capacity * 4;
+    let fb: u64 = (capacity + 16) * 4; // +16: SIMD neighbor loads may read past the last particle
     let gb: u64 = GRID_CELLS * 4;
     var s: FluidSim;
-    s.px = cast(alloc_aligned64(fb), *f32);
-    s.py = cast(alloc_aligned64(fb), *f32);
-    s.ox = cast(alloc_aligned64(fb), *f32);
-    s.oy = cast(alloc_aligned64(fb), *f32);
-    s.vx = cast(alloc_aligned64(fb), *f32);
-    s.vy = cast(alloc_aligned64(fb), *f32);
-    s.cr = cast(alloc_aligned64(fb), *f32);
-    s.cg = cast(alloc_aligned64(fb), *f32);
-    s.cb = cast(alloc_aligned64(fb), *f32);
+    s.px = alloc_particles(fb);
+    s.py = alloc_particles(fb);
+    s.ox = alloc_particles(fb);
+    s.oy = alloc_particles(fb);
+    s.vx = alloc_particles(fb);
+    s.vy = alloc_particles(fb);
+    s.cr = alloc_particles(fb);
+    s.cg = alloc_particles(fb);
+    s.cb = alloc_particles(fb);
 
-    s.s_px = cast(alloc_aligned64(fb), *f32);
-    s.s_py = cast(alloc_aligned64(fb), *f32);
-    s.s_ox = cast(alloc_aligned64(fb), *f32);
-    s.s_oy = cast(alloc_aligned64(fb), *f32);
-    s.s_vx = cast(alloc_aligned64(fb), *f32);
-    s.s_vy = cast(alloc_aligned64(fb), *f32);
-    s.s_cr = cast(alloc_aligned64(fb), *f32);
-    s.s_cg = cast(alloc_aligned64(fb), *f32);
-    s.s_cb = cast(alloc_aligned64(fb), *f32);
+    s.s_px = alloc_particles(fb);
+    s.s_py = alloc_particles(fb);
+    s.s_ox = alloc_particles(fb);
+    s.s_oy = alloc_particles(fb);
+    s.s_vx = alloc_particles(fb);
+    s.s_vy = alloc_particles(fb);
+    s.s_cr = alloc_particles(fb);
+    s.s_cg = alloc_particles(fb);
+    s.s_cb = alloc_particles(fb);
 
     s.dx = cast(alloc_aligned64(fb), *f32);
     s.dy = cast(alloc_aligned64(fb), *f32);

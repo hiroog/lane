@@ -14,6 +14,7 @@ struct align(64) FluidPhysicsJob {
     dt: f32,
     phase: u32, // 0 = parallel DDR density+pressure+viscosity+color, 1 = parallel apply+boundaries+velocity
     chunk: u64,
+    wide_simd: bool, // true = 16-wide relax (AVX-512 CPUs), false = 8-wide relax (faster on AVX2)
 }
 
 // Step 1: 16-Wide AVX-512 Gravity + Interactive Mouse Paddle/Jet + Position Predict!
@@ -158,13 +159,17 @@ fn fluid_build_grid_and_sort(s: *FluidSim) -> void {
     let t_cb: *f32 = s.cb; s.cb = s.s_cb; s.s_cb = t_cb;
 }
 
-// Step 3 (Parallel 16T): Clavet Double-Density Relaxation + Surface Tension + Dye Color Mixing!
+const LANE_INDEX: [f32; 16] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0];
+
+// Step 3 (Parallel): Clavet Double-Density Relaxation + Surface Tension + Dye Color Mixing, 8 neighbors at a time!
 // Uses gather-only symmetric formulation (writes only to particle i's dx[i], dy[i], s_cr[i]) -> ZERO race conditions!
+// Pressure needs the final density, so sum(q * u) and sum(q^2 * u) are accumulated and scaled afterwards:
+// one pass, no neighbor cache. Lanes outside the interaction radius contribute q = 0.
 @inline(never)
 @hot
 @cc(fast)
 @fastmath
-fn fluid_relax_range(s: *FluidSim, i_start: u64, i_end: u64, dt: f32) -> void {
+fn fluid_relax_range_8(s: *FluidSim, i_start: u64, i_end: u64, dt: f32) -> void {
     let px: *const f32 = s.px; let py: *const f32 = s.py;
     let vx: *const f32 = s.vx; let vy: *const f32 = s.vy;
     let cr: *const f32 = s.cr; let cg: *const f32 = s.cg; let cb: *const f32 = s.cb;
@@ -180,110 +185,211 @@ fn fluid_relax_range(s: *FluidSim, i_start: u64, i_end: u64, dt: f32) -> void {
     let k_near: f32      = 0.24 / count_ratio;
     let dt2: f32         = dt * dt * 180.0;
     let visc_w: f32      = 0.022 * dt;
+    let dye_w: f32       = 0.008;
     let gw_m1: i64       = cast(GRID_W - 1, i64);
     let gh_m1: i64       = cast(GRID_H - 1, i64);
 
-    // Local neighbor cache (stack arrays — stays in L1!)
-    var nb_dx: [f32; 96];
-    var nb_dy: [f32; 96];
-    var nb_q:  [f32; 96];
+    let zero: f32x8 = splat(f32x8, 0.0);
+    let one: f32x8 = splat(f32x8, 1.0);
+    let h2: f32x8 = splat(f32x8, FLUID_H2);
+    let min_d2: f32x8 = splat(f32x8, 1.0e-7);
+    let inv_h: f32x8 = splat(f32x8, INV_FLUID_H);
+    let lane: f32x8 = load_unaligned(f32x8, &LANE_INDEX[0]);
 
     var i: u64 = i_start;
     while i < i_end {
         let xi: f32 = px[i];
         let yi: f32 = py[i];
-        let vxi: f32 = vx[i];
-        let vyi: f32 = vy[i];
-        let cri: f32 = cr[i]; let cgi: f32 = cg[i]; let cbi: f32 = cb[i];
+        let xv: f32x8 = splat(f32x8, xi);
+        let yv: f32x8 = splat(f32x8, yi);
+        let vxv: f32x8 = splat(f32x8, vx[i]);
+        let vyv: f32x8 = splat(f32x8, vy[i]);
 
         let cx: i64 = min(max(cast(xi * INV_FLUID_H, i64), 0), gw_m1);
         let cy: i64 = min(max(cast(yi * INV_FLUID_H, i64), 0), gh_m1);
         let x0: i64 = max(cx - 1, 0); let x1: i64 = min(cx + 1, gw_m1);
         let y0: i64 = max(cy - 1, 0); let y1: i64 = min(cy + 1, gh_m1);
 
-        var dens: f32 = 0.0;
-        var near_dens: f32 = 0.0;
-        var visc_x: f32 = 0.0;
-        var visc_y: f32 = 0.0;
-        var col_r: f32 = cri;
-        var col_g: f32 = cgi;
-        var col_b: f32 = cbi;
-        var col_w: f32 = 1.0;
-        var nb_cnt: u64 = 0;
+        var dens: f32x8 = zero;
+        var near: f32x8 = zero;
+        var qx: f32x8 = zero;
+        var qy: f32x8 = zero;
+        var nqx: f32x8 = zero;
+        var nqy: f32x8 = zero;
+        var vsx: f32x8 = zero;
+        var vsy: f32x8 = zero;
+        var acr: f32x8 = zero;
+        var acg: f32x8 = zero;
+        var acb: f32x8 = zero;
 
-        // Pass A: Gather neighbors in 3x3 cells (contiguous row spans [start(x0,ry) .. end(x1,ry)]!)
+        // 3x3 cells = up to three contiguous row spans [start(x0,ry) .. end(x1,ry)]
         var ry: i64 = y0;
         while ry <= y1 {
             let row_base: u64 = cast(ry, u64) * GRID_W;
-            let j_begin: u64 = cast(cs[row_base + cast(x0, u64)], u64);
-            let j_end: u64   = cast(ce[row_base + cast(x1, u64)], u64);
-            var j: u64 = j_begin;
+            var j: u64 = cast(cs[row_base + cast(x0, u64)], u64);
+            let j_end: u64 = cast(ce[row_base + cast(x1, u64)], u64);
             while j < j_end {
-                if j != i {
-                    let rx: f32 = px[j] - xi;
-                    let ry_d: f32 = py[j] - yi;
-                    let d2: f32 = fma(rx, rx, ry_d * ry_d);
-                    if d2 < FLUID_H2 && d2 > 1.0e-7 {
-                        let inv_d: f32 = rsqrt_approx(d2);
-                        let d: f32 = d2 * inv_d;
-                        let q: f32 = 1.0 - d * INV_FLUID_H;
-                        let q2: f32 = q * q;
-                        dens += q2;
-                        near_dens += q2 * q;
+                let rx: f32x8 = load_unaligned(f32x8, ptr_add(px, j)) - xv;
+                let rd: f32x8 = load_unaligned(f32x8, ptr_add(py, j)) - yv;
+                let d2: f32x8 = fma(rx, rx, rd * rd);
+                // d2 > min_d2 also rejects particle i itself
+                let near_by: mask8 = (d2 < h2) & (d2 > min_d2) & (lane < splat(f32x8, cast(j_end - j, f32)));
+                let inv_d: f32x8 = rsqrt_approx(max(d2, min_d2));
+                let q: f32x8 = select(near_by, one - d2 * inv_d * inv_h, zero);
+                let q2: f32x8 = q * q;
+                let ux: f32x8 = rx * inv_d;
+                let uy: f32x8 = rd * inv_d;
+                dens = dens + q2;
+                near = fma(q2, q, near);
+                qx = fma(q, ux, qx);
+                qy = fma(q, uy, qy);
+                nqx = fma(q2, ux, nqx);
+                nqy = fma(q2, uy, nqy);
 
-                        // XSPH velocity cohesion + gentle dye mixing!
-                        let cw: f32 = q2 * 0.008;
-                        col_r = fma(cr[j], cw, col_r);
-                        col_g = fma(cg[j], cw, col_g);
-                        col_b = fma(cb[j], cw, col_b);
-                        col_w += cw;
-
-                        let ux: f32 = rx * inv_d;
-                        let uy: f32 = ry_d * inv_d;
-                        let rel_v: f32 = fma(vxi - vx[j], ux, (vyi - vy[j]) * uy);
-                        if rel_v > 0.0 {
-                            let imp: f32 = q * rel_v * visc_w;
-                            visc_x = fma(-ux, imp, visc_x);
-                            visc_y = fma(-uy, imp, visc_y);
-                        }
-
-                        if nb_cnt < 96 {
-                            nb_dx[nb_cnt] = ux;
-                            nb_dy[nb_cnt] = uy;
-                            nb_q[nb_cnt]  = q;
-                            nb_cnt += 1;
-                        }
-                    }
-                }
-                j += 1;
+                // Dye mixing + XSPH velocity cohesion (approaching pairs only)
+                acr = fma(load_unaligned(f32x8, ptr_add(cr, j)), q2, acr);
+                acg = fma(load_unaligned(f32x8, ptr_add(cg, j)), q2, acg);
+                acb = fma(load_unaligned(f32x8, ptr_add(cb, j)), q2, acb);
+                let rel_v: f32x8 = fma(vxv - load_unaligned(f32x8, ptr_add(vx, j)), ux, (vyv - load_unaligned(f32x8, ptr_add(vy, j))) * uy);
+                let imp: f32x8 = q * max(rel_v, zero);
+                vsx = fma(ux, imp, vsx);
+                vsy = fma(uy, imp, vsy);
+                j += 8;
             }
             ry += 1;
         }
 
-        // Pass B: Double-Density Pressure + Near-Pressure Relaxation Displacement!
-        let press: f32      = k_stiff * (dens - rest_dens);
-        let near_press: f32 = k_near * near_dens;
-
-        var disp_x: f32 = visc_x;
-        var disp_y: f32 = visc_y;
-        var k: u64 = 0;
-        while k < nb_cnt {
-            let q: f32 = nb_q[k];
-            let mag: f32 = fma(near_press, q * q, press * q) * dt2;
-            disp_x = fma(-nb_dx[k], mag, disp_x);
-            disp_y = fma(-nb_dy[k], mag, disp_y);
-            k += 1;
-        }
+        // Double-Density Pressure + Near-Pressure Relaxation Displacement!
+        let dens_s: f32 = hsum(dens);
+        let press: f32      = k_stiff * (dens_s - rest_dens) * dt2;
+        let near_press: f32 = k_near * hsum(near) * dt2;
+        let disp_x: f32 = -(hsum(vsx) * visc_w + press * hsum(qx) + near_press * hsum(nqx));
+        let disp_y: f32 = -(hsum(vsy) * visc_w + press * hsum(qy) + near_press * hsum(nqy));
 
         // Clamp per-step displacement to guarantee unconditional stability
         let max_d: f32 = 0.55;
         dx_out[i] = min(max(disp_x, -max_d), max_d);
         dy_out[i] = min(max(disp_y, -max_d), max_d);
 
-        let inv_cw: f32 = rcp_approx(col_w);
-        out_cr[i] = col_r * inv_cw;
-        out_cg[i] = col_g * inv_cw;
-        out_cb[i] = col_b * inv_cw;
+        let inv_cw: f32 = rcp_approx(fma(dens_s, dye_w, 1.0));
+        out_cr[i] = fma(hsum(acr), dye_w, cr[i]) * inv_cw;
+        out_cg[i] = fma(hsum(acg), dye_w, cg[i]) * inv_cw;
+        out_cb[i] = fma(hsum(acb), dye_w, cb[i]) * inv_cw;
+        i += 1;
+    }
+}
+
+// Step 3, 16 neighbors at a time: same math as fluid_relax_range_8, faster on AVX-512 CPUs (keep both in sync)
+@inline(never)
+@hot
+@cc(fast)
+@fastmath
+fn fluid_relax_range_16(s: *FluidSim, i_start: u64, i_end: u64, dt: f32) -> void {
+    let px: *const f32 = s.px; let py: *const f32 = s.py;
+    let vx: *const f32 = s.vx; let vy: *const f32 = s.vy;
+    let cr: *const f32 = s.cr; let cg: *const f32 = s.cg; let cb: *const f32 = s.cb;
+    let cs: *const u32 = s.cell_start;
+    let ce: *const u32 = s.cell_end;
+    let dx_out: *f32 = s.dx; let dy_out: *f32 = s.dy;
+    let out_cr: *f32 = s.s_cr; let out_cg: *f32 = s.s_cg; let out_cb: *f32 = s.s_cb;
+
+    // Scale rest density slightly with particle count so 12k / 20k / 32k all feel equally liquid!
+    let count_ratio: f32 = cast(s.count, f32) / 20480.0;
+    let rest_dens: f32   = 3.8 * count_ratio;
+    let k_stiff: f32     = 0.085 / count_ratio;
+    let k_near: f32      = 0.24 / count_ratio;
+    let dt2: f32         = dt * dt * 180.0;
+    let visc_w: f32      = 0.022 * dt;
+    let dye_w: f32       = 0.008;
+    let gw_m1: i64       = cast(GRID_W - 1, i64);
+    let gh_m1: i64       = cast(GRID_H - 1, i64);
+
+    let zero: f32x16 = splat(f32x16, 0.0);
+    let one: f32x16 = splat(f32x16, 1.0);
+    let h2: f32x16 = splat(f32x16, FLUID_H2);
+    let min_d2: f32x16 = splat(f32x16, 1.0e-7);
+    let inv_h: f32x16 = splat(f32x16, INV_FLUID_H);
+    let lane: f32x16 = load_unaligned(f32x16, &LANE_INDEX[0]);
+
+    var i: u64 = i_start;
+    while i < i_end {
+        let xi: f32 = px[i];
+        let yi: f32 = py[i];
+        let xv: f32x16 = splat(f32x16, xi);
+        let yv: f32x16 = splat(f32x16, yi);
+        let vxv: f32x16 = splat(f32x16, vx[i]);
+        let vyv: f32x16 = splat(f32x16, vy[i]);
+
+        let cx: i64 = min(max(cast(xi * INV_FLUID_H, i64), 0), gw_m1);
+        let cy: i64 = min(max(cast(yi * INV_FLUID_H, i64), 0), gh_m1);
+        let x0: i64 = max(cx - 1, 0); let x1: i64 = min(cx + 1, gw_m1);
+        let y0: i64 = max(cy - 1, 0); let y1: i64 = min(cy + 1, gh_m1);
+
+        var dens: f32x16 = zero;
+        var near: f32x16 = zero;
+        var qx: f32x16 = zero;
+        var qy: f32x16 = zero;
+        var nqx: f32x16 = zero;
+        var nqy: f32x16 = zero;
+        var vsx: f32x16 = zero;
+        var vsy: f32x16 = zero;
+        var acr: f32x16 = zero;
+        var acg: f32x16 = zero;
+        var acb: f32x16 = zero;
+
+        // 3x3 cells = up to three contiguous row spans [start(x0,ry) .. end(x1,ry)]
+        var ry: i64 = y0;
+        while ry <= y1 {
+            let row_base: u64 = cast(ry, u64) * GRID_W;
+            var j: u64 = cast(cs[row_base + cast(x0, u64)], u64);
+            let j_end: u64 = cast(ce[row_base + cast(x1, u64)], u64);
+            while j < j_end {
+                let rx: f32x16 = load_unaligned(f32x16, ptr_add(px, j)) - xv;
+                let rd: f32x16 = load_unaligned(f32x16, ptr_add(py, j)) - yv;
+                let d2: f32x16 = fma(rx, rx, rd * rd);
+                // d2 > min_d2 also rejects particle i itself
+                let near_by: mask16 = (d2 < h2) & (d2 > min_d2) & (lane < splat(f32x16, cast(j_end - j, f32)));
+                let inv_d: f32x16 = rsqrt_approx(max(d2, min_d2));
+                let q: f32x16 = select(near_by, one - d2 * inv_d * inv_h, zero);
+                let q2: f32x16 = q * q;
+                let ux: f32x16 = rx * inv_d;
+                let uy: f32x16 = rd * inv_d;
+                dens = dens + q2;
+                near = fma(q2, q, near);
+                qx = fma(q, ux, qx);
+                qy = fma(q, uy, qy);
+                nqx = fma(q2, ux, nqx);
+                nqy = fma(q2, uy, nqy);
+
+                // Dye mixing + XSPH velocity cohesion (approaching pairs only)
+                acr = fma(load_unaligned(f32x16, ptr_add(cr, j)), q2, acr);
+                acg = fma(load_unaligned(f32x16, ptr_add(cg, j)), q2, acg);
+                acb = fma(load_unaligned(f32x16, ptr_add(cb, j)), q2, acb);
+                let rel_v: f32x16 = fma(vxv - load_unaligned(f32x16, ptr_add(vx, j)), ux, (vyv - load_unaligned(f32x16, ptr_add(vy, j))) * uy);
+                let imp: f32x16 = q * max(rel_v, zero);
+                vsx = fma(ux, imp, vsx);
+                vsy = fma(uy, imp, vsy);
+                j += 16;
+            }
+            ry += 1;
+        }
+
+        // Double-Density Pressure + Near-Pressure Relaxation Displacement!
+        let dens_s: f32 = hsum(dens);
+        let press: f32      = k_stiff * (dens_s - rest_dens) * dt2;
+        let near_press: f32 = k_near * hsum(near) * dt2;
+        let disp_x: f32 = -(hsum(vsx) * visc_w + press * hsum(qx) + near_press * hsum(nqx));
+        let disp_y: f32 = -(hsum(vsy) * visc_w + press * hsum(qy) + near_press * hsum(nqy));
+
+        // Clamp per-step displacement to guarantee unconditional stability
+        let max_d: f32 = 0.55;
+        dx_out[i] = min(max(disp_x, -max_d), max_d);
+        dy_out[i] = min(max(disp_y, -max_d), max_d);
+
+        let inv_cw: f32 = rcp_approx(fma(dens_s, dye_w, 1.0));
+        out_cr[i] = fma(hsum(acr), dye_w, cr[i]) * inv_cw;
+        out_cg[i] = fma(hsum(acg), dye_w, cg[i]) * inv_cw;
+        out_cb[i] = fma(hsum(acb), dye_w, cb[i]) * inv_cw;
         i += 1;
     }
 }
@@ -352,7 +458,11 @@ fn fluid_physics_worker(job: *FluidPhysicsJob) -> void {
         if i0 >= n { break; }
         let i1: u64 = min(i0 + chunk, n);
         if job.phase == 0 {
-            fluid_relax_range(job.sim, i0, i1, job.dt);
+            if job.wide_simd {
+                fluid_relax_range_16(job.sim, i0, i1, job.dt);
+            } else {
+                fluid_relax_range_8(job.sim, i0, i1, job.dt);
+            }
         } else {
             fluid_commit_range(job.sim, i0, i1, job.dt);
         }
