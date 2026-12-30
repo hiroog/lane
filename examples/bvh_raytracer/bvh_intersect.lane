@@ -126,52 +126,28 @@ fn bvh16_trace_closest(
         var leaf_tmin: [f32; 16];
         var ts: [f32; 16];
 
-        // Front-to-Back (Nearest-First) cluster traversal!
+        // Visit the hit boxes in index order and skip those that start beyond the best hit so far.
+        // Only a few boxes pass each test, so picking the nearest one first costs more than it saves.
         loop {
-            var best_c: u64 = cast(ctz(root_mask), u64);
-            var best_ct: f32 = root_tmin[best_c];
-            var scan_r: u32 = root_mask & (root_mask - 1);
-            if scan_r != 0 {
-                loop {
-                    let cand: u64 = cast(ctz(scan_r), u64);
-                    scan_r = scan_r & (scan_r - 1);
-                    if root_tmin[cand] < best_ct {
-                        best_ct = root_tmin[cand];
-                        best_c = cand;
-                    }
-                    if scan_r == 0 { break; }
-                }
-            }
-            if best_ct >= best_t { break; }
-            root_mask = root_mask & ~(cast(1, u32) << cast(best_c, u32));
+            if root_mask == 0 { break; }
+            let c: u64 = cast(ctz(root_mask), u64);
+            root_mask = root_mask & (root_mask - 1);
+            if root_tmin[c] >= best_t { continue; }
 
-            // Level 1: Test ALL 16 leaves in cluster `best_c` in ONE 512-bit ZMM pass!
+            // Level 1: Test ALL 16 leaves in cluster `c` in ONE 512-bit ZMM pass!
             var leaf_mask: u32 = aabb16_intersect_signed(
-                ptr_add(s.mid, best_c), inv_dx, inv_dy, inv_dz, nox_i, noy_i, noz_i,
+                ptr_add(s.mid, c), inv_dx, inv_dy, inv_dz, nox_i, noy_i, noz_i,
                 neg_x, neg_y, neg_z,
                 tmin16, splat(f32x16, best_t), &leaf_tmin[0],
             );
             loop {
                 if leaf_mask == 0 { break; }
-                var best_lf: u64 = cast(ctz(leaf_mask), u64);
-                var best_lt: f32 = leaf_tmin[best_lf];
-                var scan_l: u32 = leaf_mask & (leaf_mask - 1);
-                if scan_l != 0 {
-                    loop {
-                        let cand: u64 = cast(ctz(scan_l), u64);
-                        scan_l = scan_l & (scan_l - 1);
-                        if leaf_tmin[cand] < best_lt {
-                            best_lt = leaf_tmin[cand];
-                            best_lf = cand;
-                        }
-                        if scan_l == 0 { break; }
-                    }
-                }
-                if best_lt >= best_t { break; }
-                leaf_mask = leaf_mask & ~(cast(1, u32) << cast(best_lf, u32));
+                let lf: u64 = cast(ctz(leaf_mask), u64);
+                leaf_mask = leaf_mask & (leaf_mask - 1);
+                if leaf_tmin[lf] >= best_t { continue; }
 
-                // Level 2: Test ALL 16 spheres in leaf `(best_c, best_lf)` in ONE 512-bit ZMM pass!
-                let base: u64 = (best_c * 16 + best_lf) * 16;
+                // Level 2: Test ALL 16 spheres in leaf `(c, lf)` in ONE 512-bit ZMM pass!
+                let base: u64 = (c * 16 + lf) * 16;
                 let cox: f32x16 = load_aligned(f32x16, ptr_add(sx, base)) - ox16;
                 let coy: f32x16 = load_aligned(f32x16, ptr_add(sy, base)) - oy16;
                 let coz: f32x16 = load_aligned(f32x16, ptr_add(sz, base)) - oz16;
@@ -202,8 +178,6 @@ fn bvh16_trace_closest(
                     }
                 }
             }
-
-            if root_mask == 0 { break; }
         }
     }
 
