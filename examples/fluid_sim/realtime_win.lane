@@ -188,9 +188,9 @@ fn render_fluid_frame(
     slots: *WorkerSlot, worker_count: u64, pt: *PoolTask,
 ) -> void {
     let rjob: *FluidRenderJob = pt.rend;
-    rjob.phase = 0; rjob.chunk = 4096;
+    fluid_bin_particles(rjob.sim, rjob.field);
+    rjob.phase = 0; rjob.chunk = 1;
     dispatch_pool(slots, worker_count, pt, 1);
-    fluid_splat_metaballs(rjob.sim, rjob.field);
     rjob.phase = 1; rjob.chunk = 8;
     dispatch_pool(slots, worker_count, pt, 1);
 }

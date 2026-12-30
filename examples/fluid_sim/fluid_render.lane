@@ -10,6 +10,8 @@ import "fluid_physics.lane";
 const FIELD_W: u64 = 640;
 const FIELD_H: u64 = 360;
 const FIELD_N: u64 = FIELD_W * FIELD_H;
+const BAND_H: u64 = 8;
+const BANDS: u64 = FIELD_H / BAND_H; // 45 (must be <= 63)
 
 struct align(64) FluidField {
     dens: *f32,
@@ -18,6 +20,8 @@ struct align(64) FluidField {
     col_b: *f32,
     foam: *f32,
     fb_bgra: *u32,
+    bin_idx: *u32,   // particle indices grouped by band (each particle touches exactly 1-2 bands)
+    bin_start: *u32, // BANDS + 1 offsets
     width: u64,
     height: u64,
 }
@@ -26,7 +30,7 @@ struct align(64) FluidRenderJob {
     counter: *AtomicWorkCounter,
     sim: *const FluidSim,
     field: *FluidField,
-    phase: u32, // 0 = clear 640x360 field (16T AVX-512), 1 = shade full 1280x720 liquid surface (16T)
+    phase: u32, // 0 = clear + splat one 640x8 field band per chunk (lock-free), 1 = shade full 1280x720 liquid surface (16T)
     chunk: u64,
 }
 
@@ -52,6 +56,8 @@ fn fluid_field_create(width: u64, height: u64) -> FluidField {
     f.col_b   = cast(alloc_aligned64(fb), *f32);
     f.foam    = cast(alloc_aligned64(fb), *f32);
     f.fb_bgra = cast(alloc_aligned64(width * height * 4), *u32);
+    f.bin_idx   = cast(alloc_aligned64(2 * 32768 * 4), *u32); // max 32,768 particles x 2 bands
+    f.bin_start = cast(alloc_aligned64(64 * 4), *u32);
     f.width   = width;
     f.height  = height;
     return f;
@@ -64,6 +70,8 @@ fn fluid_field_destroy(f: *FluidField) -> void {
     free_aligned64(cast(f.col_b, *u8));
     free_aligned64(cast(f.foam, *u8));
     free_aligned64(cast(f.fb_bgra, *u8));
+    free_aligned64(cast(f.bin_idx, *u8));
+    free_aligned64(cast(f.bin_start, *u8));
 }
 
 @inline(never)
@@ -82,11 +90,53 @@ fn fluid_clear_field_range(f: *FluidField, start: u64, end: u64) -> void {
     }
 }
 
-// Splat all fluid particles into smooth 640x360 metaball density + dye + speed/foam field!
+@inline(always)
+@fastmath
+fn splat_row_of(y: f32) -> i64 {
+    return min(max(cast((WORLD_H - y) * (cast(FIELD_H, f32) / WORLD_H), i64), 4), cast(FIELD_H - 5, i64));
+}
+
+// Stable counting sort of particles into row bands (keeps particle order inside each band -> bit-exact sums)
+@inline(never)
+@hot
+fn fluid_bin_particles(s: *const FluidSim, f: *FluidField) -> void {
+    let n: u64 = s.count;
+    let py: *const f32 = s.py;
+    var cur: [u32; 64];
+    var b: u64 = 0;
+    while b < 64 { cur[b] = 0; b += 1; }
+    var i: u64 = 0;
+    while i < n {
+        let fy: u64 = cast(splat_row_of(py[i]), u64);
+        let b0: u64 = (fy - 4) / BAND_H;
+        let b1: u64 = (fy + 4) / BAND_H;
+        cur[b0] += 1;
+        if b1 != b0 { cur[b1] += 1; }
+        i += 1;
+    }
+    var acc: u32 = 0;
+    b = 0;
+    while b < BANDS { let c: u32 = cur[b]; f.bin_start[b] = acc; cur[b] = acc; acc += c; b += 1; }
+    f.bin_start[BANDS] = acc;
+    i = 0;
+    while i < n {
+        let fy: u64 = cast(splat_row_of(py[i]), u64);
+        let b0: u64 = (fy - 4) / BAND_H;
+        let b1: u64 = (fy + 4) / BAND_H;
+        f.bin_idx[cur[b0]] = cast(i, u32); cur[b0] += 1;
+        if b1 != b0 { f.bin_idx[cur[b1]] = cast(i, u32); cur[b1] += 1; }
+        i += 1;
+    }
+}
+
+// Splat one band of the smooth 640x360 metaball density + dye + speed/foam field (9 columns = f32x8 + 1 scalar)!
+// Bands never share rows, so workers write without synchronization.
 @inline(never)
 @hot
 @fastmath
-fn fluid_splat_metaballs(s: *const FluidSim, f: *FluidField) -> void {
+fn fluid_splat_band(s: *const FluidSim, f: *FluidField, band: u64) -> void {
+    let row_lo: i64 = cast(band * BAND_H, i64);
+    let row_hi: i64 = row_lo + cast(BAND_H, i64) - 1;
     let n: u64 = s.count;
     let px: *const f32 = s.px; let py: *const f32 = s.py;
     let vx: *const f32 = s.vx; let vy: *const f32 = s.vy;
@@ -97,18 +147,18 @@ fn fluid_splat_metaballs(s: *const FluidSim, f: *FluidField) -> void {
     let ff: *f32 = f.foam;
 
     let sx_scale: f32 = cast(FIELD_W, f32) / WORLD_W;
-    let sy_scale: f32 = cast(FIELD_H, f32) / WORLD_H;
     // Normalize density across 12k / 20k / 32k particle presets!
     let d_scale: f32 = 0.52 * (20480.0 / cast(n, f32));
 
     let fw_m5: i64 = cast(FIELD_W - 5, i64);
-    let fh_m5: i64 = cast(FIELD_H - 5, i64);
 
-    var i: u64 = 0;
-    while i < n {
+    var q: u64 = cast(f.bin_start[band], u64);
+    let q_end: u64 = cast(f.bin_start[band + 1], u64);
+    while q < q_end {
+        let i: u64 = cast(f.bin_idx[q], u64);
         let fx: i64 = min(max(cast(px[i] * sx_scale, i64), 4), fw_m5);
         // Flip Y so y=0 is bottom of window, y=WORLD_H is top!
-        let fy: i64 = min(max(cast((WORLD_H - py[i]) * sy_scale, i64), 4), fh_m5);
+        let fy: i64 = splat_row_of(py[i]);
 
         let sp2: f32 = fma(vx[i], vx[i], vy[i] * vy[i]);
         // Only genuinely violent splash spray generates white-water foam (preserves rich jewel dye colors!)
@@ -117,27 +167,32 @@ fn fluid_splat_metaballs(s: *const FluidSim, f: *FluidField) -> void {
         let pg: f32 = cg[i] * d_scale;
         let pb: f32 = cb[i] * d_scale;
 
-        var ky: i64 = -4;
-        var ki: u64 = 0;
-        while ky <= 4 {
+        var ky: i64 = max(row_lo - fy, -4);
+        let ky_end: i64 = min(row_hi - fy, 4);
+        var ki: u64 = cast(ky + 4, u64) * 9;
+        while ky <= ky_end {
             let row_base: u64 = cast(fy + ky, u64) * FIELD_W + cast(fx - 4, u64);
-            var kx: u64 = 0;
-            while kx < 9 {
-                let w: f32 = SPLAT_K9[ki];
-                if w > 0.0 {
-                    let idx: u64 = row_base + kx;
-                    fd[idx] = fma(w, d_scale, fd[idx]);
-                    fr[idx] = fma(w, pr, fr[idx]);
-                    fg[idx] = fma(w, pg, fg[idx]);
-                    fb[idx] = fma(w, pb, fb[idx]);
-                    ff[idx] = fma(w, foam_v, ff[idx]);
-                }
-                ki += 1;
-                kx += 1;
-            }
+            let w8: f32x8 = load_unaligned(f32x8, ptr_add(&SPLAT_K9[0], ki));
+            let w1: f32 = SPLAT_K9[ki + 8];
+            let p_fd: *f32 = ptr_add(fd, row_base);
+            store_unaligned(p_fd, fma(w8, splat(f32x8, d_scale), load_unaligned(f32x8, p_fd)));
+            p_fd[8] = fma(w1, d_scale, p_fd[8]);
+            let p_fr: *f32 = ptr_add(fr, row_base);
+            store_unaligned(p_fr, fma(w8, splat(f32x8, pr), load_unaligned(f32x8, p_fr)));
+            p_fr[8] = fma(w1, pr, p_fr[8]);
+            let p_fg: *f32 = ptr_add(fg, row_base);
+            store_unaligned(p_fg, fma(w8, splat(f32x8, pg), load_unaligned(f32x8, p_fg)));
+            p_fg[8] = fma(w1, pg, p_fg[8]);
+            let p_fb: *f32 = ptr_add(fb, row_base);
+            store_unaligned(p_fb, fma(w8, splat(f32x8, pb), load_unaligned(f32x8, p_fb)));
+            p_fb[8] = fma(w1, pb, p_fb[8]);
+            let p_ff: *f32 = ptr_add(ff, row_base);
+            store_unaligned(p_ff, fma(w8, splat(f32x8, foam_v), load_unaligned(f32x8, p_ff)));
+            p_ff[8] = fma(w1, foam_v, p_ff[8]);
+            ki += 9;
             ky += 1;
         }
-        i += 1;
+        q += 1;
     }
 }
 
@@ -340,9 +395,9 @@ fn fluid_render_worker(job: *FluidRenderJob) -> void {
     if job.phase == 0 {
         loop {
             let p0: u64 = atomic_add(&job.counter.next_idx, chunk, relaxed);
-            if p0 >= FIELD_N { break; }
-            let p1: u64 = min(p0 + chunk, FIELD_N);
-            fluid_clear_field_range(job.field, p0, p1);
+            if p0 >= BANDS { break; }
+            fluid_clear_field_range(job.field, p0 * BAND_H * FIELD_W, (p0 + 1) * BAND_H * FIELD_W);
+            fluid_splat_band(job.sim, job.field, p0);
         }
     } else {
         let h: u64 = job.field.height;
