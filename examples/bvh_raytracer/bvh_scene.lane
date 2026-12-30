@@ -1,4 +1,4 @@
-// 4,096-Sphere Crystal Galaxy Scene + O(N) Morton-Code Radix Sort + 3-Level 16-Wide AVX-512 BVH (BVH16)
+// 4,096-Sphere Crystal Galaxy Scene + Surface-Area Split Build + 3-Level 16-Wide AVX-512 BVH (BVH16)
 // Hierarchy: 1 Root (16 mid-clusters) -> 16 Mid nodes (16 leaves each = 256 leaves) -> 256 Leaves (16 spheres each = 4,096 spheres)
 
 extern "C" fn malloc(size: u64) -> *u8;
@@ -48,7 +48,7 @@ struct align(64) BvhScene {
     mb: *f32,
     mparam: *f32, // reflectivity (for 0/1) or IOR (for 2) or emission strength (for 3)
     mtype: *u8,
-    // Unsorted staging arrays (for clean Morton sorting / animation)
+    // Unsorted staging arrays (for clean rebuilding / animation)
     raw_sx: *f32,
     raw_sy: *f32,
     raw_sz: *f32,
@@ -58,10 +58,12 @@ struct align(64) BvhScene {
     raw_mb: *f32,
     raw_mparam: *f32,
     raw_mtype: *u8,
-    // Scratch buffers for O(N) radix sort
-    morton: *u32,
-    morton_tmp: *u32,
-    order: *u32,
+    // Scratch buffers for the BVH build
+    ball: *f32,      // x, y, z, radius of each sphere
+    sort_key: *u32,
+    axis_ord: *u32,  // sphere numbers sorted by x, then by y, then by z (3 x count)
+    side: *u8,       // which half of the current split a sphere goes to
+    order: *u32,     // result: sphere numbers in leaf order
     order_tmp: *u32,
     // 3-Level 16-Wide BVH:
     //   root: 1 Aabb16 covering 16 mid-clusters
@@ -104,31 +106,137 @@ fn set_raw_sphere(
     s.raw_mtype[idx] = mtype;
 }
 
-// Expand 16-bit integer to 32-bit 2D Morton component (1 zero bit between each bit)
+// Half the surface area of a box: proportional to how many rays hit it.
 @inline(always)
-fn expand_bits16(v_in: u32) -> u32 {
-    var v: u32 = v_in & 65535;
-    v = (v | (v << 8)) & 16711935;  // 0x00FF00FF
-    v = (v | (v << 4)) & 252645135; // 0x0F0F0F0F
-    v = (v | (v << 2)) & 858993459; // 0x33333333
-    v = (v | (v << 1)) & 1431655765; // 0x55555555
-    return v;
+fn box_area(l: f32x4, h: f32x4) -> f32 {
+    var e: [f32; 4];
+    store_unaligned(&e[0], h - l);
+    return e[0] * e[1] + e[1] * e[2] + e[2] * e[0];
 }
 
-// 32-bit 2D XZ Morton code: partitions the wide 96x96 galaxy into 16 non-overlapping 4x4 spatial quadrants!
-@inline(always)
-fn morton2d_xz(x: f32, z: f32, min_x: f32, min_z: f32, inv_x: f32, inv_z: f32) -> u32 {
-    let ix: u32 = cast(min(max((x - min_x) * inv_x, 0.0), 65535.0), u32);
-    let iz: u32 = cast(min(max((z - min_z) * inv_z, 0.0), 65535.0), u32);
-    return (expand_bits16(ix) << 1) | expand_bits16(iz);
+// Sort the sphere numbers by one center coordinate (16-bit keys, two 8-bit passes).
+fn bvh_sort_axis(s: *BvhScene, pos: *const f32, lo: f32, hi: f32, out: *u32) -> void {
+    let n: u64 = s.count;
+    let inv: f32 = 65535.0 / max(hi - lo, 1.0e-4);
+    let key: *u32 = s.sort_key;
+    let tmp: *u32 = s.order_tmp;
+    var h0: [u32; 256]; var h1: [u32; 256];
+    var i: u64 = 0;
+    while i < 256 { h0[i] = 0; h1[i] = 0; i += 1; }
+    i = 0;
+    while i < n {
+        let k: u32 = cast(min(max((pos[i] - lo) * inv, 0.0), 65535.0), u32);
+        key[i] = k;
+        h0[cast(k & 255, u64)] += 1; h1[cast(k >> 8, u64)] += 1;
+        i += 1;
+    }
+    var a: u32 = 0; var b: u32 = 0;
+    i = 0;
+    while i < 256 {
+        let ca: u32 = h0[i]; h0[i] = a; a += ca;
+        let cb: u32 = h1[i]; h1[i] = b; b += cb;
+        i += 1;
+    }
+    i = 0;
+    while i < n {
+        let d: u64 = cast(key[i] & 255, u64);
+        tmp[cast(h0[d], u64)] = cast(i, u32); h0[d] += 1;
+        i += 1;
+    }
+    i = 0;
+    while i < n {
+        let v: u32 = tmp[i];
+        let d: u64 = cast(key[cast(v, u64)] >> 8, u64);
+        out[cast(h1[d], u64)] = v; h1[d] += 1;
+        i += 1;
+    }
 }
 
-// Fast O(N) 30-bit Morton Radix Sort (3 passes x 10-bit? Using 4 passes x 8-bit = 256 buckets -> super L1-friendly!)
+// Recursively split spheres [first, first+n) into clusters of 256, then leaves of 16.
+// Each split tries every group boundary on all 3 axes and keeps the one whose two boxes, weighted
+// by group count, have the least surface. Clusters and leaves always end up exactly full.
+fn bvh_split(s: *BvhScene, first: u64, n: u64) -> void {
+    let cnt: u64 = s.count;
+    if n <= 16 {
+        var j: u64 = 0;
+        while j < 16 { s.order[first + j] = s.axis_ord[first + j]; j += 1; }
+        return;
+    }
+    let unit: u64 = select(n > 256, 256, 16);
+    let parts: u64 = n / unit;
+    var best: f32 = 1.0e30; var best_ax: u64 = 0; var best_k: u64 = parts / 2;
+    var ax: u64 = 0;
+    while ax < 3 {
+        // Box of each group of `unit` spheres along this axis
+        let ord: *const u32 = ptr_add(s.axis_ord, ax * cnt + first);
+        var lo: [f32x4; 16]; var hi: [f32x4; 16];
+        var p: u64 = 0;
+        while p < parts {
+            var l: f32x4 = splat(f32x4, 1.0e30); var h: f32x4 = splat(f32x4, -1.0e30);
+            var j: u64 = p * unit; let e: u64 = j + unit;
+            while j < e {
+                let q: u64 = cast(ord[j], u64) * 4;
+                let c: f32x4 = load_unaligned(f32x4, ptr_add(s.ball, q));
+                let r: f32x4 = shuffle(c, c, 3, 3, 3, 3);
+                l = min(l, c - r); h = max(h, c + r);
+                j += 1;
+            }
+            lo[p] = l; hi[p] = h;
+            p += 1;
+        }
+        // right[p] = cost of groups p.. ; then sweep from the left
+        var right: [f32; 16];
+        var l: f32x4 = splat(f32x4, 1.0e30); var h: f32x4 = splat(f32x4, -1.0e30);
+        p = parts;
+        while p > 1 {
+            p -= 1;
+            l = min(l, lo[p]); h = max(h, hi[p]);
+            right[p] = box_area(l, h) * cast(parts - p, f32);
+        }
+        l = splat(f32x4, 1.0e30); h = splat(f32x4, -1.0e30);
+        p = 1;
+        while p < parts {
+            l = min(l, lo[p - 1]); h = max(h, hi[p - 1]);
+            let cost: f32 = box_area(l, h) * cast(p, f32) + right[p];
+            if cost < best { best = cost; best_ax = ax; best_k = p; }
+            p += 1;
+        }
+        ax += 1;
+    }
+    // Partition the other two axis orders, keeping each one sorted
+    let nl: u64 = best_k * unit;
+    let bo: *const u32 = ptr_add(s.axis_ord, best_ax * cnt + first);
+    var j: u64 = 0;
+    while j < n { s.side[cast(bo[j], u64)] = select(j < nl, cast(0, u8), cast(1, u8)); j += 1; }
+    ax = 0;
+    while ax < 3 {
+        if ax != best_ax {
+            let o: *u32 = ptr_add(s.axis_ord, ax * cnt + first);
+            let t: *u32 = s.order_tmp;
+            var a: u64 = 0; var b: u64 = 0;
+            j = 0;
+            while j < n {
+                let v: u32 = o[j];
+                let r: u64 = cast(s.side[cast(v, u64)], u64);
+                t[b] = v; o[a] = v;
+                b += r; a += 1 - r;
+                j += 1;
+            }
+            j = 0;
+            while j < b { o[nl + j] = t[j]; j += 1; }
+        }
+        ax += 1;
+    }
+    bvh_split(s, first, nl);
+    bvh_split(s, first + nl, n - nl);
+}
+
+// Rebuild the whole BVH: sort by x, y and z, split top-down by box surface, then fill in the boxes.
 @inline(never)
 fn bvh16_rebuild(s: *BvhScene) -> void {
     let n: u64 = s.count; // 4096
 
-    // 1. Compute global center bounds for Morton quantization
+    // 1. Compute global center bounds (range of the sort keys)
     var bmin_x: f32 =  1.0e30; var bmin_y: f32 =  1.0e30; var bmin_z: f32 =  1.0e30;
     var bmax_x: f32 = -1.0e30; var bmax_y: f32 = -1.0e30; var bmax_z: f32 = -1.0e30;
     var i: u64 = 0;
@@ -142,63 +250,24 @@ fn bvh16_rebuild(s: *BvhScene) -> void {
         bmin_z = min(bmin_z, z); bmax_z = max(bmax_z, z);
         i = i + 1;
     }
-    let inv_x: f32 = 65535.0 / max(bmax_x - bmin_x, 1.0e-4);
-    let inv_z: f32 = 65535.0 / max(bmax_z - bmin_z, 1.0e-4);
 
-    // 2. Compute 32-bit XZ Morton codes + initial identity order
+    // 2. Pack center + radius per sphere, and sort the spheres along each axis
     i = 0;
-    loop {
-        if i >= n { break; }
-        s.morton[i] = morton2d_xz(s.raw_sx[i], s.raw_sz[i], bmin_x, bmin_z, inv_x, inv_z);
-        s.order[i] = cast(i, u32);
-        i = i + 1;
+    while i < n {
+        s.ball[i * 4]     = s.raw_sx[i];
+        s.ball[i * 4 + 1] = s.raw_sy[i];
+        s.ball[i * 4 + 2] = s.raw_sz[i];
+        s.ball[i * 4 + 3] = s.raw_sr[i];
+        i += 1;
     }
+    bvh_sort_axis(s, s.raw_sx, bmin_x, bmax_x, s.axis_ord);
+    bvh_sort_axis(s, s.raw_sy, bmin_y, bmax_y, ptr_add(s.axis_ord, n));
+    bvh_sort_axis(s, s.raw_sz, bmin_z, bmax_z, ptr_add(s.axis_ord, n * 2));
 
-    // 3. 4-pass 8-bit LSD Radix Sort (O(N), ~0.15 ms for 4,096 spheres!)
-    var hist: [u32; 256];
-    var pass: u32 = 0;
-    loop {
-        if pass >= 4 { break; }
-        let shift: u32 = pass * 8;
-        var b: u64 = 0;
-        loop { if b >= 256 { break; } hist[b] = 0; b = b + 1; }
+    // 3. Group the spheres into 16 clusters x 16 leaves x 16 spheres
+    bvh_split(s, 0, n);
 
-        let src_k: *u32 = select((pass & 1) == 0, s.morton, s.morton_tmp);
-        let dst_k: *u32 = select((pass & 1) == 0, s.morton_tmp, s.morton);
-        let src_v: *u32 = select((pass & 1) == 0, s.order, s.order_tmp);
-        let dst_v: *u32 = select((pass & 1) == 0, s.order_tmp, s.order);
-
-        i = 0;
-        loop {
-            if i >= n { break; }
-            let bucket: u64 = cast((src_k[i] >> shift) & 255, u64);
-            hist[bucket] = hist[bucket] + 1;
-            i = i + 1;
-        }
-        var sum: u32 = 0;
-        b = 0;
-        loop {
-            if b >= 256 { break; }
-            let c: u32 = hist[b];
-            hist[b] = sum;
-            sum = sum + c;
-            b = b + 1;
-        }
-        i = 0;
-        loop {
-            if i >= n { break; }
-            let k: u32 = src_k[i];
-            let bucket: u64 = cast((k >> shift) & 255, u64);
-            let dst_idx: u64 = cast(hist[bucket], u64);
-            hist[bucket] = hist[bucket] + 1;
-            dst_k[dst_idx] = k;
-            dst_v[dst_idx] = src_v[i];
-            i = i + 1;
-        }
-        pass = pass + 1;
-    }
-
-    // 4. Permute raw sphere arrays into Morton-sorted SoA arrays
+    // 4. Permute raw sphere arrays into leaf-ordered SoA arrays
     i = 0;
     loop {
         if i >= n { break; }
@@ -291,8 +360,10 @@ fn bvh_scene_create() -> BvhScene {
     s.raw_mparam = cast(alloc_aligned64(fbytes), *f32);
     s.raw_mtype = alloc_aligned64(bbytes);
 
-    s.morton = cast(alloc_aligned64(fbytes), *u32);
-    s.morton_tmp = cast(alloc_aligned64(fbytes), *u32);
+    s.ball = cast(alloc_aligned64(fbytes * 4), *f32);
+    s.sort_key = cast(alloc_aligned64(fbytes), *u32);
+    s.axis_ord = cast(alloc_aligned64(fbytes * 3), *u32);
+    s.side = alloc_aligned64(bbytes);
     s.order = cast(alloc_aligned64(fbytes), *u32);
     s.order_tmp = cast(alloc_aligned64(fbytes), *u32);
     s.mid = cast(alloc_aligned64(16 * sizeof(Aabb16)), *Aabb16);
@@ -445,8 +516,10 @@ fn bvh_scene_destroy(s: *BvhScene) -> void {
     free_aligned64(cast(s.raw_mparam, *u8));
     free_aligned64(s.raw_mtype);
 
-    free_aligned64(cast(s.morton, *u8));
-    free_aligned64(cast(s.morton_tmp, *u8));
+    free_aligned64(cast(s.ball, *u8));
+    free_aligned64(cast(s.sort_key, *u8));
+    free_aligned64(cast(s.axis_ord, *u8));
+    free_aligned64(s.side);
     free_aligned64(cast(s.order, *u8));
     free_aligned64(cast(s.order_tmp, *u8));
     free_aligned64(cast(s.mid, *u8));
