@@ -70,6 +70,7 @@ extern "C" fn GetModuleHandleA(name: *const u8) -> *u8;
 extern "C" fn QueryPerformanceCounter(out: *i64) -> i32;
 extern "C" fn QueryPerformanceFrequency(out: *i64) -> i32;
 extern "C" fn GetActiveProcessorCount(group: u16) -> u32;
+extern "C" fn IsProcessorFeaturePresent(feature: u32) -> i32;
 extern "C" fn CreateThread(
     attr: *const u8, stack_size: u64, start: fn(*u8) -> u32, arg: *u8, flags: u32, tid_out: *u32,
 ) -> *u8;
@@ -110,6 +111,8 @@ extern "C" fn fwrite(ptr: *const u8, size: u64, nmemb: u64, stream: *u8) -> u64;
 extern "C" fn fclose(stream: *u8) -> i32;
 extern "C" fn snprintf(buf: *u8, n: u64, fmt: *const u8, ...) -> i32;
 extern "C" fn printf(fmt: *const u8, ...) -> i32;
+
+const PF_AVX512F_INSTRUCTIONS_AVAILABLE: u32 = 41;
 
 fn wnd_proc(hwnd: *u8, msg: u32, wparam: u64, lparam: i64) -> i64 {
     if msg == WM_DESTROY {
@@ -249,6 +252,7 @@ fn main(argc: i32, argv: **u8) -> i32 {
         dt: 0.014,
         phase: 0,
         chunk: 256,
+        wide_simd: IsProcessorFeaturePresent(PF_AVX512F_INSTRUCTIONS_AVAILABLE) != 0,
     };
     var rjob: FluidRenderJob = FluidRenderJob {
         counter: &counter,
@@ -299,7 +303,7 @@ fn main(argc: i32, argv: **u8) -> i32 {
         }
 
         let tot_ms: f64 = best_phys + best_rend;
-        printf("Lane v0.6 Particle Fluid Simulator (%llu particles, 2 substeps/frame, %lluT)\n", sim.count, threads);
+        printf("Lane v0.6 Particle Fluid Simulator (%llu particles, 2 substeps/frame, %lluT, %d-wide relax)\n", sim.count, threads, select(pjob.wide_simd, cast(16, i32), cast(8, i32)));
         printf("  Physics (Sort+2x DDR) : %6.3f ms\n", best_phys);
         printf("  Metaball Liquid 720p  : %6.3f ms\n", best_rend);
         printf("  Total Frame           : %6.3f ms (%6.1f FPS)\n", tot_ms, 1000.0 / tot_ms);
