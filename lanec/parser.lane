@@ -228,7 +228,8 @@ fn is_type_arg_pos(callee: StrView, arg_idx: u32) -> bool {
             || sv_eq_cstr(callee, "gather")
             || sv_eq_cstr(callee, "sizeof")
             || sv_eq_cstr(callee, "alignof")
-            || sv_eq_cstr(callee, "offsetof");
+            || sv_eq_cstr(callee, "offsetof")
+            || sv_eq_cstr(callee, "gpu_shared");
     }
     if arg_idx == 1 {
         return sv_eq_cstr(callee, "cast") || sv_eq_cstr(callee, "bitcast");

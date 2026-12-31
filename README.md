@@ -135,8 +135,10 @@ bin\lane.cmd build lanec\main.lane -o lanec.exe                                #
 .\lanec.exe run examples\galaxy_sim\realtime_win.lane -l user32 -l gdi32 -- --bench   # Python ゼロで3D銀河衝突デモをビルド＆実行（364 FPS / 2.34 TFLOPS!）
 bin\lane.cmd build examples\gpu_nbody\kernel.lane --target nvptx64-nvidia-cuda  # GPU 用の kernel.ptx を作成（CUDA SDK 不要）
 bin\lane.cmd run examples\gpu_nbody\main.lane                                 # NVIDIA GPU で N 体計算（65,536 体・175 Gpairs/s）
+bin\lane.cmd build examples\gpu_gemm\kernel.lane --target nvptx64-nvidia-cuda   # GPU 行列積も同じ手順
+bin\lane.cmd run examples\gpu_gemm\main.lane                                  # f32 の行列積（4096×4096・12.9 TFLOP/s）
 python tools\lane_eval.py examples\bvh_raytracer\realtime_win.lane -l user32 -l gdi32 --top 8 --max-spills bvh16_trace_shadow=0 -- --bench
-python -m unittest discover -s tests -v                                         # 全 44 テスト PASS（v1.2 スタンドアロン lanec・v1.1 フル機能 lanec2・v1.0 Stage1->2->3 不動点・v0.9 f16/bf16/gather/DLL・v0.8 std/enum・v0.7 診断/alias v2 含む）
+python -m unittest discover -s tests -v                                         # 全 45 テスト PASS（v1.2 スタンドアロン lanec・v1.1 フル機能 lanec2・v1.0 Stage1->2->3 不動点・v0.9 f16/bf16/gather/DLL・v0.8 std/enum・v0.7 診断/alias v2 含む）
 ```
 
 ```bash
@@ -199,6 +201,7 @@ fn integrate_x(px: *f32, vx: *const f32, count: u64, dt: f32) -> void {
   - `examples/bvh_raytracer/` — **100% Lane 4,096球 BVH16 + クリスタルガラス屈折リアルタイム 3D レイトレーサー**（16-wide AVX-512 パケット BVH16 動的再構築 0.167 ms、1280×720 6反射 **226.2 FPS** / 4xAA **58.9 FPS**）
   - `examples/raytracer/` — **100% Lane マルチファイル 3D レイトレーサー**（1280×720 4xAA、16T Win 3.74 ms / 267 FPS、リアルタイム版は 4xAA で 230〜260 FPS、1xAA で 680〜820 FPS）
   - `examples/gpu_nbody/` — **100% Lane GPU N 体計算**（NVIDIA GPU、CUDA SDK 不要。RTX 5060 Ti で 65,536 体の全ペア重力 **24.5 ms / 175 Gpairs/s**、CPU で実行した同じ関数と結果が一致）
+  - `examples/gpu_gemm/` — **100% Lane GPU 行列積**（f32、グループ内の共有メモリを使用。RTX 5060 Ti で 4096×4096 が **10.6 ms / 12.9 TFLOP/s**、2048×2048 で単純な GPU 版の約 **13 倍**、調べた 16 行は CPU の結果と一致）
   - `examples/particle_bench/` — 3D SoA パーティクル積分
   - `examples/collision_bench/` — 3D 地面バウンド＋球体衝突物理
   - `examples/ray_bench/` — レイ vs 球体群 交差判定（10.5x）

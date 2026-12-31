@@ -1,0 +1,141 @@
+// Matrix multiply on an NVIDIA GPU: plain kernel vs group-shared memory, checked against the CPU.
+//   lane build examples/gpu_gemm/kernel.lane --target nvptx64-nvidia-cuda
+//   lane run   examples/gpu_gemm/main.lane
+import "std/gpu.lane";
+import "std/mem.lane";
+import "std/rand.lane";
+import "std/time.lane";
+
+extern "C" fn printf(fmt: *const u8, ...) -> i32;
+
+const RUNS: u64 = 10;
+const CHECKED_ROWS: u64 = 16;
+
+struct Job {
+    n: u64,
+    a: *f32,
+    b: *f32,
+    c: *f32,
+    gpu_a: u64,
+    gpu_b: u64,
+    gpu_c: u64,
+}
+
+fn fail(g: *Gpu, what: *const u8) -> i32 {
+    printf("%s failed: %s\n%s", what, gpu_error_name(g), &g.log[0]);
+    gpu_close(g);
+    return 1;
+}
+
+// Largest relative difference over CHECKED_ROWS rows spread over the matrix.
+fn check_rows(job: *Job, row: *f32) -> f32 {
+    let n: u64 = job.n;
+    var max_err: f32 = 0.0;
+    var r: u64 = 0;
+    while r < CHECKED_ROWS {
+        let i: u64 = r * (n - 1) / (CHECKED_ROWS - 1);
+        mem_zero(cast(row, *u8), n * 4);
+        var k: u64 = 0;
+        while k < n {
+            let av: f32x8 = splat(f32x8, job.a[i * n + k]);
+            var j: u64 = 0;
+            while j < n {
+                let sum: f32x8 = load_aligned(f32x8, ptr_add(row, j));
+                store_aligned(ptr_add(row, j), fma(av, load_aligned(f32x8, ptr_add(job.b, k * n + j)), sum));
+                j += 8;
+            }
+            k += 1;
+        }
+        var j: u64 = 0;
+        while j < n {
+            max_err = max(max_err, abs(job.c[i * n + j] - row[j]) / (abs(row[j]) + 1.0));
+            j += 1;
+        }
+        r += 1;
+    }
+    return max_err;
+}
+
+fn run_kernel(g: *Gpu, module: *u8, name: *const u8, job: *Job, groups: u32, local_x: u32, local_y: u32) -> i32 {
+    let bytes: u64 = job.n * job.n * 4;
+    let kernel: *u8 = gpu_kernel(g, module, name);
+    if kernel == null { return fail(g, "gpu_kernel"); }
+
+    var n32: u32 = cast(job.n, u32);
+    var args: [*u8; 4];
+    args[0] = cast(&job.gpu_a, *u8);
+    args[1] = cast(&job.gpu_b, *u8);
+    args[2] = cast(&job.gpu_c, *u8);
+    args[3] = cast(&n32, *u8);
+
+    var best: f64 = 1.0e30;
+    var run: u64 = 0;
+    while run < RUNS {
+        let t0: f64 = time_now_ms();
+        if !gpu_dispatch3(g, kernel, groups, groups, 1, local_x, local_y, 1, &args[0]) { return fail(g, "gpu_dispatch3"); }
+        if !gpu_wait(g) { return fail(g, "gpu_wait"); }
+        best = min(best, time_now_ms() - t0);
+        run += 1;
+    }
+    if !gpu_download(g, cast(job.c, *u8), job.gpu_c, bytes) { return fail(g, "gpu_download"); }
+
+    let row: *f32 = cast(alloc_aligned64(job.n * 4), *f32);
+    let err: f32 = check_rows(job, row);
+    free_aligned64(cast(row, *u8));
+    let ok: bool = err < 0.0001;
+    let flop: f64 = 2.0 * cast(job.n, f64) * cast(job.n, f64) * cast(job.n, f64);
+    printf("%5llu x %-5llu %-12s %8.2f ms  %6.2f TFLOP/s, max difference from CPU %.1e %s\n",
+        job.n, job.n, name, best, flop / best * 1.0e-9, cast(err, f64), select(ok, "OK", "MISMATCH"));
+    return select(ok, cast(0, i32), cast(1, i32));
+}
+
+fn bench(g: *Gpu, module: *u8, n: u64) -> i32 {
+    let bytes: u64 = n * n * 4;
+    var job: Job;
+    job.n = n;
+    job.a = cast(alloc_aligned64(bytes), *f32);
+    job.b = cast(alloc_aligned64(bytes), *f32);
+    job.c = cast(alloc_aligned64(bytes), *f32);
+    var seed: u32 = 2024;
+    var i: u64 = 0;
+    while i < n * n {
+        job.a[i] = rand_f32(&seed) - 0.5;
+        job.b[i] = rand_f32(&seed) - 0.5;
+        i += 1;
+    }
+    job.gpu_a = gpu_alloc(g, bytes);
+    job.gpu_b = gpu_alloc(g, bytes);
+    job.gpu_c = gpu_alloc(g, bytes);
+    if job.gpu_a == 0 || job.gpu_b == 0 || job.gpu_c == 0 { return fail(g, "gpu_alloc"); }
+    if !gpu_upload(g, job.gpu_a, cast(job.a, *u8), bytes) { return fail(g, "gpu_upload"); }
+    if !gpu_upload(g, job.gpu_b, cast(job.b, *u8), bytes) { return fail(g, "gpu_upload"); }
+
+    if n <= 2048 {
+        if run_kernel(g, module, "gemm_simple", &job, cast(n / 16, u32), 16, 16) != 0 { return 1; }
+    }
+    if run_kernel(g, module, "gemm_shared", &job, cast(n / 128, u32), 256, 1) != 0 { return 1; }
+
+    gpu_free(g, job.gpu_a);
+    gpu_free(g, job.gpu_b);
+    gpu_free(g, job.gpu_c);
+    free_aligned64(cast(job.a, *u8));
+    free_aligned64(cast(job.b, *u8));
+    free_aligned64(cast(job.c, *u8));
+    return 0;
+}
+
+fn main(argc: i32, argv: **u8) -> i32 {
+    var ptx_path: *const u8 = "examples/gpu_gemm/kernel.ptx";
+    if argc > 1 { ptx_path = argv[1]; }
+
+    var g: Gpu;
+    if !gpu_open(&g, 0) { return fail(&g, "gpu_open"); }
+    printf("%s\n", &g.name[0]);
+    let module: *u8 = gpu_load_ptx_file(&g, ptx_path);
+    if module == null { return fail(&g, "gpu_load_ptx_file"); }
+
+    if bench(&g, module, 2048) != 0 { return 1; }
+    if bench(&g, module, 4096) != 0 { return 1; }
+    gpu_close(&g);
+    return 0;
+}

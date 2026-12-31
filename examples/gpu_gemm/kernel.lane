@@ -1,0 +1,96 @@
+// C = A * B for n x n row-major f32 matrices, n a multiple of 128.
+// lane build examples/gpu_gemm/kernel.lane --target nvptx64-nvidia-cuda
+
+// Baseline: one work-item per element of C, reading A and B straight from GPU memory.
+@kernel
+fn gemm_simple(a: *const f32, b: *const f32, c: *f32, n: u32) -> void {
+    let i: u64 = cast(gpu_global_id(1), u64);
+    let j: u64 = cast(gpu_global_id(0), u64);
+    let nn: u64 = cast(n, u64);
+    var sum: f32 = 0.0;
+    var k: u64 = 0;
+    while k < nn {
+        sum = fma(a[i * nn + k], b[k * nn + j], sum);
+        k += 1;
+    }
+    c[i * nn + j] = sum;
+}
+
+const TILE: u64 = 128;   // each group computes a TILE x TILE block of C
+const DEPTH: u64 = 32;   // columns of A / rows of B copied to shared memory at a time
+
+// 256 work-items form a 16 x 16 grid. Each keeps an 8 x 8 block of C in registers, so one step along k
+// reads 16 floats from shared memory for 64 multiply-adds. On a GPU, f32x8 is simply 8 registers.
+@kernel
+fn gemm_shared(a: *const f32, b: *const f32, c: *f32, n: u32) -> void {
+    let sa: *f32 = gpu_shared([f32; 4096]);   // [DEPTH][TILE], A transposed
+    let sb: *f32 = gpu_shared([f32; 4096]);   // [DEPTH][TILE]
+    let nn: u64 = cast(n, u64);
+    let id: u64 = cast(gpu_local_id(0), u64);
+    let i0: u64 = cast(gpu_group_id(1), u64) * TILE;
+    let j0: u64 = cast(gpu_group_id(0), u64) * TILE;
+    let row: u64 = (id / 16) * 8;
+    let col: u64 = (id % 16) * 8;
+
+    var c0: f32x8 = splat(f32x8, 0.0);
+    var c1: f32x8 = splat(f32x8, 0.0);
+    var c2: f32x8 = splat(f32x8, 0.0);
+    var c3: f32x8 = splat(f32x8, 0.0);
+    var c4: f32x8 = splat(f32x8, 0.0);
+    var c5: f32x8 = splat(f32x8, 0.0);
+    var c6: f32x8 = splat(f32x8, 0.0);
+    var c7: f32x8 = splat(f32x8, 0.0);
+
+    var k0: u64 = 0;
+    while k0 < nn {
+        // Copy the next DEPTH columns of A and rows of B; every work-item moves 2 x 8 floats of each
+        var part: u64 = 0;
+        while part < 2 {
+            let w: u64 = part * 256 + id;
+            let bk: u64 = w / 16;
+            store_aligned(ptr_add(sb, bk * TILE + col), load_aligned(f32x8, ptr_add(b, (k0 + bk) * nn + j0 + col)));
+
+            let ai: u64 = w / 4;
+            let ak: u64 = (w % 4) * 8;
+            let v: f32x8 = load_aligned(f32x8, ptr_add(a, (i0 + ai) * nn + k0 + ak));
+            let d: *f32 = ptr_add(sa, ak * TILE + ai);
+            d[0] = extract(v, 0);
+            d[TILE] = extract(v, 1);
+            d[TILE * 2] = extract(v, 2);
+            d[TILE * 3] = extract(v, 3);
+            d[TILE * 4] = extract(v, 4);
+            d[TILE * 5] = extract(v, 5);
+            d[TILE * 6] = extract(v, 6);
+            d[TILE * 7] = extract(v, 7);
+            part += 1;
+        }
+        gpu_barrier();
+
+        var k: u64 = 0;
+        while k < DEPTH {
+            let av: f32x8 = load_aligned(f32x8, ptr_add(sa, k * TILE + row));
+            let bv: f32x8 = load_aligned(f32x8, ptr_add(sb, k * TILE + col));
+            c0 = fma(splat(f32x8, extract(av, 0)), bv, c0);
+            c1 = fma(splat(f32x8, extract(av, 1)), bv, c1);
+            c2 = fma(splat(f32x8, extract(av, 2)), bv, c2);
+            c3 = fma(splat(f32x8, extract(av, 3)), bv, c3);
+            c4 = fma(splat(f32x8, extract(av, 4)), bv, c4);
+            c5 = fma(splat(f32x8, extract(av, 5)), bv, c5);
+            c6 = fma(splat(f32x8, extract(av, 6)), bv, c6);
+            c7 = fma(splat(f32x8, extract(av, 7)), bv, c7);
+            k += 1;
+        }
+        gpu_barrier();
+        k0 += DEPTH;
+    }
+
+    let out: *f32 = ptr_add(c, (i0 + row) * nn + j0 + col);
+    store_aligned(out, c0);
+    store_aligned(ptr_add(out, nn), c1);
+    store_aligned(ptr_add(out, nn * 2), c2);
+    store_aligned(ptr_add(out, nn * 3), c3);
+    store_aligned(ptr_add(out, nn * 4), c4);
+    store_aligned(ptr_add(out, nn * 5), c5);
+    store_aligned(ptr_add(out, nn * 6), c6);
+    store_aligned(ptr_add(out, nn * 7), c7);
+}

@@ -73,6 +73,7 @@ TYPE_ARG_BUILTINS: dict[str, set[int]] = {
     "sizeof": {0},
     "alignof": {0},
     "offsetof": {0},
+    "gpu_shared": {0},
 }
 
 COMPOUND_ASSIGN_OPS: dict[str, str] = {
