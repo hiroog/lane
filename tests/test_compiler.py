@@ -264,6 +264,68 @@ class LaneCompilerTests(unittest.TestCase):
         res = self._compile_and_run(src)
         self.assertEqual(res.stdout.strip(), "37 1 0 2.0 40.0")
 
+    def test_shuffle_result_width_follows_index_count_in_both_compilers(self) -> None:
+        exe_ext = ".exe" if os.name == "nt" else ""
+        good_src = """
+        extern "C" fn printf(fmt: *const u8, ...) -> i32;
+
+        fn main() -> i32 {
+            var a: [f32; 16];
+            var i: u64 = 0;
+            while i < 16 { a[i] = cast(i, f32); i += 1; }
+            let x: f32x16 = load_unaligned(f32x16, &a[0]);
+            let quarter: f32x4 = shuffle(x, x, 0, 1, 2, 19);
+            let half: f32x8 = shuffle(x, x, 8, 9, 10, 11, 12, 13, 14, 15);
+            let wide: f32x8 = shuffle(quarter, quarter, 3, 2, 1, 0, 4, 5, 6, 7);
+            let same: f32x4 = shuffle(quarter, quarter, 3, 2, 1, 0);
+            printf("%.0f %.0f %.0f %.0f %.0f %.0f\\n",
+                cast(hsum(quarter), f64), cast(extract(quarter, 3), f64), cast(hsum(half), f64),
+                cast(extract(wide, 0), f64), cast(extract(wide, 7), f64), cast(extract(same, 0), f64));
+            printf("%.0f\\n", cast(hsum(shuffle(x, x, 4, 5, 6, 7)), f64));
+            return 0;
+        }
+        """
+        # shuffle arguments -> (message from the Python compiler, message from lanec)
+        width = ("not a supported vector type", "does not match a supported vector type")
+        index = ("lane index must be integer literal", "lane index must be an integer literal")
+        bad_calls = {
+            "x, x, 0, 1, 2": width,
+            "x, x, 0, 1": width,
+            "x, x, " + ", ".join(["0"] * 32): width,
+            "x, x, 0, 1, 2, 32": index,
+            "x, x, 0, 1, 2, n": index,
+            "x, y, 0, 1, 2, 3": ("two identical vector types",) * 2,
+            "x, x": ("shuffle expects (vecA, vecB, lane_idx...)",) * 2,
+        }
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            lanec = td_path / f"lanec{exe_ext}"
+            p0 = self._run_lane("build", str(ROOT / "lanec" / "main.lane"), "-o", str(lanec))
+            self.assertEqual(p0.returncode, 0, msg=p0.stdout + p0.stderr)
+
+            def run_lanec(*args: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run([str(lanec), *args], capture_output=True, text=True, cwd=str(ROOT))
+
+            src = td_path / "shuffle.lane"
+            exe = td_path / f"shuffle{exe_ext}"
+            for which, (name, run) in enumerate((("python", self._run_lane), ("lanec", run_lanec))):
+                with self.subTest(compiler=name):
+                    src.write_text(good_src, encoding="utf-8")
+                    p = run("build", str(src), "-o", str(exe))
+                    self.assertEqual(p.returncode, 0, msg=p.stdout + p.stderr)
+                    p = subprocess.run([str(exe)], capture_output=True, text=True)
+                    self.assertEqual(p.stdout.split(), ["6", "3", "92", "3", "3", "3", "22"])
+                for args, messages in bad_calls.items():
+                    with self.subTest(compiler=name, args=args):
+                        src.write_text(
+                            f"fn f(x: f32x16, y: f32x8, n: i32) -> void {{ let r: f32x4 = shuffle({args}); }}",
+                            encoding="utf-8",
+                        )
+                        p = run("check", str(src))
+                        self.assertEqual(p.returncode, 1, msg=p.stdout + p.stderr)
+                        self.assertIn(messages[which], p.stdout + p.stderr)
+
     def test_v03_switch_dispatch_and_duplicate_case_rejected(self) -> None:
         src = """
         extern "C" fn printf(fmt: *const u8, a: i32, b: i32, c: i32, d: i32) -> i32;

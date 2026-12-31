@@ -1391,12 +1391,17 @@ class Checker:
             if not isinstance(va, VecType) or va != vb:
                 raise TypeError_(f"shuffle requires two identical vector types, got {va.pretty()}, {vb.pretty()}", expr.span)
             indices = expr.args[2:]
-            if len(indices) != va.lanes:
-                raise TypeError_(f"shuffle expects {va.lanes} lane indices for {va.pretty()}, got {len(indices)}", expr.span)
+            # The number of indices decides the result width
+            res = VecType(va.elem, len(indices))
+            if res not in PRIMITIVE_TYPES.values():
+                raise TypeError_(
+                    f"shuffle with {len(indices)} lane indices needs {res.pretty()}, which is not a supported vector type",
+                    expr.span,
+                )
             for idx_arg in indices:
                 if not isinstance(idx_arg, IntLitExpr) or not (0 <= idx_arg.value < va.lanes * 2):
                     raise TypeError_(f"shuffle lane index must be integer literal in 0..{va.lanes * 2 - 1}", expr.span)
-            return va
+            return res
 
         if name in ("min", "max"):
             if len(expr.args) != 2 or not isinstance(expr.args[0], Expr) or not isinstance(expr.args[1], Expr):

@@ -158,7 +158,7 @@ musttail return table[next_op](ip, table, acc);
 - `select(cond_or_mask, a, b)` — `bool` なら分岐レス条件選択（`cmov`）、`maskN` ならレーン単位ブレンド（`vblendvps`）
 - `any(maskN) -> bool` / `all(maskN) -> bool` — マスクの横方向リダクション（`vptest` 等）
 - `bitmask(maskN) -> u32 | u64` — マスクを整数ビット列へ変換（`mask2..mask32` は `u32`、`mask64` は `u64`、`vmovmskps` / `kmovw`）
-- `shuffle(vecA, vecB, idx0, idx1, ...)` — 定数レーンシャッフル
+- `shuffle(vecA, vecB, idx0, idx1, ...)` — 定数レーンシャッフル。`vecA` と `vecB` は同じ型で、インデックスは `vecA`、`vecB` の順に通し番号を付けたレーンを選ぶ整数リテラル（`N` レーンなら `0..2N-1`）。結果のレーン数はインデックスの個数で決まる（`f32x16` から 4 個選ぶと `f32x4`、`f32x4` 2 本から 8 個選ぶと `f32x8`）。その幅のベクトル型がなければ型エラー
 
 ### メモリ・キャッシュ・ポインタ
 - `load_aligned(Type, ptr)` / `load_unaligned(Type, ptr)`

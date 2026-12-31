@@ -1332,6 +1332,12 @@ fn gen_gpu_shared(g: *CodeGen, nm: StrView, args: *ExprList) -> Val {
     return Val { reg: res, ty: pty };
 }
 
+// True if the language has a vector type with `lanes` lanes of `elem` (see make_builtin_type).
+fn vec_type_exists(elem: *const Type, lanes: u64) -> bool {
+    let bits: u64 = lanes * cast(elem.bits, u64);
+    return bits == 128 || bits == 256 || bits == 512 || (bits == 64 && elem.bits == 16);
+}
+
 fn gen_call(g: *alias CodeGen, e: *alias Expr, expected: *alias Type) -> Val {
     let nm: StrView = e.text;
 
@@ -1701,24 +1707,37 @@ fn gen_call(g: *alias CodeGen, e: *alias Expr, expected: *alias Type) -> Val {
         return Val { reg: res, ty: g.ty_u32 };
     }
     if sv_eq_cstr(nm, "shuffle") {
-        let va: Val = gen_expr(g, e.args.expr, expected);
+        if e.arg_count < 3 { cg_err("shuffle expects (vecA, vecB, lane_idx...)"); }
+        let va: Val = gen_expr(g, e.args.expr, null);
         let vb: Val = gen_expr(g, e.args.next.expr, va.ty);
+        if va.ty.kind != TypeKind.Vec || !type_eq(va.ty, vb.ty) { cg_err("shuffle requires two identical vector types"); }
+        // The number of indices decides the result width
+        let lanes: u32 = e.arg_count - 2;
+        if !vec_type_exists(va.ty.elem, cast(lanes, u64)) {
+            cg_err("the number of shuffle lane indices does not match a supported vector type");
+        }
+        let rty: *Type = alloc_type(g.arena, TypeKind.Vec);
+        rty.elem = va.ty.elem;
+        rty.bits = lanes;
         let res: StrView = fresh_reg(g, "shuf");
         bytebuf_append_cstr(&g.fn_body, "  "); bb_sv(&g.fn_body, res); bytebuf_append_cstr(&g.fn_body, " = shufflevector ");
         bb_llvm_type(&g.fn_body, va.ty, false); bytebuf_push(&g.fn_body, ' '); bb_sv(&g.fn_body, va.reg);
         bytebuf_append_cstr(&g.fn_body, ", "); bb_llvm_type(&g.fn_body, va.ty, false); bytebuf_push(&g.fn_body, ' '); bb_sv(&g.fn_body, vb.reg);
-        bytebuf_append_cstr(&g.fn_body, ", <"); bytebuf_append_u64(&g.fn_body, cast(va.ty.bits, u64)); bytebuf_append_cstr(&g.fn_body, " x i32> <");
+        bytebuf_append_cstr(&g.fn_body, ", <"); bytebuf_append_u64(&g.fn_body, cast(lanes, u64)); bytebuf_append_cstr(&g.fn_body, " x i32> <");
         var al: *ExprList = e.args.next.next;
         var first: bool = true;
         while al != null {
             if !first { bytebuf_append_cstr(&g.fn_body, ", "); }
             first = false;
+            if al.expr.kind != ExprKind.IntLit || al.expr.int_val < 0 || al.expr.int_val >= cast(va.ty.bits, i64) * 2 {
+                cg_err("shuffle lane index must be an integer literal that selects a lane of the two inputs");
+            }
             bytebuf_append_cstr(&g.fn_body, "i32 ");
             bytebuf_append_i64(&g.fn_body, al.expr.int_val);
             al = al.next;
         }
         bytebuf_append_cstr(&g.fn_body, ">\n");
-        return Val { reg: res, ty: va.ty };
+        return Val { reg: res, ty: rty };
     }
     if sv_eq_cstr(nm, "ctz") || sv_eq_cstr(nm, "clz") || sv_eq_cstr(nm, "popcnt") || sv_eq_cstr(nm, "bswap") || sv_eq_cstr(nm, "bitreverse") {
         let va: Val = gen_expr(g, e.args.expr, expected);
