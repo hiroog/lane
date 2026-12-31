@@ -373,8 +373,9 @@ fn main(argc: i32, argv: **u8) -> i32 {
 
     load_file_recursive(&ldr, sv_from_cstr(in_path));
 
-    let eff_march: StrView = sv_from_cstr(march_str);
-    var ir: ByteBuf = generate_llvm_ir(&prog, &arena, sv_from_cstr(target_str), eff_march);
+    // With an explicit --target, `native` is not passed to clang, so the host CPU must not matter here either
+    let eff_march: StrView = sv_from_cstr(select(has_explicit_target && cstr_eq(march_str, "native"), "", march_str));
+    var ir: ByteBuf = generate_llvm_ir(&prog, &arena, sv_from_cstr(target_str), eff_march, clang_override);
     let fe_ms: f64 = time_now_ms() - t0;
 
     if cmd == CmdKind.Check {
