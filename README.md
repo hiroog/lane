@@ -122,7 +122,7 @@ Linux / WSL2 / macOS に加え、**ネイティブ Windows（`bin\lane.cmd` / `p
 # ネイティブ Windows（通常の PowerShell からそのまま実行可能・vcvarsall 不要）
 bin\lane.cmd run examples\vm_demo\main.lane
 bin\lane.cmd run examples\raytracer\main_win.lane                           # 100% Lane 3D レイトレーサー（Win32 並列・267 FPS）
-bin\lane.cmd run examples\raytracer\realtime_win.lane -l user32 -l gdi32        # 100% Lane リアルタイム 3D ウィンドウ（64球・高速化前で 133〜480 FPS）
+bin\lane.cmd run examples\raytracer\realtime_win.lane -l user32 -l gdi32        # 100% Lane リアルタイム 3D ウィンドウ（64球・4xAA で 230〜260 FPS、1xAA で 680〜820 FPS）
 bin\lane.cmd run examples\bvh_raytracer\realtime_win.lane -l user32 -l gdi32    # 4,096球 BVH16 + クリスタルガラス屈折 リアルタイムウィンドウ
 bin\lane.cmd run examples\galaxy_sim\realtime_win.lane -l user32 -l gdi32       # 3D 銀河衝突 N-Body（16,384星・113 Gpairs/s・354 FPS）
 bin\lane.cmd run examples\pathtracer\realtime_win.lane -l user32 -l gdi32       # リアルタイム・パストレーサー（GI/色移り/集光/デノイザ・131 FPS）
@@ -195,7 +195,7 @@ fn integrate_x(px: *f32, vx: *const f32, count: u64, dt: f32) -> void {
   - `examples/pathtracer/` — **100% Lane v0.6 リアルタイム・モンテカルロ・パストレーサー**（コーネルギャラリー GI・色移り・ガラス集光・NEE・16-wide G-Buffer エッジ保持デノイザ **131.0 FPS**・128 spp 0.67 秒収束）
   - `examples/galaxy_sim/` — **100% Lane 3D 銀河衝突 N-Body シミュレーション**（16,384〜32,768星・厳密 $O(N^2)$ 重力 **113 Gpairs/s / 354 FPS**・HDR グロー＋ACES トーンマップ・右ドラッグでブラックホール操作）
   - `examples/bvh_raytracer/` — **100% Lane 4,096球 BVH16 + クリスタルガラス屈折リアルタイム 3D レイトレーサー**（16-wide AVX-512 パケット BVH16 動的再構築 0.167 ms、1280×720 6反射 **226.2 FPS** / 4xAA **58.9 FPS**）
-  - `examples/raytracer/` — **100% Lane マルチファイル 3D レイトレーサー**（1280×720 4xAA、16T Win 3.74 ms / 267 FPS、リアルタイム版は高速化前で 133〜480 FPS）
+  - `examples/raytracer/` — **100% Lane マルチファイル 3D レイトレーサー**（1280×720 4xAA、16T Win 3.74 ms / 267 FPS、リアルタイム版は 4xAA で 230〜260 FPS、1xAA で 680〜820 FPS）
   - `examples/particle_bench/` — 3D SoA パーティクル積分
   - `examples/collision_bench/` — 3D 地面バウンド＋球体衝突物理
   - `examples/ray_bench/` — レイ vs 球体群 交差判定（10.5x）
