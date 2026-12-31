@@ -12,6 +12,7 @@ from pathlib import Path
 
 from lane.checker import TypeError_
 from lane.cli import compile_source, invoke_clang
+from lane.codegen import host_supports_avx512bf16, host_target_triple
 from lane.parser import ParseError
 from lane.report import build_report
 
@@ -2239,6 +2240,43 @@ fn main() -> i32 {
             invoke_clang(sample_ll.read_text(encoding="utf-8"), sample_exe, mode="exe", opt="O2", march="native")
             pr = subprocess.run([str(sample_exe)], capture_output=True, text=True)
             self.assertEqual(pr.returncode, 0, msg=pr.stdout + pr.stderr)
+
+            # `--march native` must pick hardware BF16 exactly when the host has it (like the Python compiler)
+            bf_src = td_path / "bf16_native.lane"
+            bf_src.write_text(
+                """
+fn main() -> i32 {
+    let acc: f32x16 = splat(f32x16, 0.0);
+    let v: bf16x32 = splat(bf16x32, cast(1.5, bf16));
+    return select(hsum(dot_bf16(acc, v, v)) == 72.0, 0, 1);
+}
+""",
+                encoding="utf-8",
+            )
+            bf_ll = td_path / "bf16_native.ll"
+            host_triple = host_target_triple()
+            is_x86 = host_triple.startswith(("x86_64", "amd64"))
+            for extra, want_hw in (
+                (["--march", "native"], is_x86 and host_supports_avx512bf16()),
+                (["--march", "native", "--target", host_triple], False),
+                (["--march", "znver5"], is_x86),
+            ):
+                pb = subprocess.run(
+                    [str(lanec2), str(bf_src), "-o", str(bf_ll), "--std-dir", str(std_dir), *extra],
+                    capture_output=True,
+                    text=True,
+                    cwd=str(ROOT),
+                )
+                self.assertEqual(pb.returncode, 0, msg=pb.stdout + pb.stderr)
+                has_hw = "avx512bf16.dpbf16ps" in bf_ll.read_text(encoding="utf-8")
+                self.assertEqual(has_hw, want_hw, msg=f"{extra}")
+            pn = subprocess.run(
+                [str(lanec2), "run", str(bf_src), "--march", "native", "--std-dir", str(std_dir)],
+                capture_output=True,
+                text=True,
+                cwd=str(ROOT),
+            )
+            self.assertEqual(pn.returncode, 0, msg=pn.stdout + pn.stderr)
 
     def test_v11_lanec_stage2_compiles_simd_union_atomics_gather_bf16_and_threadpool(self) -> None:
         """Stage 2 self-hosted lanec2 compiles & executes full v0.9.1 feature set + std/thread."""

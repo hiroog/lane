@@ -4,6 +4,7 @@
 import "std/mem.lane";
 import "tokens.lane";
 import "ast.lane";
+import "driver.lane";
 
 // ==================== Symbol & CodeGen State ====================
 
@@ -35,6 +36,8 @@ struct CodeGen {
     arena: *Arena,
     target: StrView,
     march: StrView,
+    clang_override: *const u8,
+    host_bf16: u8, // `--march native`: 0 = clang not asked yet, 1 = no AVX512-BF16, 2 = has it
     // Output buffers
     out_fns: ByteBuf,
     fn_allocas: ByteBuf,
@@ -693,13 +696,19 @@ fn pop_scope(g: *CodeGen) -> void {
     g.scope_depth -= 1;
 }
 
-fn has_hw_bf16(g: *const CodeGen) -> bool {
+fn has_hw_bf16(g: *CodeGen) -> bool {
     if !(sv_starts_with(g.target, "x86_64") || sv_starts_with(g.target, "amd64")) { return false; }
     if sv_eq_cstr(g.march, "znver4") || sv_eq_cstr(g.march, "znver5")
         || sv_eq_cstr(g.march, "sapphirerapids") || sv_eq_cstr(g.march, "emeraldrapids")
-        || sv_eq_cstr(g.march, "graniterapids")
+        || sv_eq_cstr(g.march, "graniterapids") || sv_eq_cstr(g.march, "graniterapids-d")
+        || sv_eq_cstr(g.march, "cooperlake") || sv_eq_cstr(g.march, "diamondrapids")
     {
         return true;
+    }
+    if sv_eq_cstr(g.march, "native") {
+        // Only programs that use BF16 pay for this clang call, and only once
+        if g.host_bf16 == 0 { g.host_bf16 = select(drv_host_has_avx512bf16(g.clang_override), 2, 1); }
+        return g.host_bf16 == 2;
     }
     return false;
 }
@@ -2690,7 +2699,7 @@ fn gen_fn(g: *alias CodeGen, fd: *alias FnDef) -> void {
     bytebuf_append_cstr(&g.out_fns, "}\n\n");
 }
 
-fn generate_llvm_ir(prog: *Program, arena: *Arena, target: StrView, march: StrView) -> ByteBuf {
+fn generate_llvm_ir(prog: *Program, arena: *Arena, target: StrView, march: StrView, clang_override: *const u8) -> ByteBuf {
     resolve_program(prog, arena);
 
     var g: CodeGen;
@@ -2699,6 +2708,7 @@ fn generate_llvm_ir(prog: *Program, arena: *Arena, target: StrView, march: StrVi
     g.arena = arena;
     g.target = target;
     g.march = march;
+    g.clang_override = clang_override;
     g.out_fns = bytebuf_create(16384);
     g.fn_allocas = bytebuf_create(1024);
     g.fn_body = bytebuf_create(8192);

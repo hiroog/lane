@@ -481,6 +481,57 @@ fn drv_run_program(exe_path: *const u8, prog_argc: i32, prog_argv: **u8) -> i32 
     return rc;
 }
 
+// ==================== Host CPU Query ====================
+
+@cfg(windows)
+fn drv_null_device() -> *const u8 { return "NUL"; }
+@cfg(posix)
+fn drv_null_device() -> *const u8 { return "/dev/null"; }
+
+// Asks clang whether `-march=native` includes AVX512-BF16, so the answer always matches what clang will accept.
+fn drv_host_has_avx512bf16(clang_override: *const u8) -> bool {
+    var cmd: ByteBuf = bytebuf_create(512);
+    var clang_bin: ByteBuf = bytebuf_create(256);
+    if clang_override != null {
+        bytebuf_append_cstr(&clang_bin, clang_override);
+        bytebuf_push(&clang_bin, '\0');
+    } else {
+        drv_find_clang(&clang_bin);
+    }
+    var macros: ByteBuf = bytebuf_create(256);
+    drv_make_temp_base(&macros);
+    bytebuf_append_cstr(&macros, "_host.h");
+    bytebuf_push(&macros, '\0');
+
+    drv_append_quoted(&cmd, clang_bin.data);
+    bytebuf_append_cstr(&cmd, " -march=native -dM -E -x c ");
+    bytebuf_append_cstr(&cmd, drv_null_device());
+    bytebuf_append_cstr(&cmd, " -o ");
+    drv_append_quoted(&cmd, macros.data);
+    bytebuf_push(&cmd, '\0');
+
+    var found: bool = false;
+    if drv_exec_cmdline(cmd.data) == 0 {
+        var len: u64 = 0;
+        let text: *u8 = io_read_file(macros.data, &len);
+        if text != null {
+            let key: *const u8 = "__AVX512BF16__";
+            let klen: u64 = cstr_len(key);
+            var i: u64 = 0;
+            while i + klen <= len && !found {
+                found = mem_eq(ptr_add(text, i), key, klen);
+                i += 1;
+            }
+            free_bytes(text);
+        }
+    }
+    drv_remove_file(macros.data);
+    bytebuf_destroy(&macros);
+    bytebuf_destroy(&clang_bin);
+    bytebuf_destroy(&cmd);
+    return found;
+}
+
 // ==================== Shared Clang Driver Logic ====================
 
 enum EmitMode: u8 {
