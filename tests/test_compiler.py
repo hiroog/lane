@@ -2591,9 +2591,37 @@ fn double_all(dst: *f32, src: *const f32, n: u32) -> void {
                 compile_source(src)
             self.assertIn("requires a GPU target", str(ctx.exception))
 
-    def test_gpu_both_compilers_build_ptx_and_nbody_matches_cpu(self) -> None:
+    def test_gpu_shared_memory_and_barrier_ir_and_errors(self) -> None:
+        src = """
+fn sync() -> void { gpu_barrier(); }
+@kernel
+fn reverse_groups(dst: *f32, src: *const f32) -> void {
+    let t: *f32 = gpu_shared([f32; 64]);
+    let u: *u8 = gpu_shared([u8; 8]);
+    let i: u32 = gpu_local_id(0);
+    t[i] = src[i];
+    u[i % 8] = 1;
+    sync();
+    dst[i] = t[63 - i];
+}
+"""
+        _, ir, _ = compile_source(src, target_triple=self.GPU_TARGET)
+        self.assertRegex(ir, r"@\.shared\.\d+ = internal addrspace\(3\) global \[64 x float\] undef, align 16")
+        self.assertRegex(ir, r"@\.shared\.\d+ = internal addrspace\(3\) global \[8 x i8\] undef, align 16")
+        # Without `convergent`, LLVM may move or duplicate calls that reach a barrier
+        self.assertIn("define internal void @sync() convergent", ir)
+        self.assertIn("call void @llvm.nvvm.barrier0()", ir)
+
+        for bad in ("gpu_shared(f32)", "gpu_barrier(1)"):
+            with self.subTest(bad), self.assertRaises(TypeError_):
+                compile_source(f"@kernel fn k() -> void {{ {bad}; }}", target_triple=self.GPU_TARGET)
+        for bad in ("gpu_shared([f32; 4])", "gpu_barrier()"):
+            with self.subTest(bad), self.assertRaises(TypeError_) as ctx:
+                compile_source(f"fn f() -> void {{ {bad}; }}")
+            self.assertIn("requires a GPU target", str(ctx.exception))
+
+    def test_gpu_both_compilers_build_ptx_and_examples_match_cpu(self) -> None:
         exe_ext = ".exe" if os.name == "nt" else ""
-        example = ROOT / "examples" / "gpu_nbody"
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
             lanec = td_path / f"lanec{exe_ext}"
@@ -2625,19 +2653,26 @@ fn double_all(dst: *f32, src: *const f32, n: u32) -> void {
                     self.assertEqual(p.returncode, 0, msg=p.stdout + p.stderr)
                     self.assertIn("define ptx_kernel void @double_all", (td_path / "double.ll").read_text(encoding="utf-8"))
 
-                    kernel_ptx = td_path / f"nbody_{name}.ptx"
-                    p = run("build", str(example / "kernel.lane"), "--target", self.GPU_TARGET, "-o", str(kernel_ptx))
-                    self.assertEqual(p.returncode, 0, msg=p.stdout + p.stderr)
-                    host = td_path / f"nbody_{name}{exe_ext}"
-                    p = run("build", str(example / "main.lane"), "-o", str(host))
-                    self.assertEqual(p.returncode, 0, msg=p.stdout + p.stderr)
-                    p = subprocess.run([str(host), str(kernel_ptx)], capture_output=True, text=True)
-                    if "gpu_open failed" in p.stdout:
-                        continue  # no NVIDIA GPU on this machine
-                    self.assertEqual(p.returncode, 0, msg=p.stdout + p.stderr)
-                    self.assertEqual(p.stdout.count(" OK"), 2, msg=p.stdout)
+                    for example, checks in (("gpu_nbody", 2), ("gpu_gemm", 3)):
+                        ex_dir = ROOT / "examples" / example
+                        kernel_ptx = td_path / f"{example}_{name}.ptx"
+                        p = run("build", str(ex_dir / "kernel.lane"), "--target", self.GPU_TARGET, "-o", str(kernel_ptx))
+                        self.assertEqual(p.returncode, 0, msg=p.stdout + p.stderr)
+                        host = td_path / f"{example}_{name}{exe_ext}"
+                        p = run("build", str(ex_dir / "main.lane"), "-o", str(host))
+                        self.assertEqual(p.returncode, 0, msg=p.stdout + p.stderr)
+                        p = subprocess.run([str(host), str(kernel_ptx)], capture_output=True, text=True)
+                        if "gpu_open failed" in p.stdout:
+                            continue  # no NVIDIA GPU on this machine
+                        self.assertEqual(p.returncode, 0, msg=p.stdout + p.stderr)
+                        self.assertEqual(p.stdout.count(" OK"), checks, msg=p.stdout)
 
-            for src_text in ("@kernel fn k() -> void { }", "fn f() -> u32 { return gpu_local_id(0); }"):
+            for src_text in (
+                "@kernel fn k() -> void { }",
+                "fn f() -> u32 { return gpu_local_id(0); }",
+                "fn f() -> void { gpu_barrier(); }",
+                "fn f() -> void { let t: *f32 = gpu_shared([f32; 4]); }",
+            ):
                 src.write_text(src_text, encoding="utf-8")
                 p = run_lanec("check", str(src))
                 self.assertEqual(p.returncode, 1, msg=p.stdout)

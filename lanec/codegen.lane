@@ -1309,6 +1309,29 @@ fn gen_gpu_index(g: *CodeGen, nm: StrView, args: *ExprList) -> Val {
     return Val { reg: res, ty: g.ty_u32 };
 }
 
+// gpu_shared([T; N]): one block of group-shared memory per place in the source, returned as *T.
+fn gen_gpu_shared(g: *CodeGen, nm: StrView, args: *ExprList) -> Val {
+    if !sv_starts_with(g.target, "nvptx") { cg_err_sv("GPU target (--target nvptx64-nvidia-cuda) required by", nm); }
+    if args == null || args.next != null { cg_err_sv("one array type required by", nm); }
+    let aty: *Type = args.expr.ty_arg;
+    resolve_type(g.prog, aty, true);
+    if aty.kind != TypeKind.Array { cg_err_sv("array type such as [f32; 256] required by", nm); }
+    var nb: ByteBuf = bytebuf_create(32);
+    bytebuf_append_cstr(&nb, "@.shared."); bytebuf_append_u64(&nb, g.intr_count);
+    let gname: StrView = sv_copy_bb(g.arena, &nb); bytebuf_destroy(&nb);
+    var def: ByteBuf = bytebuf_create(96);
+    bb_sv(&def, gname); bytebuf_append_cstr(&def, " = internal addrspace(3) global ");
+    bb_llvm_type(&def, aty, true); bytebuf_append_cstr(&def, " undef, align ");
+    bytebuf_append_u64(&def, max(type_align(aty), 16));
+    add_intrinsic_sv(g, gname, sv_make(def.data, def.len)); bytebuf_destroy(&def);
+    let res: StrView = fresh_reg(g, "shared");
+    bytebuf_append_cstr(&g.fn_body, "  "); bb_sv(&g.fn_body, res); bytebuf_append_cstr(&g.fn_body, " = addrspacecast ptr addrspace(3) ");
+    bb_sv(&g.fn_body, gname); bytebuf_append_cstr(&g.fn_body, " to ptr\n");
+    let pty: *Type = alloc_type(g.arena, TypeKind.Ptr);
+    pty.elem = aty.elem;
+    return Val { reg: res, ty: pty };
+}
+
 fn gen_call(g: *alias CodeGen, e: *alias Expr, expected: *alias Type) -> Val {
     let nm: StrView = e.text;
 
@@ -1975,6 +1998,15 @@ fn gen_call(g: *alias CodeGen, e: *alias Expr, expected: *alias Type) -> Val {
         || sv_eq_cstr(nm, "gpu_group_id") || sv_eq_cstr(nm, "gpu_group_count")
     {
         return gen_gpu_index(g, nm, e.args);
+    }
+
+    if sv_eq_cstr(nm, "gpu_shared") { return gen_gpu_shared(g, nm, e.args); }
+    if sv_eq_cstr(nm, "gpu_barrier") {
+        if !sv_starts_with(g.target, "nvptx") { cg_err_sv("GPU target (--target nvptx64-nvidia-cuda) required by", nm); }
+        if e.args != null { cg_err_sv("no arguments are allowed for", nm); }
+        add_intrinsic(g, "@llvm.nvvm.barrier0", "declare void @llvm.nvvm.barrier0()");
+        bytebuf_append_cstr(&g.fn_body, "  call void @llvm.nvvm.barrier0()\n");
+        return Val { reg: sv_make(null, 0), ty: g.ty_void };
     }
 
     // Local function pointer call
@@ -2736,6 +2768,10 @@ fn gen_fn(g: *alias CodeGen, fd: *alias FnDef) -> void {
     if fd.is_inline_never { bytebuf_append_cstr(&g.out_fns, " noinline"); }
     if fd.is_hot { bytebuf_append_cstr(&g.out_fns, " hot"); }
     if fd.is_cold { bytebuf_append_cstr(&g.out_fns, " cold"); }
+    if sv_starts_with(g.target, "nvptx") {
+        // Keeps LLVM from moving calls that may reach a gpu_barrier; it drops the mark where there is none
+        bytebuf_append_cstr(&g.out_fns, " convergent");
+    }
     let uses_ap: bool = fd.is_fastmath_approx || fd.uses_approx;
     if fd.is_fastmath && uses_ap { bytebuf_append_cstr(&g.out_fns, " #1"); }
     else if fd.is_fastmath { bytebuf_append_cstr(&g.out_fns, " #0"); }

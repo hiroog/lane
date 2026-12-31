@@ -1515,6 +1515,23 @@ class Checker:
                 raise TypeError_(f"{name} expects (dimension: literal 0, 1 or 2)", expr.span)
             return U32
 
+        if name == "gpu_shared":
+            if not self.is_gpu_target:
+                raise TypeError_(f"{name} requires a GPU target (--target nvptx64-nvidia-cuda)", expr.span)
+            if len(expr.args) != 1 or not isinstance(expr.args[0], TypeNode):
+                raise TypeError_("gpu_shared expects (array type)", expr.span)
+            aty = self._resolve_type(expr.args[0])
+            if not isinstance(aty, ArrayType):
+                raise TypeError_(f"gpu_shared requires an array type such as [f32; 256], got {aty.pretty()}", expr.span)
+            return PtrType(elem=aty.elem)
+
+        if name == "gpu_barrier":
+            if not self.is_gpu_target:
+                raise TypeError_(f"{name} requires a GPU target (--target nvptx64-nvidia-cuda)", expr.span)
+            if expr.args:
+                raise TypeError_("gpu_barrier takes no arguments", expr.span)
+            return VOID
+
         # --- Local function pointer variable call ---
         for scope in reversed(self.scopes):
             if name in scope:

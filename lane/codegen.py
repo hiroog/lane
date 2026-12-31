@@ -642,6 +642,10 @@ class CodeGen:
         if fn.name in self.checked.fn_uses_bfdot and self.target_triple.lower().startswith(("aarch64", "arm64")):
             fn_attrs.append("#3")
 
+        if self.target_triple.lower().startswith("nvptx"):
+            # Keeps LLVM from moving calls that may reach a gpu_barrier; it drops the mark where there is none
+            fn_attrs.append("convergent")
+
         param_strs: list[str] = []
         for pname, pty in sig.params:
             param_strs.append(f"{self._llvm_param_type(pty)} %arg.{pname}")
@@ -1698,6 +1702,22 @@ class CodeGen:
             res = self._fresh_reg(name)
             self._emit(f"{res} = call {t_ir} {iname}({t_ir} {va}, {t_ir} {va}, {t_ir} {vs})")
             return res
+
+        if name == "gpu_shared":
+            assert isinstance(expr.args[0], TypeNode)
+            aty = self.checked.type_node_types[id(expr.args[0])]
+            gname = f"@.shared.{len(self.intrinsics)}"
+            align = max(16, aty.align())
+            self._declare_intrinsic(gname, f"{gname} = internal addrspace(3) global {aty.llvm_ir()} undef, align {align}")
+            res = self._fresh_reg("shared")
+            self._emit(f"{res} = addrspacecast ptr addrspace(3) {gname} to ptr")
+            return res
+
+        if name == "gpu_barrier":
+            iname = "@llvm.nvvm.barrier0"
+            self._declare_intrinsic(iname, f"declare void {iname}()")
+            self._emit(f"call void {iname}()")
+            return ""
 
         if name in GPU_INDEX_BUILTINS:
             assert isinstance(expr.args[0], IntLitExpr)
