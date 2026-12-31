@@ -6,7 +6,7 @@
 
 ## 1. モジュールとトップレベル宣言
 
-トップレベルには以下の7種類のみを記述します（ヘッダファイル・プリプロセッサなし）。全トップレベル宣言は `@cfg(windows|posix|linux|macos|wasm|x86_64|aarch64)` によるターゲット条件コンパイルに対応しています（v0.8）。
+トップレベルには以下の7種類のみを記述します（ヘッダファイル・プリプロセッサなし）。全トップレベル宣言は `@cfg(windows|posix|linux|macos|wasm|x86_64|aarch64|gpu)` によるターゲット条件コンパイルに対応しています（v0.8）。
 
 ```text
 import "math.lane";                                 // 相対パスで読み込み（重複排除・循環検出あり）
@@ -141,6 +141,7 @@ musttail return table[next_op](ip, table, acc);
 | `@cc(c)` / `@cc(fast)` | 呼び出し規約の指定（デフォルトは `c`） |
 | `@fastmath` / `@fastmath(approx)` | 関数単位で高速浮動小数点最適化を明示許可（`@fastmath` は NR 1回精度の `vrsqrt14ps`/`vrcp14ps`、`@fastmath(approx)` は 1 命令ハードウェア近似）。デフォルトは厳密 IEEE-754 |
 | `@export`（v0.9） | 共有ライブラリ（`--emit-shared`）向けにシンボルをエクスポート（Windows では `dllexport`、POSIX では `dso_local`）。Python `ctypes` や C/Rust から直接呼び出し可能 |
+| `@kernel` | GPU で実行する関数の入口。戻り値は `void`。GPU ターゲット専用で、ホストからだけ起動できる（[8 章](#8-gpunvidia)） |
 
 ---
 
@@ -195,7 +196,7 @@ musttail return table[next_op](ip, table, acc);
 ```bash
 lane check <file.lane> [--report=json] [--check-alias] [--target=TRIPLE] [--error-format=text|json]
 lane build <file.lane> [-o OUT] [--emit-ir | --emit-asm | --emit-obj | --emit-shared]
-                       [--opt=O0|O1|O2|O3] [--march=native] [--target=TRIPLE]
+                       [--opt=O0|O1|O2|O3] [--march=native] [--target=TRIPLE]   # --target nvptx64-nvidia-cuda で GPU 用 .ptx を出力
                        [--allow-backend-loop-opt] [--check-alias]
                        [--error-format=text|json]
                        [--report=json | --report-file=PATH]
@@ -229,3 +230,54 @@ lane run   <file.lane> [--check-alias] [--error-format=text|json] [args...]
 - `std/time.lane`: 単調高精度クロック `time_now_sec()` / `time_now_ms()`（`@cfg(windows)` QPC / `@cfg(posix)` `clock_gettime`）
 - `std/rand.lane`: 高速決定論的 PRNG `xorshift32` / `rand_f32` / `xorshift64` / `rand_f64`
 - `std/thread.lane`: `thread_cpu_count()` + 永続マルチコア `ThreadPool`（`thread_pool_create` / `thread_pool_run` / `thread_pool_destroy`、`@cfg(windows)` Win32 / `@cfg(posix)` pthreads）
+- `std/gpu.lane`: NVIDIA GPU の操作（8 章）。Windows / Linux 用
+
+---
+
+## 8. GPU（NVIDIA）
+
+GPU で動かす関数（カーネル）と、それを呼び出す CPU 側のプログラム（ホスト）を別のファイルに書き、別々にビルドします。CUDA SDK は不要で、ビルドには `clang`、実行には NVIDIA のドライバだけを使います。
+
+```text
+// kernel.lane
+@kernel
+fn add(dst: *f32, src: *const f32, n: u32) -> void {
+    let i: u32 = gpu_global_id(0);      // この関数は要素ごとに並列に呼ばれる
+    if i < n { dst[i] = dst[i] + src[i]; }
+}
+```
+
+```bash
+lane build kernel.lane --target nvptx64-nvidia-cuda   # -> kernel.ptx
+```
+
+```text
+// main.lane（エラー処理は省略）
+import "std/gpu.lane";
+
+var g: Gpu;
+gpu_open(&g, 0);
+let k: *u8 = gpu_kernel(&g, gpu_load_ptx_file(&g, "kernel.ptx"), "add");
+var dst: u64 = gpu_alloc(&g, bytes);                  // GPU メモリのアドレスは u64
+var src: u64 = gpu_alloc(&g, bytes);
+gpu_upload(&g, dst, cast(a, *u8), bytes);
+gpu_upload(&g, src, cast(b, *u8), bytes);
+
+var args: [*u8; 3];                                   // 各引数の値を指すポインタ
+args[0] = cast(&dst, *u8);
+args[1] = cast(&src, *u8);
+args[2] = cast(&n, *u8);                              // n は引数と同じ u32 で用意する
+gpu_dispatch(&g, k, n, 128, &args[0]);                // n 個を 128 個ずつのグループで開始
+gpu_download(&g, cast(a, *u8), dst, bytes);           // 計算が終わるのを待ってから読み戻す
+gpu_close(&g);
+```
+
+- **番号の取得**: `gpu_global_id(d)`（全体での番号）、`gpu_local_id(d)`（グループ内の番号）、`gpu_local_size(d)`、`gpu_group_id(d)`、`gpu_group_count(d)`。`d` は `0`〜`2` のリテラル、戻り値は `u32` です。
+- **個数の端数**: `gpu_dispatch` はグループ単位に切り上げて実行するので、カーネル側で `i < n` を確認します。2 次元・3 次元で実行するときは `gpu_dispatch3` を使います。
+- **エラー**: `std/gpu.lane` の関数は失敗すると `false` / `0` / `null` を返します。理由は `gpu_error_name(&g)`、PTX の読み込みエラーの詳細は `g.log` で分かります。
+- **`noalias`**: カーネルのポインタ引数も標準で `noalias` です。同じ GPU メモリを 2 つの引数に渡すときは `*alias T` にします。
+- **対象の GPU**: 標準では RTX 20 シリーズ（`sm_75`）以降で動く PTX を出力します。`--march sm_89` のように変更できます。
+- **使えないもの**: グループ内の共有メモリとバリアは未対応です。`printf` などの C の関数はカーネルから呼べません。`f32x16` などの SIMD 型はコンパイルできても速くならないので、カーネルは 1 要素ずつの計算で書きます。`--check-alias` と `--report=json` の命令数の集計も GPU には対応していません。
+- `--opt O0` では、使っていない関数が PTX に残り、読み込みに失敗することがあります。
+
+動く例は `examples/gpu_nbody/` にあります。

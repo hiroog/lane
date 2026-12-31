@@ -1,0 +1,95 @@
+// Exact O(N^2) gravity on an NVIDIA GPU, checked against the same Lane function on the CPU.
+//   lane build examples/gpu_nbody/kernel.lane --target nvptx64-nvidia-cuda
+//   lane run   examples/gpu_nbody/main.lane
+import "std/gpu.lane";
+import "std/mem.lane";
+import "std/rand.lane";
+import "std/time.lane";
+import "accel.lane";
+
+extern "C" fn printf(fmt: *const u8, ...) -> i32;
+
+const RUNS: u64 = 20;
+const CHECKED_BODIES: u64 = 2048;
+
+fn fail(g: *Gpu, what: *const u8) -> i32 {
+    printf("%s failed: %s\n%s", what, gpu_error_name(g), &g.log[0]);
+    gpu_close(g);
+    return 1;
+}
+
+fn simulate(g: *Gpu, kernel: *u8, n: u64) -> i32 {
+    let bytes: u64 = n * 16;
+    let pos: *f32 = cast(alloc_aligned64(bytes), *f32);
+    let acc: *f32 = cast(alloc_aligned64(bytes), *f32);
+    let ref: *f32 = cast(alloc_aligned64(bytes), *f32);
+    var seed: u32 = 12345;
+    var i: u64 = 0;
+    while i < n * 4 {
+        let r: f32 = rand_f32(&seed);
+        pos[i] = select(i % 4 == 3, r + 0.1, r * 20.0 - 10.0);
+        i += 1;
+    }
+
+    var gpu_pos: u64 = gpu_alloc(g, bytes);
+    var gpu_acc: u64 = gpu_alloc(g, bytes);
+    if gpu_pos == 0 || gpu_acc == 0 { return fail(g, "gpu_alloc"); }
+    if !gpu_upload(g, gpu_pos, cast(pos, *u8), bytes) { return fail(g, "gpu_upload"); }
+
+    var count: u32 = cast(n, u32);
+    var args: [*u8; 3];
+    args[0] = cast(&gpu_pos, *u8);
+    args[1] = cast(&gpu_acc, *u8);
+    args[2] = cast(&count, *u8);
+
+    var best: f64 = 1.0e30;
+    var run: u64 = 0;
+    while run < RUNS {
+        let t0: f64 = time_now_ms();
+        if !gpu_dispatch(g, kernel, count, 128, &args[0]) { return fail(g, "gpu_dispatch"); }
+        if !gpu_wait(g) { return fail(g, "gpu_wait"); }
+        best = min(best, time_now_ms() - t0);
+        run += 1;
+    }
+    if !gpu_download(g, cast(acc, *u8), gpu_acc, bytes) { return fail(g, "gpu_download"); }
+
+    i = 0;
+    while i < CHECKED_BODIES {
+        accel(i, n, pos, ref);
+        i += 1;
+    }
+    var max_err: f32 = 0.0;
+    i = 0;
+    while i < CHECKED_BODIES * 4 {
+        max_err = max(max_err, abs(acc[i] - ref[i]) / (abs(ref[i]) + 1.0));
+        i += 1;
+    }
+    let ok: bool = max_err < 0.0001;
+    printf("%6llu bodies: %8.3f ms (%.1f Gpairs/s), max difference from CPU %.2e %s\n",
+        n, best, cast(n * n, f64) / best * 1.0e-6, cast(max_err, f64), select(ok, "OK", "MISMATCH"));
+
+    gpu_free(g, gpu_pos);
+    gpu_free(g, gpu_acc);
+    free_aligned64(cast(pos, *u8));
+    free_aligned64(cast(acc, *u8));
+    free_aligned64(cast(ref, *u8));
+    return select(ok, cast(0, i32), cast(1, i32));
+}
+
+fn main(argc: i32, argv: **u8) -> i32 {
+    var ptx_path: *const u8 = "examples/gpu_nbody/kernel.ptx";
+    if argc > 1 { ptx_path = argv[1]; }
+
+    var g: Gpu;
+    if !gpu_open(&g, 0) { return fail(&g, "gpu_open"); }
+    printf("%s\n", &g.name[0]);
+    let module: *u8 = gpu_load_ptx_file(&g, ptx_path);
+    if module == null { return fail(&g, "gpu_load_ptx_file"); }
+    let kernel: *u8 = gpu_kernel(&g, module, "nbody");
+    if kernel == null { return fail(&g, "gpu_kernel"); }
+
+    if simulate(&g, kernel, 16384) != 0 { return 1; }
+    if simulate(&g, kernel, 65536) != 0 { return 1; }
+    gpu_close(&g);
+    return 0;
+}

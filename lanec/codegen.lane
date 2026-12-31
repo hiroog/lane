@@ -1271,6 +1271,44 @@ fn emit_float_unary_intr(g: *CodeGen, base_name: *const u8, va: StrView, ty: *Ty
     return res;
 }
 
+// Reads an NVPTX special register such as tid.x.
+fn emit_sreg(g: *CodeGen, sreg: *const u8, dim: i64) -> StrView {
+    var nb: ByteBuf = bytebuf_create(64);
+    bytebuf_append_cstr(&nb, "@llvm.nvvm.read.ptx.sreg."); bytebuf_append_cstr(&nb, sreg);
+    bytebuf_push(&nb, '.'); bytebuf_push(&nb, 'x' + cast(dim, u8));
+    let iname: StrView = sv_copy_bb(g.arena, &nb); bytebuf_destroy(&nb);
+    var decl: ByteBuf = bytebuf_create(80);
+    bytebuf_append_cstr(&decl, "declare i32 "); bb_sv(&decl, iname); bytebuf_append_cstr(&decl, "()");
+    add_intrinsic_sv(g, iname, sv_make(decl.data, decl.len)); bytebuf_destroy(&decl);
+    let res: StrView = fresh_reg(g, "sreg");
+    bytebuf_append_cstr(&g.fn_body, "  "); bb_sv(&g.fn_body, res); bytebuf_append_cstr(&g.fn_body, " = call i32 ");
+    bb_sv(&g.fn_body, iname); bytebuf_append_cstr(&g.fn_body, "()\n");
+    return res;
+}
+
+// GPU work-item index builtins: each takes a literal dimension (0..2) and returns u32.
+fn gen_gpu_index(g: *CodeGen, nm: StrView, args: *ExprList) -> Val {
+    if !sv_starts_with(g.target, "nvptx") { cg_err_sv("GPU target (--target nvptx64-nvidia-cuda) required by", nm); }
+    if args == null || args.next != null || args.expr.kind != ExprKind.IntLit || args.expr.int_val < 0 || args.expr.int_val > 2 {
+        cg_err_sv("literal dimension 0, 1 or 2 required by", nm);
+    }
+    let dim: i64 = args.expr.int_val;
+    if sv_eq_cstr(nm, "gpu_local_id") { return Val { reg: emit_sreg(g, "tid", dim), ty: g.ty_u32 }; }
+    if sv_eq_cstr(nm, "gpu_local_size") { return Val { reg: emit_sreg(g, "ntid", dim), ty: g.ty_u32 }; }
+    if sv_eq_cstr(nm, "gpu_group_id") { return Val { reg: emit_sreg(g, "ctaid", dim), ty: g.ty_u32 }; }
+    if sv_eq_cstr(nm, "gpu_group_count") { return Val { reg: emit_sreg(g, "nctaid", dim), ty: g.ty_u32 }; }
+    let group: StrView = emit_sreg(g, "ctaid", dim);
+    let size: StrView = emit_sreg(g, "ntid", dim);
+    let local: StrView = emit_sreg(g, "tid", dim);
+    let base: StrView = fresh_reg(g, "gbase");
+    bytebuf_append_cstr(&g.fn_body, "  "); bb_sv(&g.fn_body, base); bytebuf_append_cstr(&g.fn_body, " = mul i32 ");
+    bb_sv(&g.fn_body, group); bytebuf_append_cstr(&g.fn_body, ", "); bb_sv(&g.fn_body, size); bytebuf_push(&g.fn_body, '\n');
+    let res: StrView = fresh_reg(g, "gid");
+    bytebuf_append_cstr(&g.fn_body, "  "); bb_sv(&g.fn_body, res); bytebuf_append_cstr(&g.fn_body, " = add i32 ");
+    bb_sv(&g.fn_body, base); bytebuf_append_cstr(&g.fn_body, ", "); bb_sv(&g.fn_body, local); bytebuf_push(&g.fn_body, '\n');
+    return Val { reg: res, ty: g.ty_u32 };
+}
+
 fn gen_call(g: *alias CodeGen, e: *alias Expr, expected: *alias Type) -> Val {
     let nm: StrView = e.text;
 
@@ -1933,6 +1971,12 @@ fn gen_call(g: *alias CodeGen, e: *alias Expr, expected: *alias Type) -> Val {
         return Val { reg: sv_make(null, 0), ty: g.ty_void };
     }
 
+    if sv_eq_cstr(nm, "gpu_global_id") || sv_eq_cstr(nm, "gpu_local_id") || sv_eq_cstr(nm, "gpu_local_size")
+        || sv_eq_cstr(nm, "gpu_group_id") || sv_eq_cstr(nm, "gpu_group_count")
+    {
+        return gen_gpu_index(g, nm, e.args);
+    }
+
     // Local function pointer call
     let lv: *LocalVar = lookup_local(g, nm);
     if lv != null && lv.ty.kind == TypeKind.FnPtr {
@@ -1971,6 +2015,7 @@ fn gen_call(g: *alias CodeGen, e: *alias Expr, expected: *alias Type) -> Val {
     // Direct user / extern function call
     let fd: *FnDef = find_fn(g.prog, nm);
     if fd == null { cg_err_sv("undefined function", nm); }
+    if fd.is_kernel { cg_err_sv("only the host can launch @kernel function", nm); }
 
     var abuf: ByteBuf = bytebuf_create(64);
     var al: *ExprList = e.args;
@@ -2672,6 +2717,11 @@ fn gen_fn(g: *alias CodeGen, fd: *alias FnDef) -> void {
     if fd.is_exported {
         if sv_contains(g.target, "windows") { bytebuf_append_cstr(&g.out_fns, "dllexport "); }
         else { bytebuf_append_cstr(&g.out_fns, "dso_local "); }
+    } else if fd.is_kernel {
+        bytebuf_append_cstr(&g.out_fns, "ptx_kernel ");
+    } else if sv_starts_with(g.target, "nvptx") {
+        // Lets LLVM drop helpers no kernel uses, together with the C functions they call
+        bytebuf_append_cstr(&g.out_fns, "internal ");
     }
     if fd.is_fastcc { bytebuf_append_cstr(&g.out_fns, "fastcc "); }
     bb_llvm_type(&g.out_fns, fd.ret_ty, false);

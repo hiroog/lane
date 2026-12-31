@@ -42,7 +42,7 @@ from .ast_nodes import (
     VarDeclStmt,
     WhileStmt,
 )
-from .checker import CheckedProgram, ConstInfo, FnSig
+from .checker import GPU_INDEX_BUILTINS, CheckedProgram, ConstInfo, FnSig
 from .types import (
     ArrayType,
     BOOL,
@@ -59,6 +59,9 @@ from .types import (
     VecType,
     VoidType,
 )
+
+
+GPU_SREGS = {"gpu_local_id": "tid", "gpu_local_size": "ntid", "gpu_group_id": "ctaid", "gpu_group_count": "nctaid"}
 
 
 @lru_cache(maxsize=1)
@@ -320,6 +323,14 @@ class CodeGen:
     def _declare_intrinsic(self, key: str, decl: str) -> None:
         if key not in self.intrinsics:
             self.intrinsics[key] = decl
+
+    def _gen_sreg(self, sreg: str, axis: str) -> str:
+        """Read an NVPTX special register such as tid.x."""
+        iname = f"@llvm.nvvm.read.ptx.sreg.{sreg}.{axis}"
+        self._declare_intrinsic(iname, f"declare i32 {iname}()")
+        res = self._fresh_reg("sreg")
+        self._emit(f"{res} = call i32 {iname}()")
+        return res
 
     def _format_extern_decl(self, sig: FnSig) -> str:
         params = [self._llvm_param_type(ty) for _, ty in sig.params]
@@ -660,6 +671,11 @@ class CodeGen:
         export_prefix = ""
         if sig.exported:
             export_prefix = "dllexport " if "windows" in self.target_triple.lower() else "dso_local "
+        elif sig.is_kernel:
+            export_prefix = "ptx_kernel "
+        elif self.target_triple.lower().startswith("nvptx"):
+            # Lets LLVM drop helpers no kernel uses, together with the C functions they call
+            export_prefix = "internal "
         header = f"define {export_prefix}{cc_str}{self._llvm_val_type(sig.ret)} @{fn.name}({', '.join(param_strs)}){attr_suffix} {{"
         lines = [header, "entry:"] + self.entry_allocas + self.body_lines + ["}"]
         self.current_fn_sig = None
@@ -1681,6 +1697,20 @@ class CodeGen:
             self._declare_intrinsic(iname, f"declare {t_ir} {iname}({t_ir}, {t_ir}, {t_ir})")
             res = self._fresh_reg(name)
             self._emit(f"{res} = call {t_ir} {iname}({t_ir} {va}, {t_ir} {va}, {t_ir} {vs})")
+            return res
+
+        if name in GPU_INDEX_BUILTINS:
+            assert isinstance(expr.args[0], IntLitExpr)
+            axis = "xyz"[expr.args[0].value]
+            if name != "gpu_global_id":
+                return self._gen_sreg(GPU_SREGS[name], axis)
+            group = self._gen_sreg("ctaid", axis)
+            size = self._gen_sreg("ntid", axis)
+            local = self._gen_sreg("tid", axis)
+            base = self._fresh_reg("gbase")
+            self._emit(f"{base} = mul i32 {group}, {size}")
+            res = self._fresh_reg("gid")
+            self._emit(f"{res} = add i32 {base}, {local}")
             return res
 
         if name == "fence":

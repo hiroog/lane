@@ -465,6 +465,8 @@ def parse_asm_functions(asm_text: str, target_triple: str = "") -> dict[str, dic
         return parse_aarch64_asm_functions(asm_text)
     if tl.startswith("wasm"):
         return parse_wasm_asm_functions(asm_text)
+    if tl.startswith("nvptx"):
+        return {}  # PTX has virtual registers only, so the CPU metrics do not apply
     return parse_x86_asm_functions(asm_text)
 
 
