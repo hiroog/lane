@@ -154,7 +154,7 @@ fn shade_packet16_rt(
         if bounce > 0 {
             var next_t: [f32; 16];
             var next_idx: [i32; 16];
-            trace_closest_packet16(s, ox, oy, oz, dx, dy, dz, bitmask(active), &next_t[0], &next_idx[0]);
+            trace_closest_packet16(s, pc, ox, oy, oz, dx, dy, dz, bitmask(active), &next_t[0], &next_idx[0]);
             cur_t = load_unaligned(f32x16, &next_t[0]);
             cur_idx = load_unaligned(i32x16, &next_idx[0]);
         }
@@ -388,7 +388,7 @@ fn render_rows_cam_4xaa_bgra(
             store_unaligned(&rdy[0], dy16);
             store_unaligned(&rdz[0], dz16);
 
-            let any_hit: bool = trace_primary_packet16(pcache, cam.py, &rdx[0], &rdy[0], &rdz[0], &ht[0], &hidx[0]);
+            let any_hit: bool = trace_primary_packet16(s, pcache, cam.px, cam.py, cam.pz, &rdx[0], &rdy[0], &rdz[0], &ht[0], &hidx[0]);
             if !any_hit {
                 let sky: Rgb16 = sky_color_16(dx16, dy16, dz16);
                 store_unaligned(&cr[0], sky.r);
@@ -504,7 +504,7 @@ fn render_rows_cam_1xaa_bgra(
             store_unaligned(&rdy[0], dy16);
             store_unaligned(&rdz[0], dz16);
 
-            let any_hit: bool = trace_primary_packet16(pcache, cam.py, &rdx[0], &rdy[0], &rdz[0], &ht[0], &hidx[0]);
+            let any_hit: bool = trace_primary_packet16(s, pcache, cam.px, cam.py, cam.pz, &rdx[0], &rdy[0], &rdz[0], &ht[0], &hidx[0]);
             var rr: f32x16 = zero16;
             var gg: f32x16 = zero16;
             var bb: f32x16 = zero16;
