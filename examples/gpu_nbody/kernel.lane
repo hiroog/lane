@@ -1,0 +1,8 @@
+// lane build examples/gpu_nbody/kernel.lane --target nvptx64-nvidia-cuda
+import "accel.lane";
+
+@kernel
+fn nbody(p: *const f32, a: *f32, n: u32) -> void {
+    let i: u32 = gpu_global_id(0);
+    if i < n { accel(cast(i, u64), cast(n, u64), p, a); }
+}

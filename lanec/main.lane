@@ -243,14 +243,14 @@ fn auto_detect_std_dir(arena: *Arena) -> StrView {
     return sv_from_cstr("std");
 }
 
-fn make_default_out_path(arena: *Arena, in_path: *const u8, mode: EmitMode, is_win: bool, is_wasm: bool) -> *u8 {
+fn make_default_out_path(arena: *Arena, in_path: *const u8, mode: EmitMode, is_win: bool, is_wasm: bool, is_gpu: bool) -> *u8 {
     let sv: StrView = sv_from_cstr(in_path);
     var stem_len: u64 = sv.len;
     if sv_ends_with(sv, ".lane") { stem_len -= 5; }
     var bb: ByteBuf = bytebuf_create(stem_len + 16);
     bytebuf_append(&bb, sv.ptr, stem_len);
     if mode == EmitMode.Ir { bytebuf_append_cstr(&bb, ".ll"); }
-    else if mode == EmitMode.Asm { bytebuf_append_cstr(&bb, ".s"); }
+    else if mode == EmitMode.Asm { bytebuf_append_cstr(&bb, select(is_gpu, ".ptx", ".s")); }
     else if mode == EmitMode.Obj {
         if is_win { bytebuf_append_cstr(&bb, ".obj"); } else { bytebuf_append_cstr(&bb, ".o"); }
     } else if mode == EmitMode.Shared {
@@ -355,6 +355,19 @@ fn main(argc: i32, argv: **u8) -> i32 {
         return 1;
     }
 
+    let is_gpu: bool = sv_starts_with(sv_from_cstr(target_str), "nvptx");
+    if is_gpu {
+        if cmd == CmdKind.Run {
+            printf("lanec error: GPU code cannot be run directly; build a .ptx file and load it from a host program (std/gpu.lane)\n");
+            return 1;
+        }
+        if emit_mode == EmitMode.Obj || emit_mode == EmitMode.Shared {
+            printf("lanec error: GPU targets support only PTX (the default) and --emit-ir\n");
+            return 1;
+        }
+        if emit_mode == EmitMode.Exe { emit_mode = EmitMode.Asm; }
+    }
+
     let t0: f64 = time_now_ms();
     var arena: Arena = arena_create(16 * 1024 * 1024);
     var prog: Program;
@@ -398,7 +411,7 @@ fn main(argc: i32, argv: **u8) -> i32 {
         var ir_out: *const u8 = out_path;
         if ir_out == null {
             if cmd == CmdKind.LegacyIr { ir_out = "out.ll"; }
-            else { ir_out = make_default_out_path(&arena, in_path, EmitMode.Ir, is_win, is_wasm); }
+            else { ir_out = make_default_out_path(&arena, in_path, EmitMode.Ir, is_win, is_wasm, is_gpu); }
         }
         if !io_write_file(ir_out, ir.data, ir.len) {
             printf("lanec error: failed to write '%s'\n", ir_out);
@@ -439,7 +452,7 @@ fn main(argc: i32, argv: **u8) -> i32 {
         final_out = tmp_exe.data;
         emit_mode = EmitMode.Exe;
     } else if final_out == null {
-        final_out = make_default_out_path(&arena, in_path, emit_mode, is_win, is_wasm);
+        final_out = make_default_out_path(&arena, in_path, emit_mode, is_win, is_wasm, is_gpu);
     }
 
     let t_be0: f64 = time_now_ms();

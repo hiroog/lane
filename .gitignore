@@ -3,6 +3,7 @@ __pycache__/
 *.o
 *.s
 *.ll
+*.ptx
 *.ppm
 examples/particle_bench/bench
 examples/particle_bench/particles_report.json

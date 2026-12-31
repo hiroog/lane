@@ -22,6 +22,8 @@ KNOWN_CFG_PREDICATES = {
     "arm64",
     "wasm32",
     "wasm64",
+    "gpu",
+    "nvptx",
 }
 
 
@@ -52,6 +54,8 @@ def matches_cfg_predicate(pred: str, target_triple: str, span: Span | None = Non
         return tl.startswith(("x86_64", "amd64"))
     if pred in ("aarch64", "arm64"):
         return tl.startswith(("aarch64", "arm64"))
+    if pred in ("gpu", "nvptx"):
+        return tl.startswith("nvptx")
     if pred == "wasm32":
         return tl.startswith("wasm32")
     if pred == "wasm64":

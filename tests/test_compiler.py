@@ -2552,5 +2552,97 @@ fn fast_dot4(a: *const f32, b: *const f32) -> f32 {
             self.assertIn("fast_dot4", asm_out.read_text(encoding="utf-8"))
 
 
+    GPU_TARGET = "nvptx64-nvidia-cuda"
+    GPU_KERNEL = """
+extern "C" fn host_only(x: f32) -> f32;
+fn unused_helper(x: f32) -> f32 { return host_only(x); }
+fn scale(x: f32) -> f32 { return x * 2.0; }
+
+@cfg(gpu)
+@kernel
+fn double_all(dst: *f32, src: *const f32, n: u32) -> void {
+    let i: u32 = gpu_global_id(0);
+    if i < n { dst[i] = scale(src[i]) + cast(gpu_local_id(1) + gpu_group_id(2), f32); }
+}
+"""
+
+    def test_gpu_kernel_ir_and_errors(self) -> None:
+        _, ir, _ = compile_source(self.GPU_KERNEL, target_triple=self.GPU_TARGET)
+        self.assertIn("define ptx_kernel void @double_all(ptr noalias %arg.dst, ptr noalias readonly %arg.src", ir)
+        self.assertIn("define internal float @scale", ir)
+        for sreg in ("ctaid.x", "ntid.x", "tid.x", "tid.y", "ctaid.z"):
+            self.assertIn(f"declare i32 @llvm.nvvm.read.ptx.sreg.{sreg}()", ir)
+
+        # @cfg(gpu) removes the kernel from a CPU build
+        _, host_ir, _ = compile_source(self.GPU_KERNEL)
+        self.assertNotIn("double_all", host_ir)
+
+        bad_sources = {
+            "must return void": "@kernel fn k() -> i32 { return 0; }",
+            "literal 0, 1 or 2": "@kernel fn k() -> void { let i: u32 = gpu_global_id(3); }",
+            "launched from the host": "@kernel fn a() -> void { } @kernel fn b() -> void { a(); }",
+        }
+        for message, src in bad_sources.items():
+            with self.subTest(message), self.assertRaises(TypeError_) as ctx:
+                compile_source(src, target_triple=self.GPU_TARGET)
+            self.assertIn(message, str(ctx.exception))
+        for src in ("@kernel fn k() -> void { }", "fn f() -> u32 { return gpu_local_id(0); }"):
+            with self.subTest(src), self.assertRaises(TypeError_) as ctx:
+                compile_source(src)
+            self.assertIn("requires a GPU target", str(ctx.exception))
+
+    def test_gpu_both_compilers_build_ptx_and_nbody_matches_cpu(self) -> None:
+        exe_ext = ".exe" if os.name == "nt" else ""
+        example = ROOT / "examples" / "gpu_nbody"
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            lanec = td_path / f"lanec{exe_ext}"
+            p0 = self._run_lane("build", str(ROOT / "lanec" / "main.lane"), "-o", str(lanec))
+            self.assertEqual(p0.returncode, 0, msg=p0.stdout + p0.stderr)
+
+            def run_lanec(*args: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run([str(lanec), *args], capture_output=True, text=True, cwd=str(ROOT))
+
+            src = td_path / "double.lane"
+            src.write_text(self.GPU_KERNEL, encoding="utf-8")
+            for name, run in (("python", self._run_lane), ("lanec", run_lanec)):
+                with self.subTest(compiler=name):
+                    # The default output is <input>.ptx, without helpers that no kernel uses
+                    p = run("build", str(src), "--target", self.GPU_TARGET)
+                    if "No available targets" in p.stdout + p.stderr or "unable to create target" in p.stdout + p.stderr:
+                        self.skipTest("this clang cannot generate PTX")
+                    self.assertEqual(p.returncode, 0, msg=p.stdout + p.stderr)
+                    ptx_path = src.with_suffix(".ptx")
+                    ptx = ptx_path.read_text(encoding="utf-8")
+                    ptx_path.unlink()
+                    self.assertIn(".entry double_all(", ptx)
+                    self.assertNotIn("host_only", ptx)
+
+                    for args in (("run", str(src)), ("build", str(src), "--emit-obj")):
+                        p = run(*args, "--target", self.GPU_TARGET)
+                        self.assertEqual(p.returncode, 1, msg=p.stdout + p.stderr)
+                    p = run("build", str(src), "--target", self.GPU_TARGET, "--emit-ir", "-o", str(td_path / "double.ll"))
+                    self.assertEqual(p.returncode, 0, msg=p.stdout + p.stderr)
+                    self.assertIn("define ptx_kernel void @double_all", (td_path / "double.ll").read_text(encoding="utf-8"))
+
+                    kernel_ptx = td_path / f"nbody_{name}.ptx"
+                    p = run("build", str(example / "kernel.lane"), "--target", self.GPU_TARGET, "-o", str(kernel_ptx))
+                    self.assertEqual(p.returncode, 0, msg=p.stdout + p.stderr)
+                    host = td_path / f"nbody_{name}{exe_ext}"
+                    p = run("build", str(example / "main.lane"), "-o", str(host))
+                    self.assertEqual(p.returncode, 0, msg=p.stdout + p.stderr)
+                    p = subprocess.run([str(host), str(kernel_ptx)], capture_output=True, text=True)
+                    if "gpu_open failed" in p.stdout:
+                        continue  # no NVIDIA GPU on this machine
+                    self.assertEqual(p.returncode, 0, msg=p.stdout + p.stderr)
+                    self.assertEqual(p.stdout.count(" OK"), 2, msg=p.stdout)
+
+            for src_text in ("@kernel fn k() -> void { }", "fn f() -> u32 { return gpu_local_id(0); }"):
+                src.write_text(src_text, encoding="utf-8")
+                p = run_lanec("check", str(src))
+                self.assertEqual(p.returncode, 1, msg=p.stdout)
+                self.assertIn("GPU target", p.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

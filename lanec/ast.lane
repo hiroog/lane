@@ -234,6 +234,7 @@ struct FnDef {
     is_hot: bool,
     is_cold: bool,
     is_exported: bool,
+    is_kernel: bool,
     next: *FnDef,
 }
 

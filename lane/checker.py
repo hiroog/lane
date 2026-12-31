@@ -81,6 +81,10 @@ class TypeError_(Exception):
         self.span = span
 
 
+# Work-item indices of a GPU kernel; each takes a literal dimension (0..2) and returns u32
+GPU_INDEX_BUILTINS = ("gpu_global_id", "gpu_local_id", "gpu_local_size", "gpu_group_id", "gpu_group_count")
+
+
 @dataclass(frozen=True)
 class FnSig:
     name: str
@@ -94,6 +98,7 @@ class FnSig:
     fastmath: bool = False
     fastmath_approx: bool = False
     exported: bool = False
+    is_kernel: bool = False
 
 
 @dataclass(frozen=True)
@@ -126,8 +131,9 @@ class CheckedProgram:
 
 
 class Checker:
-    def __init__(self, program: Program) -> None:
+    def __init__(self, program: Program, target_triple: str = "") -> None:
         self.program = program
+        self.is_gpu_target = target_triple.lower().startswith("nvptx")
         self.structs: dict[str, StructType] = {}
         self.unions: dict[str, UnionType] = {}
         self.enums: dict[str, EnumType] = {}
@@ -473,6 +479,7 @@ class Checker:
             fastmath = False
             fastmath_approx = False
             exported = False
+            is_kernel = False
             for attr in fn.attrs:
                 if attr.name == "inline":
                     if attr.arg not in ("always", "never"):
@@ -498,12 +505,23 @@ class Checker:
                     if attr.arg is not None:
                         raise TypeError_("@export takes no arguments", attr.span)
                     exported = True
+                elif attr.name == "kernel":
+                    if attr.arg is not None:
+                        raise TypeError_("@kernel takes no arguments", attr.span)
+                    if not self.is_gpu_target:
+                        raise TypeError_("@kernel requires a GPU target (--target nvptx64-nvidia-cuda)", attr.span)
+                    is_kernel = True
                 elif attr.name == "cfg":
                     pass
                 else:
                     raise TypeError_(f"unknown function attribute @{attr.name}", attr.span)
             params = tuple((p.name, self._resolve_type(p.type_node)) for p in fn.params)
             ret = self._resolve_type(fn.ret_type)
+            if is_kernel:
+                if not isinstance(ret, VoidType):
+                    raise TypeError_(f"@kernel function '{fn.name}' must return void", fn.span)
+                if cc != "c" or inline_mode == "always":
+                    raise TypeError_(f"@kernel function '{fn.name}' cannot use @cc(fast) or @inline(always)", fn.span)
             self.fn_sigs[fn.name] = FnSig(
                 name=fn.name,
                 params=params,
@@ -515,6 +533,7 @@ class Checker:
                 fastmath=fastmath,
                 fastmath_approx=fastmath_approx,
                 exported=exported,
+                is_kernel=is_kernel,
             )
 
     def _push_scope(self) -> None:
@@ -1489,6 +1508,13 @@ class Checker:
                 raise TypeError_("unreachable takes no arguments", expr.span)
             return VOID
 
+        if name in GPU_INDEX_BUILTINS:
+            if not self.is_gpu_target:
+                raise TypeError_(f"{name} requires a GPU target (--target nvptx64-nvidia-cuda)", expr.span)
+            if len(expr.args) != 1 or not isinstance(expr.args[0], IntLitExpr) or not 0 <= expr.args[0].value <= 2:
+                raise TypeError_(f"{name} expects (dimension: literal 0, 1 or 2)", expr.span)
+            return U32
+
         # --- Local function pointer variable call ---
         for scope in reversed(self.scopes):
             if name in scope:
@@ -1515,6 +1541,8 @@ class Checker:
         sig = self.fn_sigs.get(name)
         if sig is None:
             raise TypeError_(f"undefined function '{name}'", expr.span)
+        if sig.is_kernel:
+            raise TypeError_(f"@kernel function '{name}' can only be launched from the host", expr.span)
         if sig.is_variadic:
             if len(expr.args) < len(sig.params):
                 raise TypeError_(

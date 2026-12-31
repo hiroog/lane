@@ -179,3 +179,4 @@ fn integrate_x(
 - [x] **v0.8**: 文字リテラル・型付きゼロコスト `enum`・`@cfg(...)` ターゲット分岐・`import "std/..."` & クロスプラットフォーム標準モジュール 5 本 (`mem`, `io`, `time`, `rand`, `thread`)
 - [x] **v0.9 / v0.9.1**: `f16`/`f16x32` (AVX-512 FP16)・`bf16`/`bf16x32`/`dot_bf16` (Zen 5 `vdpbf16ps` / ARM64 `bfdot`)・`gather`/`scatter` (`vgatherdps`/`vscatterdps`)・ビット操作 5 種・`@export` & `--emit-shared` (DLL/SO)
 - [x] **v1.0（セルフホスト達成！）**: `lanec/`（100% Pure-Lane 製ネイティブコンパイラ）が自分自身全 8 ファイルを **4.72 ms**（Python 版比 **18.8倍**）でコンパイルし、Stage 1 → Stage 2 → Stage 3 の **SHA-256 ビット完全一致不動点ブートストラップ** を Windows / Linux 両方で達成！
+- [x] **NVIDIA GPU 対応（最小版）**: `@kernel`・`gpu_global_id` などの組み込み・PTX 出力（Python 版 / `lanec` 両方）・`std/gpu.lane`（CUDA ドライバを実行時に読み込み）。次の候補はグループ内の共有メモリとバリア

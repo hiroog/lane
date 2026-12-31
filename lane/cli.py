@@ -40,7 +40,7 @@ def compile_source(
     t0 = time.perf_counter()
     prog = filter_program_cfg(parse_source(source, filename=source_path), eff_target)
     t1 = time.perf_counter()
-    checked = Checker(prog).check()
+    checked = Checker(prog, eff_target).check()
     t2 = time.perf_counter()
     ir = CodeGen(
         checked,
@@ -76,7 +76,7 @@ def compile_file(
         search_dirs=search_dirs,
     )
     t1 = time.perf_counter()
-    checked = Checker(prog).check()
+    checked = Checker(prog, eff_target).check()
     t2 = time.perf_counter()
     ir = CodeGen(
         checked,
@@ -92,6 +92,21 @@ def compile_file(
         "codegen_ms": round((t3 - t2) * 1000, 3),
     }
     return checked, ir, timings
+
+
+def is_gpu_target(target_triple: str | None) -> bool:
+    return target_triple is not None and target_triple.lower().startswith("nvptx")
+
+
+def reject_unsupported_gpu_options(args: argparse.Namespace) -> None:
+    if not is_gpu_target(args.target):
+        return
+    if args.check_alias:
+        raise CompileError("--check-alias is not supported for GPU targets")
+    if args.command == "run":
+        raise CompileError("GPU code cannot be run directly; build a .ptx file and load it from a host program (std/gpu.lane)")
+    if args.command == "build" and (args.emit_obj or args.emit_shared):
+        raise CompileError("GPU targets support only PTX (the default) and --emit-ir")
 
 
 @lru_cache(maxsize=1)
@@ -262,8 +277,9 @@ def cmd_build(args: argparse.Namespace, sources: dict[str, str]) -> int:
     want_report = args.report == "json" or args.report_file is not None
     march = None if (args.target and args.march == "native") else args.march
 
-    if args.emit_asm:
-        out_path = Path(args.output) if args.output else src_path.with_suffix(".s")
+    gpu = is_gpu_target(args.target)
+    if args.emit_asm or gpu:
+        out_path = Path(args.output) if args.output else src_path.with_suffix(".ptx" if gpu else ".s")
         timings["backend_ms"] = invoke_clang(
             ir, out_path, mode="asm", opt=args.opt, march=march, target_triple=args.target
         )
@@ -401,6 +417,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     sources: dict[str, str] = {}
     try:
+        reject_unsupported_gpu_options(args)
         return args.func(args, sources)
     except (LexError, ParseError, ImportError_, TypeError_, CompileError) as e:
         if getattr(args, "error_format", "text") == "json":

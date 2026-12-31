@@ -1,0 +1,203 @@
+// Lane Standard Library: std/gpu.lane — Run @kernel Functions on NVIDIA GPUs (Windows / Linux)
+// Loads the CUDA driver at run time: no CUDA SDK is needed, and gpu_open just fails on a PC without an NVIDIA GPU.
+// Build the kernels first: lane build kernels.lane --target nvptx64-nvidia-cuda   (-> kernels.ptx)
+//
+// Functions return false / 0 / null on failure; gpu_error_name(g) then tells why.
+// Use a Gpu only from the thread that opened it.
+import "std/mem.lane";
+import "std/io.lane";
+
+const GPU_ERR_NO_DRIVER: i32 = -1;
+const GPU_ERR_FILE: i32 = -2;
+
+struct Gpu {
+    lib: *u8,
+    ctx: *u8,
+    err: i32,            // last CUDA error code, or GPU_ERR_*
+    name: [u8; 128],     // device name
+    log: [u8; 4096],     // compiler messages from the last failed gpu_load_ptx
+    mem_alloc: fn(*u64, u64) -> i32,
+    mem_free: fn(u64) -> i32,
+    copy_to_gpu: fn(u64, *const u8, u64) -> i32,
+    copy_to_host: fn(*u8, u64, u64) -> i32,
+    module_load: fn(**u8, *const u8, u32, *i32, **u8) -> i32,
+    module_unload: fn(*u8) -> i32,
+    module_get_fn: fn(**u8, *u8, *const u8) -> i32,
+    launch: fn(*u8, u32, u32, u32, u32, u32, u32, u32, *u8, **u8, **u8) -> i32,
+    synchronize: fn() -> i32,
+    ctx_destroy: fn(*u8) -> i32,
+    error_name: fn(i32, **u8) -> i32,
+}
+
+@cfg(windows)
+extern "C" fn LoadLibraryA(name: *const u8) -> *u8;
+@cfg(windows)
+extern "C" fn GetProcAddress(lib: *u8, name: *const u8) -> *u8;
+
+@cfg(windows)
+fn std_gpu_open_driver() -> *u8 { return LoadLibraryA("nvcuda.dll"); }
+@cfg(windows)
+fn std_gpu_symbol(lib: *u8, name: *const u8) -> *u8 { return GetProcAddress(lib, name); }
+
+@cfg(posix)
+extern "C" fn dlopen(path: *const u8, flags: i32) -> *u8;
+@cfg(posix)
+extern "C" fn dlsym(lib: *u8, name: *const u8) -> *u8;
+
+@cfg(posix)
+fn std_gpu_open_driver() -> *u8 { return dlopen("libcuda.so.1", 2); } // RTLD_NOW
+@cfg(posix)
+fn std_gpu_symbol(lib: *u8, name: *const u8) -> *u8 { return dlsym(lib, name); }
+
+fn std_gpu_ok(g: *Gpu, code: i32) -> bool {
+    g.err = code;
+    return code == 0;
+}
+
+fn gpu_open(g: *Gpu, device_index: i32) -> bool {
+    mem_zero(cast(g, *u8), sizeof(Gpu));
+    g.err = GPU_ERR_NO_DRIVER;
+    let lib: *u8 = std_gpu_open_driver();
+    if lib == null { return false; }
+    g.lib = lib;
+
+    // Load every symbol before the first call, so an old driver fails here and not in the middle of the work
+    let names: [*const u8; 15] = [
+        "cuInit", "cuDeviceGet", "cuDeviceGetName", "cuCtxCreate_v2",
+        "cuMemAlloc_v2", "cuMemFree_v2", "cuMemcpyHtoD_v2", "cuMemcpyDtoH_v2",
+        "cuModuleLoadDataEx", "cuModuleUnload", "cuModuleGetFunction", "cuLaunchKernel",
+        "cuCtxSynchronize", "cuCtxDestroy_v2", "cuGetErrorName",
+    ];
+    var syms: [*u8; 15];
+    var i: u64 = 0;
+    while i < 15 {
+        syms[i] = std_gpu_symbol(lib, names[i]);
+        if syms[i] == null { return false; }
+        i += 1;
+    }
+    g.mem_alloc = bitcast(syms[4], fn(*u64, u64) -> i32);
+    g.mem_free = bitcast(syms[5], fn(u64) -> i32);
+    g.copy_to_gpu = bitcast(syms[6], fn(u64, *const u8, u64) -> i32);
+    g.copy_to_host = bitcast(syms[7], fn(*u8, u64, u64) -> i32);
+    g.module_load = bitcast(syms[8], fn(**u8, *const u8, u32, *i32, **u8) -> i32);
+    g.module_unload = bitcast(syms[9], fn(*u8) -> i32);
+    g.module_get_fn = bitcast(syms[10], fn(**u8, *u8, *const u8) -> i32);
+    g.launch = bitcast(syms[11], fn(*u8, u32, u32, u32, u32, u32, u32, u32, *u8, **u8, **u8) -> i32);
+    g.synchronize = bitcast(syms[12], fn() -> i32);
+    g.ctx_destroy = bitcast(syms[13], fn(*u8) -> i32);
+    g.error_name = bitcast(syms[14], fn(i32, **u8) -> i32);
+
+    let cu_init: fn(u32) -> i32 = bitcast(syms[0], fn(u32) -> i32);
+    let cu_device_get: fn(*i32, i32) -> i32 = bitcast(syms[1], fn(*i32, i32) -> i32);
+    let cu_device_name: fn(*u8, i32, i32) -> i32 = bitcast(syms[2], fn(*u8, i32, i32) -> i32);
+    let cu_ctx_create: fn(**u8, u32, i32) -> i32 = bitcast(syms[3], fn(**u8, u32, i32) -> i32);
+    var dev: i32 = 0;
+    var ctx: *u8 = null;
+    if !std_gpu_ok(g, cu_init(0)) { return false; }
+    if !std_gpu_ok(g, cu_device_get(&dev, device_index)) { return false; }
+    if !std_gpu_ok(g, cu_device_name(&g.name[0], 128, dev)) { return false; }
+    if !std_gpu_ok(g, cu_ctx_create(&ctx, 0, dev)) { return false; }
+    g.ctx = ctx;
+    return true;
+}
+
+// Frees everything that still belongs to this Gpu: memory, modules and kernels.
+fn gpu_close(g: *Gpu) -> void {
+    if g.ctx == null { return; }
+    let f: fn(*u8) -> i32 = g.ctx_destroy;
+    f(g.ctx);
+    g.ctx = null;
+}
+
+fn gpu_error_name(g: *Gpu) -> *const u8 {
+    if g.err == GPU_ERR_NO_DRIVER { return "no usable NVIDIA driver"; }
+    if g.err == GPU_ERR_FILE { return "cannot read file"; }
+    let f: fn(i32, **u8) -> i32 = g.error_name;
+    var s: *u8 = null;
+    if f(g.err, &s) != 0 || s == null { return "unknown error"; }
+    return s;
+}
+
+// GPU memory is addressed by a u64 that the host cannot dereference; 0 means failure.
+fn gpu_alloc(g: *Gpu, bytes: u64) -> u64 {
+    let f: fn(*u64, u64) -> i32 = g.mem_alloc;
+    var p: u64 = 0;
+    if !std_gpu_ok(g, f(&p, bytes)) { return 0; }
+    return p;
+}
+
+fn gpu_free(g: *Gpu, mem: u64) -> bool {
+    let f: fn(u64) -> i32 = g.mem_free;
+    return std_gpu_ok(g, f(mem));
+}
+
+fn gpu_upload(g: *Gpu, dst: u64, src: *const u8, bytes: u64) -> bool {
+    let f: fn(u64, *const u8, u64) -> i32 = g.copy_to_gpu;
+    return std_gpu_ok(g, f(dst, src, bytes));
+}
+
+// Waits for the kernels launched before it, so gpu_wait is not needed first.
+fn gpu_download(g: *Gpu, dst: *u8, src: u64, bytes: u64) -> bool {
+    let f: fn(*u8, u64, u64) -> i32 = g.copy_to_host;
+    return std_gpu_ok(g, f(dst, src, bytes));
+}
+
+// Compiles null-terminated PTX text for this GPU and returns a module. On failure g.log has the messages.
+fn gpu_load_ptx(g: *Gpu, ptx: *const u8) -> *u8 {
+    let f: fn(**u8, *const u8, u32, *i32, **u8) -> i32 = g.module_load;
+    var opts: [i32; 2] = [5, 6]; // CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES
+    var vals: [*u8; 2];
+    vals[0] = &g.log[0];
+    vals[1] = cast(cast(4096, uptr), *u8);
+    g.log[0] = '\0';
+    var m: *u8 = null;
+    if !std_gpu_ok(g, f(&m, ptx, 2, &opts[0], &vals[0])) { return null; }
+    return m;
+}
+
+fn gpu_load_ptx_file(g: *Gpu, path: *const u8) -> *u8 {
+    var len: u64 = 0;
+    let text: *u8 = io_read_file(path, &len);
+    if text == null {
+        g.err = GPU_ERR_FILE;
+        return null;
+    }
+    let m: *u8 = gpu_load_ptx(g, text);
+    free_bytes(text);
+    return m;
+}
+
+fn gpu_unload(g: *Gpu, module: *u8) -> bool {
+    let f: fn(*u8) -> i32 = g.module_unload;
+    return std_gpu_ok(g, f(module));
+}
+
+fn gpu_kernel(g: *Gpu, module: *u8, name: *const u8) -> *u8 {
+    let f: fn(**u8, *u8, *const u8) -> i32 = g.module_get_fn;
+    var k: *u8 = null;
+    if !std_gpu_ok(g, f(&k, module, name)) { return null; }
+    return k;
+}
+
+// Starts groups * local work-items and returns without waiting. args[i] points to the value of parameter i;
+// each value must have exactly the parameter's type (u64 for pointers), because the driver cannot check it.
+fn gpu_dispatch3(
+    g: *Gpu, kernel: *u8,
+    groups_x: u32, groups_y: u32, groups_z: u32,
+    local_x: u32, local_y: u32, local_z: u32,
+    args: **u8,
+) -> bool {
+    let f: fn(*u8, u32, u32, u32, u32, u32, u32, u32, *u8, **u8, **u8) -> i32 = g.launch;
+    return std_gpu_ok(g, f(kernel, groups_x, groups_y, groups_z, local_x, local_y, local_z, 0, null, args, null));
+}
+
+// Runs at least `count` work-items (rounded up to whole groups), so kernels must check gpu_global_id(0) < count.
+fn gpu_dispatch(g: *Gpu, kernel: *u8, count: u32, local: u32, args: **u8) -> bool {
+    let groups: u32 = count / local + select(count % local != 0, cast(1, u32), cast(0, u32));
+    return gpu_dispatch3(g, kernel, groups, 1, 1, local, 1, 1, args);
+}
+
+fn gpu_wait(g: *Gpu) -> bool {
+    let f: fn() -> i32 = g.synchronize;
+    return std_gpu_ok(g, f());
+}

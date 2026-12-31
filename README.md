@@ -133,8 +133,10 @@ bin\lane.cmd build lanec\main.lane -o lanec.exe                                #
 .\lanec.exe run examples\qwen3\main.lane --march znver5 -- --max-tokens 160     # 同 BF16 モード（40.6 tok/s・5 ms 起動!）
 .\lanec.exe run examples\bf16_gemm\main.lane --march znver5                    # Python ゼロで AVX-512 BF16 GEMM ビルド＆実行（4.94 TFLOP/s・C比 26.6x!）
 .\lanec.exe run examples\galaxy_sim\realtime_win.lane -l user32 -l gdi32 -- --bench   # Python ゼロで3D銀河衝突デモをビルド＆実行（364 FPS / 2.34 TFLOPS!）
+bin\lane.cmd build examples\gpu_nbody\kernel.lane --target nvptx64-nvidia-cuda  # GPU 用の kernel.ptx を作成（CUDA SDK 不要）
+bin\lane.cmd run examples\gpu_nbody\main.lane                                 # NVIDIA GPU で N 体計算（65,536 体・175 Gpairs/s）
 python tools\lane_eval.py examples\bvh_raytracer\realtime_win.lane -l user32 -l gdi32 --top 8 --max-spills bvh16_trace_shadow=0 -- --bench
-python -m unittest discover -s tests -v                                         # 全 42 テスト PASS（v1.2 スタンドアロン lanec・v1.1 フル機能 lanec2・v1.0 Stage1->2->3 不動点・v0.9 f16/bf16/gather/DLL・v0.8 std/enum・v0.7 診断/alias v2 含む）
+python -m unittest discover -s tests -v                                         # 全 44 テスト PASS（v1.2 スタンドアロン lanec・v1.1 フル機能 lanec2・v1.0 Stage1->2->3 不動点・v0.9 f16/bf16/gather/DLL・v0.8 std/enum・v0.7 診断/alias v2 含む）
 ```
 
 ```bash
@@ -185,7 +187,7 @@ fn integrate_x(px: *f32, vx: *const f32, count: u64, dt: f32) -> void {
 - [docs/LANGUAGE.md](docs/LANGUAGE.md) — **Lane v0.9 言語リファレンス**（`f16`/`f16x32`・`bf16`/`bf16x32`/`dot_bf16`・`gather`/`scatter`・`clz`/`bswap`/`bitreverse`/`rotl`/`rotr`・`@export`/`--emit-shared`・`enum`・文字リテラル・`@cfg`・`std/`・`const`・`union`・`rsqrt_approx`・`compress_store`・`@fastmath`・Atomic/Fence・リッチ診断・`--check-alias` v2・ループ単位 JSON レポート仕様）
 - `lane/` — リファレンスコンパイラ本体（Python フロントエンド → LLVM IR → `clang` ネイティブ化・x86_64 / ARM64 / Wasm 対応）
 - `lanec/` — **100% Pure-Lane 製 完全スタンドアロン・セルフホスト・コンパイラ（v1.2・Python 不要）**（`tokens.lane` / `ast.lane` / `parser.lane` / `codegen.lane` / `driver.lane` / `main.lane`、内蔵 `clang` ドライバ＋MSVC/Windows SDK 自動検出により `lanec build` / `lanec run` / `lanec check` / `--emit-shared` を単体バイナリ1本で完結。Stage 2 == Stage 3 SHA-256 ビット完全一致、全4大 AVX-512 デモを **2.3〜5.6 ms** で自己ビルド）
-- `std/` — クロスプラットフォーム最小標準モジュール（`mem` [Arena/ByteBuf/Aligned64]・`io`・`time`・`rand`・`thread` [Win32/POSIX 永続マルチコア ThreadPool]）
+- `std/` — クロスプラットフォーム最小標準モジュール（`mem` [Arena/ByteBuf/Aligned64]・`io`・`time`・`rand`・`thread` [Win32/POSIX 永続マルチコア ThreadPool]・`gpu` [NVIDIA GPU、Windows/Linux]）
 - `bin/lane` — CLI エントリポイント
 - `tools/lane_eval.py` — AI 最適化ループ用のクロスプラットフォーム評価ハーネス（Windows/POSIX対応・Pure-Lane & Cハーネス両対応・ベースライン差分比較・PPM/スピル回帰ガード・アセンブリ表示・JSONL実験ログ）
 - `examples/` — デモおよび C (`clang -O3`) 比較ベンチマーク集
@@ -196,6 +198,7 @@ fn integrate_x(px: *f32, vx: *const f32, count: u64, dt: f32) -> void {
   - `examples/galaxy_sim/` — **100% Lane 3D 銀河衝突 N-Body シミュレーション**（16,384〜32,768星・厳密 $O(N^2)$ 重力 **113 Gpairs/s / 354 FPS**・HDR グロー＋ACES トーンマップ・右ドラッグでブラックホール操作）
   - `examples/bvh_raytracer/` — **100% Lane 4,096球 BVH16 + クリスタルガラス屈折リアルタイム 3D レイトレーサー**（16-wide AVX-512 パケット BVH16 動的再構築 0.167 ms、1280×720 6反射 **226.2 FPS** / 4xAA **58.9 FPS**）
   - `examples/raytracer/` — **100% Lane マルチファイル 3D レイトレーサー**（1280×720 4xAA、16T Win 3.74 ms / 267 FPS、リアルタイム版は 4xAA で 230〜260 FPS、1xAA で 680〜820 FPS）
+  - `examples/gpu_nbody/` — **100% Lane GPU N 体計算**（NVIDIA GPU、CUDA SDK 不要。RTX 5060 Ti で 65,536 体の全ペア重力 **24.5 ms / 175 Gpairs/s**、CPU で実行した同じ関数と結果が一致）
   - `examples/particle_bench/` — 3D SoA パーティクル積分
   - `examples/collision_bench/` — 3D 地面バウンド＋球体衝突物理
   - `examples/ray_bench/` — レイ vs 球体群 交差判定（10.5x）

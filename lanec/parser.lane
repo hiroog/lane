@@ -72,6 +72,7 @@ fn cfg_matches(pred: StrView, target: StrView) -> bool {
     if sv_eq_cstr(pred, "posix") {
         return sv_contains(target, "linux") || sv_contains(target, "darwin") || sv_contains(target, "apple") || sv_contains(target, "freebsd");
     }
+    if sv_eq_cstr(pred, "gpu") || sv_eq_cstr(pred, "nvptx") { return sv_starts_with(target, "nvptx"); }
     if sv_eq_cstr(pred, "wasm") { return sv_starts_with(target, "wasm"); }
     if sv_eq_cstr(pred, "x86_64") { return sv_starts_with(target, "x86_64") || sv_starts_with(target, "amd64"); }
     if sv_eq_cstr(pred, "aarch64") || sv_eq_cstr(pred, "arm64") {
@@ -90,6 +91,7 @@ struct ParsedAttrs {
     is_hot: bool,
     is_cold: bool,
     is_exported: bool,
+    is_kernel: bool,
 }
 
 fn parse_attrs(p: *Parser) -> ParsedAttrs {
@@ -103,6 +105,7 @@ fn parse_attrs(p: *Parser) -> ParsedAttrs {
         is_hot: false,
         is_cold: false,
         is_exported: false,
+        is_kernel: false,
     };
     while p_cur(p).kind == TokKind.At {
         p_adv(p);
@@ -132,6 +135,9 @@ fn parse_attrs(p: *Parser) -> ParsedAttrs {
             if sv_eq_cstr(arg_sv, "fast") { a.is_fastcc = true; }
         } else if sv_eq_cstr(name.text, "export") {
             a.is_exported = true;
+        } else if sv_eq_cstr(name.text, "kernel") {
+            if has_arg { p_err(p, "@kernel takes no arguments"); }
+            a.is_kernel = true;
         }
     }
     return a;
@@ -830,6 +836,11 @@ fn parse_module(p: *Parser, prog: *Program) -> void {
             let rty: *Type = parse_type(p);
             let body: *Stmt = parse_block(p);
             if attrs.cfg_ok {
+                if attrs.is_kernel {
+                    if !sv_starts_with(p.target, "nvptx") { p_err(p, "@kernel requires a GPU target (--target nvptx64-nvidia-cuda)"); }
+                    if rty.kind != TypeKind.Void { p_err(p, "@kernel function must return void"); }
+                    if attrs.is_fastcc || attrs.is_inline_always { p_err(p, "@kernel function cannot use @cc(fast) or @inline(always)"); }
+                }
                 let fd: *FnDef = cast(arena_alloc(p.arena, sizeof(FnDef), alignof(FnDef)), *FnDef);
                 mem_zero(cast(fd, *u8), sizeof(FnDef));
                 fd.name = nm.text; fd.params = pms; fd.param_count = pcnt;
@@ -842,6 +853,7 @@ fn parse_module(p: *Parser, prog: *Program) -> void {
                 fd.is_hot = attrs.is_hot;
                 fd.is_cold = attrs.is_cold;
                 fd.is_exported = attrs.is_exported;
+                fd.is_kernel = attrs.is_kernel;
                 if prog.fns == null { prog.fns = fd; }
                 else {
                     var cur: *FnDef = prog.fns;
