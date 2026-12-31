@@ -1800,7 +1800,7 @@ class CodeGen:
             vb = self._gen_expr(expr.args[1])
             idxs = [a.value for a in expr.args[2:]]  # type: ignore[union-attr]
             mask_str = ", ".join(f"i32 {idx}" for idx in idxs)
-            v_ir = res_ty.llvm_ir()
+            v_ir = self.checked.expr_types[id(expr.args[0])].llvm_ir()
             res = self._fresh_reg("shuf")
             self._emit(f"{res} = shufflevector {v_ir} {va}, {v_ir} {vb}, <{res_ty.lanes} x i32> <{mask_str}>")
             return res
