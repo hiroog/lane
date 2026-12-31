@@ -53,7 +53,7 @@
 | **レイ vs 球体群 交差判定（4,096球×2,048レイ, 1T）** | 5.54 ms (tuned 5.41 ms) | **0.286 ms** (29.37 G/s) | **19.41x** (tuned 比 **18.95x**) | 32レイ×16球パケット + `%k` `kortestw`（Zen 5 FMAルーフライン9割超） |
 | **100% Lane 3Dレイトレーサー（1280×720 4xAA 4反射, 1T）** | 538.68 ms (1.86 FPS) | **57.57 ms** (17.37 FPS) | **9.36x** | 16-Ray Wavefront 512-bit シェーディング＋`sqrt`レスシャドウ（1Tで16T C超え） |
 | **100% Lane 3Dレイトレーサー（同上, 16T 並列, WSL2）** | 76.30 ms (13.11 FPS) | **8.19 ms** (122.07 FPS) | **9.32x** (1T C 比 **65.8x**) | `atomic_add` ロックフリー動的ワークスティーリング（1T/16T ビット完全一致） |
-| **100% Lane 3Dレイトレーサー（同上, 16T, ネイティブ Windows）** | — | **7.61 ms** (131.34 FPS) | 1T: **51.72 ms** (19.33 FPS) | LLVM 23 + `@fastmath` + Win32 `CreateThread`（WSL2 と共通コア・`vcvarsall` 不要で自動リンク） |
+| **100% Lane 3Dレイトレーサー（同上, 16T, ネイティブ Windows）** | — | **3.74 ms** (267.4 FPS) | 1T: **34.76 ms** (28.8 FPS) | 光線を囲む円すいで候補の球だけを選んで判定 + LLVM 23 + `@fastmath` + Win32 `CreateThread`（WSL2 と共通コア・`vcvarsall` 不要で自動リンク） |
 | **100% Lane 4,096球 BVH16 + ガラス屈折（1280×720 6反射, 16T Win）** | — | **4.42 ms** (**226.2 FPS**, 1xAA) | 4xAA: **16.99 ms** (**58.9 FPS**) | 4×4 16レイパケット BVH16＋コーンカリング＋並列シャドウ＆仮想カメラ床反射＋解析ガラス屈折（動的再構築 **0.167 ms**） |
 | **100% Lane 3D N-Body 銀河衝突（16,384星・厳密 $O(N^2)$・16T Win）** | — | **2.82 ms** (**354.4 FPS**) | 物理 **2.37 ms** (**113.1 Gpairs/s**) | v0.6 `rsqrt_approx`（1命令 `vrsqrt14ps`）+ `32×2` AVX-512（換算 **2.26 TFLOP/s**）＋16T HDR Bloom & ACES |
 | **100% Lane リアルタイム・パストレーサー（1280×720 7反射 GI, 16T Win）** | — | **7.63 ms** (**131.0 FPS**, 1spp+Denoise) | 128 spp 収束 **0.67 秒** | 16 パス同時追跡（終わったレーンに次の光線を即補充）＋NEE 面光源サンプリング＋16-wide G-Buffer エッジ保持 À-Trous デノイザ（帯単位で 3 パス連続処理・**2.15 ms**）（**168.2M パス/秒**） |
@@ -72,12 +72,13 @@
 | **BVH16 レイトレーシング**（4,096球・反射屈折・1xAA）※ | **204.9 FPS** | 226.2 FPS |
 | **粒子流体シミュレーション**（20,480粒子・メタボール液体）※ | **590.1 FPS** | 1,454.8 FPS |
 | **3D N-Body 銀河衝突**（16,384星・厳密 $O(N^2)$） | **169.8 FPS** | 354.4 FPS |
-| **3D レイトレーシング**（64球・4xAA・4反射） | **74.6 FPS** | 131.3 FPS |
+| **3D レイトレーシング**（64球・4xAA・4反射）※ | **192.7 FPS** | 267.4 FPS |
 
-※ パストレーシング、BVH16、粒子流体は高速化後の値です（`--bench` 計測の中央値）。パストレーシングと粒子流体は同一ソースのまま、起動時に CPU を調べて AVX-512 では 16 並列、AVX2 では 8 並列に切り替えます。
+※ パストレーシング、BVH16、粒子流体、3D レイトレーシングは高速化後の値です（`--bench` 計測の中央値）。パストレーシングと粒子流体は同一ソースのまま、起動時に CPU を調べて AVX-512 では 16 並列、AVX2 では 8 並列に切り替えます。
 
 - **パストレーシング**: 高速化前は 3950X で 55.3 FPS、9700X で 53.6 FPS。Core i7-13700（AVX2・24T）では約 100 FPS です。
 - **BVH16 レイトレーシング**: 高速化前は 3950X で 142.6 FPS、9700X で 153.3 FPS。Core i7-13700 では約 190 FPS です。
+- **3D レイトレーシング**: 高速化前は 3950X で 74.9 FPS、9700X で 132.6 FPS。Core i7-13700 では約 172 FPS です。
 - **粒子流体**: 高速化前は 3950X で 184.8 FPS、9700X で 270.3 FPS。Core i7-13700 では約 960〜1,090 FPS です。
 
 ### 100% Lane v0.6 製 リアルタイム粒子流体シミュレータ（20,480〜32,768粒子・表面張力・染料混合・1,450 FPS）
@@ -120,8 +121,8 @@ Linux / WSL2 / macOS に加え、**ネイティブ Windows（`bin\lane.cmd` / `p
 ```powershell
 # ネイティブ Windows（通常の PowerShell からそのまま実行可能・vcvarsall 不要）
 bin\lane.cmd run examples\vm_demo\main.lane
-bin\lane.cmd run examples\raytracer\main_win.lane                           # 100% Lane 3D レイトレーサー（Win32 並列・130 FPS）
-bin\lane.cmd run examples\raytracer\realtime_win.lane -l user32 -l gdi32        # 100% Lane リアルタイム 3D ウィンドウ（64球・133〜480 FPS）
+bin\lane.cmd run examples\raytracer\main_win.lane                           # 100% Lane 3D レイトレーサー（Win32 並列・267 FPS）
+bin\lane.cmd run examples\raytracer\realtime_win.lane -l user32 -l gdi32        # 100% Lane リアルタイム 3D ウィンドウ（64球・高速化前で 133〜480 FPS）
 bin\lane.cmd run examples\bvh_raytracer\realtime_win.lane -l user32 -l gdi32    # 4,096球 BVH16 + クリスタルガラス屈折 リアルタイムウィンドウ
 bin\lane.cmd run examples\galaxy_sim\realtime_win.lane -l user32 -l gdi32       # 3D 銀河衝突 N-Body（16,384星・113 Gpairs/s・354 FPS）
 bin\lane.cmd run examples\pathtracer\realtime_win.lane -l user32 -l gdi32       # リアルタイム・パストレーサー（GI/色移り/集光/デノイザ・131 FPS）
@@ -194,7 +195,7 @@ fn integrate_x(px: *f32, vx: *const f32, count: u64, dt: f32) -> void {
   - `examples/pathtracer/` — **100% Lane v0.6 リアルタイム・モンテカルロ・パストレーサー**（コーネルギャラリー GI・色移り・ガラス集光・NEE・16-wide G-Buffer エッジ保持デノイザ **131.0 FPS**・128 spp 0.67 秒収束）
   - `examples/galaxy_sim/` — **100% Lane 3D 銀河衝突 N-Body シミュレーション**（16,384〜32,768星・厳密 $O(N^2)$ 重力 **113 Gpairs/s / 354 FPS**・HDR グロー＋ACES トーンマップ・右ドラッグでブラックホール操作）
   - `examples/bvh_raytracer/` — **100% Lane 4,096球 BVH16 + クリスタルガラス屈折リアルタイム 3D レイトレーサー**（16-wide AVX-512 パケット BVH16 動的再構築 0.167 ms、1280×720 6反射 **226.2 FPS** / 4xAA **58.9 FPS**）
-  - `examples/raytracer/` — **100% Lane マルチファイル 3D レイトレーサー**（1280×720 4xAA、16T Win 7.61 ms / 131 FPS、リアルタイム版 133〜480 FPS）
+  - `examples/raytracer/` — **100% Lane マルチファイル 3D レイトレーサー**（1280×720 4xAA、16T Win 3.74 ms / 267 FPS、リアルタイム版は高速化前で 133〜480 FPS）
   - `examples/particle_bench/` — 3D SoA パーティクル積分
   - `examples/collision_bench/` — 3D 地面バウンド＋球体衝突物理
   - `examples/ray_bench/` — レイ vs 球体群 交差判定（10.5x）
