@@ -2249,6 +2249,16 @@ fn main() -> i32 {
         if m[i] != want_m { return 2; }
         i += 1;
     }
+    var t: [i8; 16];
+    var q: [u8; 16];
+    i = 0;
+    while i < 16 { t[i] = cast(cast(i * 17, i32) - 128, i8); q[i] = cast(i * 29 + 5, u8); i += 1; }
+    store_unaligned(&t[0], lookup16(load_unaligned(i8x16, &t[0]), load_unaligned(u8x16, &q[0])));
+    i = 0;
+    while i < 16 {
+        if cast(t[i], i32) != cast(((i * 29 + 5) & 15) * 17, i32) - 128 { return 30 + cast(i, i32); }
+        i += 1;
+    }
     return 0;
 }
 """
@@ -2299,6 +2309,7 @@ fn main() -> i32 {
             arm_text = asm_arm.read_text(encoding="utf-8")
             self.assertIn("sdot", arm_text)
             self.assertIn("smmla", arm_text)
+            self.assertIn("tbl", arm_text)
             bad = Path(td) / "bad.lane"
             bad.write_text(
                 "fn f(a: i32x4, b: u8x16) -> i32x4 { return dot_i8(a, b, b); }\nfn main() -> i32 { return 0; }\n", encoding="utf-8"

@@ -1338,6 +1338,25 @@ class CodeGen:
             self._emit(f"{res} = call {fmf}{t_ir} {iname}({t_ir} {va}, {t_ir} {vb}, {t_ir} {vc})")
             return res
 
+        if name == "lookup16":
+            table, index = (self._gen_expr(a) for a in expr.args)  # type: ignore[arg-type]
+            low = self._fresh_reg("lkidx")
+            self._emit(f"{low} = and <16 x i8> {index}, <{', '.join(['i8 15'] * 16)}>")
+            if self.target_triple.lower().startswith(("aarch64", "arm64")):
+                iname = "@llvm.aarch64.neon.tbl1.v16i8"
+                self._declare_intrinsic(iname, f"declare <16 x i8> {iname}(<16 x i8>, <16 x i8>)")
+                res = self._fresh_reg("lookup")
+                self._emit(f"{res} = call <16 x i8> {iname}(<16 x i8> {table}, <16 x i8> {low})")
+                return res
+            acc = "poison"
+            for k in range(16):
+                i, v, nxt = (self._fresh_reg(n) for n in ("lki", "lkv", "lookup"))
+                self._emit(f"{i} = extractelement <16 x i8> {low}, i32 {k}")
+                self._emit(f"{v} = extractelement <16 x i8> {table}, i8 {i}")
+                self._emit(f"{nxt} = insertelement <16 x i8> {acc}, i8 {v}, i32 {k}")
+                acc = nxt
+            return acc
+
         if name in ("dot_i8", "matmul_i8"):
             vacc, va, vb = (self._gen_expr(a) for a in expr.args)  # type: ignore[arg-type]
             if self.target_triple.lower().startswith(("aarch64", "arm64")):

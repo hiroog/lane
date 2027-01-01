@@ -1205,6 +1205,15 @@ class Checker:
             self.dot_builtins.add(name)
             return t_acc
 
+        if name == "lookup16":
+            want_lk = (VecType(IntType(8, True), 16), VecType(IntType(8, False), 16))
+            if len(expr.args) != 2 or not all(isinstance(a, Expr) for a in expr.args):
+                raise TypeError_("lookup16 expects (table_i8x16, index_u8x16)", expr.span)
+            got_lk = [self._check_expr(a, expected=w) for a, w in zip(expr.args, want_lk)]  # type: ignore[arg-type]
+            if tuple(got_lk) != want_lk:
+                raise TypeError_(f"lookup16 expects (i8x16, u8x16), got ({', '.join(t.pretty() for t in got_lk)})", expr.span)
+            return want_lk[0]
+
         if name in ("dot_i8", "matmul_i8"):
             if len(expr.args) != 3 or not all(isinstance(a, Expr) for a in expr.args):
                 raise TypeError_(f"{name} expects (acc_i32x4, a_i8x16, b_i8x16)", expr.span)

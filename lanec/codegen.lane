@@ -1585,6 +1585,42 @@ fn gen_call(g: *alias CodeGen, e: *alias Expr, expected: *alias Type) -> Val {
         bytebuf_append_cstr(&g.fn_body, ", "); bb_sv(&g.fn_body, denom); bytebuf_push(&g.fn_body, '\n');
         return Val { reg: res, ty: va.ty };
     }
+    if sv_eq_cstr(nm, "lookup16") {
+        if e.arg_count != 2 { cg_err("lookup16 expects (table_i8x16, index_u8x16)"); }
+        let tab_ty: *Type = alloc_type(g.arena, TypeKind.Vec);
+        tab_ty.bits = 16; tab_ty.elem = alloc_type(g.arena, TypeKind.Int); tab_ty.elem.bits = 8; tab_ty.elem.is_signed = true;
+        let idx_ty: *Type = alloc_type(g.arena, TypeKind.Vec);
+        idx_ty.bits = 16; idx_ty.elem = alloc_type(g.arena, TypeKind.Int); idx_ty.elem.bits = 8; idx_ty.elem.is_signed = false;
+        let table: Val = gen_expr(g, e.args.expr, tab_ty);
+        let index: Val = gen_expr(g, e.args.next.expr, idx_ty);
+        if !type_eq(table.ty, tab_ty) || !type_eq(index.ty, idx_ty) { cg_err("lookup16 expects (table_i8x16, index_u8x16)"); }
+        let low: StrView = fresh_reg(g, "lkidx");
+        bytebuf_append_cstr(&g.fn_body, "  "); bb_sv(&g.fn_body, low); bytebuf_append_cstr(&g.fn_body, " = and <16 x i8> "); bb_sv(&g.fn_body, index.reg);
+        bytebuf_append_cstr(&g.fn_body, ", <i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15>\n");
+        if sv_starts_with(g.target, "aarch64") || sv_starts_with(g.target, "arm64") {
+            add_intrinsic_sv(g, sv_from_cstr("@llvm.aarch64.neon.tbl1.v16i8"), sv_from_cstr("declare <16 x i8> @llvm.aarch64.neon.tbl1.v16i8(<16 x i8>, <16 x i8>)"));
+            let res: StrView = fresh_reg(g, "lookup");
+            bytebuf_append_cstr(&g.fn_body, "  "); bb_sv(&g.fn_body, res); bytebuf_append_cstr(&g.fn_body, " = call <16 x i8> @llvm.aarch64.neon.tbl1.v16i8(<16 x i8> ");
+            bb_sv(&g.fn_body, table.reg); bytebuf_append_cstr(&g.fn_body, ", <16 x i8> "); bb_sv(&g.fn_body, low); bytebuf_append_cstr(&g.fn_body, ")\n");
+            return Val { reg: res, ty: tab_ty };
+        }
+        var acc: StrView = sv_from_cstr("poison");
+        var k: u64 = 0;
+        while k < 16 {
+            let i: StrView = fresh_reg(g, "lki");
+            let v: StrView = fresh_reg(g, "lkv");
+            let next: StrView = fresh_reg(g, "lookup");
+            bytebuf_append_cstr(&g.fn_body, "  "); bb_sv(&g.fn_body, i); bytebuf_append_cstr(&g.fn_body, " = extractelement <16 x i8> "); bb_sv(&g.fn_body, low);
+            bytebuf_append_cstr(&g.fn_body, ", i32 "); bytebuf_append_u64(&g.fn_body, k); bytebuf_push(&g.fn_body, '\n');
+            bytebuf_append_cstr(&g.fn_body, "  "); bb_sv(&g.fn_body, v); bytebuf_append_cstr(&g.fn_body, " = extractelement <16 x i8> "); bb_sv(&g.fn_body, table.reg);
+            bytebuf_append_cstr(&g.fn_body, ", i8 "); bb_sv(&g.fn_body, i); bytebuf_push(&g.fn_body, '\n');
+            bytebuf_append_cstr(&g.fn_body, "  "); bb_sv(&g.fn_body, next); bytebuf_append_cstr(&g.fn_body, " = insertelement <16 x i8> "); bb_sv(&g.fn_body, acc);
+            bytebuf_append_cstr(&g.fn_body, ", i8 "); bb_sv(&g.fn_body, v); bytebuf_append_cstr(&g.fn_body, ", i32 "); bytebuf_append_u64(&g.fn_body, k); bytebuf_push(&g.fn_body, '\n');
+            acc = next;
+            k += 1;
+        }
+        return Val { reg: acc, ty: tab_ty };
+    }
     if sv_eq_cstr(nm, "dot_i8") || sv_eq_cstr(nm, "matmul_i8") {
         if e.arg_count != 3 { cg_err("dot_i8 and matmul_i8 expect (acc_i32x4, a_i8x16, b_i8x16)"); }
         let is_dot: bool = sv_eq_cstr(nm, "dot_i8");
