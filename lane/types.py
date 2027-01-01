@@ -454,6 +454,9 @@ U32X16 = VecType(U32, 16)
 U64X2 = VecType(U64, 2)
 U64X4 = VecType(U64, 4)
 U64X8 = VecType(U64, 8)
+I8X16 = VecType(I8, 16)
+I8X32 = VecType(I8, 32)
+I8X64 = VecType(I8, 64)
 U8X16 = VecType(U8, 16)
 U8X32 = VecType(U8, 32)
 U8X64 = VecType(U8, 64)
@@ -507,6 +510,9 @@ PRIMITIVE_TYPES: dict[str, LaneType] = {
     "u64x2": U64X2,
     "u64x4": U64X4,
     "u64x8": U64X8,
+    "i8x16": I8X16,
+    "i8x32": I8X32,
+    "i8x64": I8X64,
     "u8x16": U8X16,
     "u8x32": U8X32,
     "u8x64": U8X64,

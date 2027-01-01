@@ -262,7 +262,7 @@ class CodeGen:
             'attributes #0 = { "approx-func-fp-math"="true" "no-infs-fp-math"="true" "no-nans-fp-math"="true" "no-signed-zeros-fp-math"="true" "reciprocal-estimates"="all:1" }',
             'attributes #1 = { "approx-func-fp-math"="true" "no-infs-fp-math"="true" "no-nans-fp-math"="true" "no-signed-zeros-fp-math"="true" "reciprocal-estimates"="all:0" }',
             'attributes #2 = { "reciprocal-estimates"="all:0" }',
-            'attributes #3 = { "target-features"="+bf16" }',
+            f'attributes #3 = {{ "target-features"="{self._arm_dot_features()}" }}' if self._arm_dot_features() else "",
             "",
         ]
         meta = [
@@ -610,6 +610,15 @@ class CodeGen:
 
             self._emit_label(ok_lbl)
 
+    def _arm_dot_features(self) -> str:
+        """ARM64 features for the dot product builtins in use. Every function gets them: LLVM does not inline a function
+        into one that lacks some of its features."""
+        if not self.target_triple.lower().startswith(("aarch64", "arm64")):
+            return ""
+        used = self.checked.dot_builtins
+        feats = [("dot_bf16", "+bf16"), ("dot_i8", "+v8.2a,+dotprod"), ("matmul_i8", "+v8.2a,+i8mm")]
+        return ",".join(f for name, f in feats if name in used)
+
     def _gen_fn(self, fn: FnDecl) -> str:
         sig = self.checked.fn_sigs[fn.name]
         self.current_fn_sig = sig
@@ -639,7 +648,7 @@ class CodeGen:
             fn_attrs.append("#0")
         elif uses_approx:
             fn_attrs.append("#2")
-        if fn.name in self.checked.fn_uses_bfdot and self.target_triple.lower().startswith(("aarch64", "arm64")):
+        if self._arm_dot_features():
             fn_attrs.append("#3")
 
         if self.target_triple.lower().startswith("nvptx"):
@@ -1329,6 +1338,36 @@ class CodeGen:
             self._emit(f"{res} = call {fmf}{t_ir} {iname}({t_ir} {va}, {t_ir} {vb}, {t_ir} {vc})")
             return res
 
+        if name in ("dot_i8", "matmul_i8"):
+            vacc, va, vb = (self._gen_expr(a) for a in expr.args)  # type: ignore[arg-type]
+            if self.target_triple.lower().startswith(("aarch64", "arm64")):
+                op = "sdot" if name == "dot_i8" else "smmla"
+                iname = f"@llvm.aarch64.neon.{op}.v4i32.v16i8"
+                self._declare_intrinsic(iname, f"declare <4 x i32> {iname}(<4 x i32>, <16 x i8>, <16 x i8>)")
+                res = self._fresh_reg(op)
+                self._emit(f"{res} = call <4 x i32> {iname}(<4 x i32> {vacc}, <16 x i8> {va}, <16 x i8> {vb})")
+                return res
+            # Elsewhere: one product per result lane and step k
+            if name == "dot_i8":
+                steps, a_idx, b_idx = 4, (0, 4, 8, 12), (0, 4, 8, 12)
+            else:
+                steps, a_idx, b_idx = 8, (0, 0, 8, 8), (0, 8, 0, 8)
+            wa = self._fresh_reg("i8a")
+            wb = self._fresh_reg("i8b")
+            self._emit(f"{wa} = sext <16 x i8> {va} to <16 x i32>")
+            self._emit(f"{wb} = sext <16 x i8> {vb} to <16 x i32>")
+            acc = vacc
+            for k in range(steps):
+                pa, pb, pm, ps = (self._fresh_reg(n) for n in ("i8pa", "i8pb", "i8m", "i8s"))
+                ma = ", ".join(f"i32 {i + k}" for i in a_idx)
+                mb = ", ".join(f"i32 {i + k}" for i in b_idx)
+                self._emit(f"{pa} = shufflevector <16 x i32> {wa}, <16 x i32> poison, <4 x i32> <{ma}>")
+                self._emit(f"{pb} = shufflevector <16 x i32> {wb}, <16 x i32> poison, <4 x i32> <{mb}>")
+                self._emit(f"{pm} = mul <4 x i32> {pa}, {pb}")
+                self._emit(f"{ps} = add <4 x i32> {acc}, {pm}")
+                acc = ps
+            return acc
+
         if name == "dot_bf16":
             acc_e, a_e, b_e = expr.args  # type: ignore[misc]
             assert isinstance(res_ty, VecType)
@@ -2015,6 +2054,21 @@ class CodeGen:
             return val
         s_ir = self._llvm_val_type(src)
         d_ir = self._llvm_val_type(dst)
+        elem = src.elem if isinstance(src, VecType) else src
+        if (
+            isinstance(elem, FloatType) and elem.is_bfloat
+            and self.target_triple.lower().startswith(("aarch64", "arm64"))
+        ):
+            # Widen bf16 as the upper half of an f32. The backend of LLVM 18 fails on many uses of fpext from bfloat
+            n = src.lanes if isinstance(src, VecType) else 0
+            i16, i32, f32 = (f"<{n} x {t}>" if n else t for t in ("i16", "i32", "float"))
+            by = "<" + ", ".join(["i32 16"] * n) + ">" if n else "16"
+            bits, wide, high, f32_v = (self._fresh_reg(r) for r in ("bfbits", "bfwide", "bfhigh", "bff32"))
+            self._emit(f"{bits} = bitcast {s_ir} {val} to {i16}")
+            self._emit(f"{wide} = zext {i16} {bits} to {i32}")
+            self._emit(f"{high} = shl {i32} {wide}, {by}")
+            self._emit(f"{f32_v} = bitcast {i32} {high} to {f32}")
+            return self._gen_cast(f32_v, VecType(FloatType(32), n) if n else FloatType(32), dst)
         res = self._fresh_reg("cast")
         if isinstance(src, IntType) and isinstance(dst, IntType):
             if src.bits == dst.bits:

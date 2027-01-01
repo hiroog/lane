@@ -124,7 +124,7 @@ class CheckedProgram:
     enums: dict[str, EnumType] = field(default_factory=dict)
     consts: dict[str, ConstInfo] = field(default_factory=dict)
     fn_uses_approx: set[str] = field(default_factory=set)
-    fn_uses_bfdot: set[str] = field(default_factory=set)
+    dot_builtins: set[str] = field(default_factory=set)  # those of dot_bf16, dot_i8, matmul_i8 in use
     expr_types: dict[int, LaneType] = field(default_factory=dict)
     type_node_types: dict[int, LaneType] = field(default_factory=dict)
     resolved_switch_cases: dict[int, list[int]] = field(default_factory=dict)
@@ -140,7 +140,7 @@ class Checker:
         self.consts: dict[str, ConstInfo] = {}
         self.fn_sigs: dict[str, FnSig] = {}
         self.fn_uses_approx: set[str] = set()
-        self.fn_uses_bfdot: set[str] = set()
+        self.dot_builtins: set[str] = set()
         self.expr_types: dict[int, LaneType] = {}
         self.type_node_types: dict[int, LaneType] = {}
         self.resolved_switch_cases: dict[int, list[int]] = {}
@@ -163,7 +163,7 @@ class Checker:
             consts=self.consts,
             fn_sigs=self.fn_sigs,
             fn_uses_approx=self.fn_uses_approx,
-            fn_uses_bfdot=self.fn_uses_bfdot,
+            dot_builtins=self.dot_builtins,
             expr_types=self.expr_types,
             type_node_types=self.type_node_types,
             resolved_switch_cases=self.resolved_switch_cases,
@@ -1202,9 +1202,20 @@ class Checker:
                     f"dot_bf16 inputs for {t_acc.pretty()} must both be {bf_ty.pretty()}, got {ta.pretty()} and {tb.pretty()}",
                     expr.span,
                 )
-            if self.current_fn is not None:
-                self.fn_uses_bfdot.add(self.current_fn.name)
+            self.dot_builtins.add(name)
             return t_acc
+
+        if name in ("dot_i8", "matmul_i8"):
+            if len(expr.args) != 3 or not all(isinstance(a, Expr) for a in expr.args):
+                raise TypeError_(f"{name} expects (acc_i32x4, a_i8x16, b_i8x16)", expr.span)
+            want = (VecType(IntType(32, True), 4), VecType(IntType(8, True), 16), VecType(IntType(8, True), 16))
+            got = [self._check_expr(a, expected=w) for a, w in zip(expr.args, want)]  # type: ignore[arg-type]
+            if tuple(got) != want:
+                raise TypeError_(
+                    f"{name} expects (i32x4, i8x16, i8x16), got ({', '.join(t.pretty() for t in got)})", expr.span
+                )
+            self.dot_builtins.add(name)
+            return want[0]
 
         if name in ("sqrt", "rsqrt_approx", "rcp_approx"):
             if len(expr.args) != 1 or not isinstance(expr.args[0], Expr):

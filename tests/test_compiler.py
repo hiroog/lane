@@ -2210,6 +2210,103 @@ fn main() -> i32 {
             fn_a = [f for f in ra["functions"] if f["name"] == "bf16_dot4"][0]
             self.assertGreaterEqual(fn_a["codegen"]["fma_instruction_count"], 1)
 
+    I8_DOT_SRC = """
+@inline(never)
+fn dot4(acc: *i32, a: *const i8, b: *const i8) -> void {
+    store_unaligned(acc, dot_i8(load_unaligned(i32x4, acc), load_unaligned(i8x16, a), load_unaligned(i8x16, b)));
+}
+
+@inline(never)
+fn mm4(acc: *i32, a: *const i8, b: *const i8) -> void {
+    store_unaligned(acc, matmul_i8(load_unaligned(i32x4, acc), load_unaligned(i8x16, a), load_unaligned(i8x16, b)));
+}
+
+fn main() -> i32 {
+    var a: [i8; 16];
+    var b: [i8; 16];
+    var d: [i32; 4];
+    var m: [i32; 4];
+    var i: u64 = 0;
+    while i < 16 {
+        a[i] = cast(cast(i * 37, i32) - 128, i8);
+        b[i] = cast(127 - cast(i * 51, i32), i8);
+        i += 1;
+    }
+    a[3] = -128; b[3] = -128;
+    i = 0;
+    while i < 4 { d[i] = cast(i, i32) - 2; m[i] = 1000; i += 1; }
+    dot4(&d[0], &a[0], &b[0]);
+    mm4(&m[0], &a[0], &b[0]);
+    i = 0;
+    while i < 4 {
+        var want_d: i32 = cast(i, i32) - 2;
+        var want_m: i32 = 1000;
+        var k: u64 = 0;
+        while k < 4 { want_d += cast(a[i * 4 + k], i32) * cast(b[i * 4 + k], i32); k += 1; }
+        k = 0;
+        while k < 8 { want_m += cast(a[(i / 2) * 8 + k], i32) * cast(b[(i % 2) * 8 + k], i32); k += 1; }
+        if d[i] != want_d { return 1; }
+        if m[i] != want_m { return 2; }
+        i += 1;
+    }
+    return 0;
+}
+"""
+
+    # Every conversion from bf16. On ARM64 none may use fpext from bfloat: many uses of it crash the backend of LLVM 18
+    BF16_WIDEN_SRC = """
+@inline(never) fn to_f32(p: *const bf16) -> f32 { return cast(*p, f32); }
+@inline(never) fn to_f64(p: *const bf16) -> f64 { return cast(*p, f64); }
+@inline(never) fn to_f16(p: *const bf16) -> f16 { return cast(*p, f16); }
+@inline(never) fn to_i32(p: *const bf16) -> i32 { return cast(*p, i32); }
+@inline(never) fn to_f32x16(p: *const bf16) -> f32x16 { return cast(load_unaligned(bf16x16, p), f32x16); }
+
+fn main() -> i32 {
+    var bits: [u16; 16];
+    var i: u64 = 0;
+    while i < 16 { bits[i] = 0xC090; i += 1; } // -4.5
+    let p: *const bf16 = cast(&bits[0], *const bf16);
+    if to_f32(p) != -4.5 { return 1; }
+    if to_f64(p) != -4.5 { return 2; }
+    if cast(to_f16(p), f32) != -4.5 { return 3; }
+    if to_i32(p) != -4 { return 4; }
+    if hsum(to_f32x16(p)) != -72.0 { return 5; }
+    return 0;
+}
+"""
+
+    def test_bf16_widening(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            src_path = Path(td) / "bf16_widen.lane"
+            ll_arm = Path(td) / "bf16_arm.ll"
+            src_path.write_text(self.BF16_WIDEN_SRC, encoding="utf-8")
+            p = self._run_lane("run", str(src_path))
+            self.assertEqual(p.returncode, 0, msg=p.stdout + p.stderr)
+            self._run_lane("build", str(src_path), "--emit-ir", "--target=aarch64-unknown-linux-gnu", "-o", str(ll_arm), check=True)
+            self.assertNotRegex(ll_arm.read_text(encoding="utf-8"), r"fpext [^\n]*bfloat")
+
+    def test_dot_i8_and_matmul_i8(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            src_path = Path(td) / "i8_dot.lane"
+            asm_arm = Path(td) / "i8_arm.s"
+            src_path.write_text(self.I8_DOT_SRC, encoding="utf-8")
+            for march in ("native", "x86-64"):
+                if march != "native" and not host_target_triple().startswith("x86_64"):
+                    continue
+                p = self._run_lane("run", f"--march={march}", str(src_path))
+                self.assertEqual(p.returncode, 0, msg=p.stdout + p.stderr)
+            self._run_lane("build", str(src_path), "--emit-asm", "--target=aarch64-unknown-linux-gnu", "-o", str(asm_arm), check=True)
+            arm_text = asm_arm.read_text(encoding="utf-8")
+            self.assertIn("sdot", arm_text)
+            self.assertIn("smmla", arm_text)
+            bad = Path(td) / "bad.lane"
+            bad.write_text(
+                "fn f(a: i32x4, b: u8x16) -> i32x4 { return dot_i8(a, b, b); }\nfn main() -> i32 { return 0; }\n", encoding="utf-8"
+            )
+            p_bad = self._run_lane("check", str(bad))
+            self.assertNotEqual(p_bad.returncode, 0)
+            self.assertIn("dot_i8 expects", p_bad.stdout + p_bad.stderr)
+
     def test_v10_self_hosted_lanec_stage1_stage2_stage3_fixed_point_bootstrap(self) -> None:
         import hashlib
         import platform as _plat
@@ -2339,6 +2436,25 @@ fn main() -> i32 {
                 cwd=str(ROOT),
             )
             self.assertEqual(pn.returncode, 0, msg=pn.stdout + pn.stderr)
+
+            i8_src = td_path / "i8_dot.lane"
+            i8_src.write_text(self.I8_DOT_SRC, encoding="utf-8")
+            pi = subprocess.run(
+                [str(lanec2), "run", str(i8_src), "--std-dir", str(std_dir)], capture_output=True, text=True, cwd=str(ROOT)
+            )
+            self.assertEqual(pi.returncode, 0, msg=pi.stdout + pi.stderr)
+            bf_src = td_path / "bf16_widen.lane"
+            bf_ll = td_path / "bf16_widen_arm.ll"
+            bf_src.write_text(self.BF16_WIDEN_SRC, encoding="utf-8")
+            pb = subprocess.run(
+                [str(lanec2), "run", str(bf_src), "--std-dir", str(std_dir)], capture_output=True, text=True, cwd=str(ROOT)
+            )
+            self.assertEqual(pb.returncode, 0, msg=pb.stdout + pb.stderr)
+            subprocess.run(
+                [str(lanec2), str(bf_src), "-o", str(bf_ll), "--std-dir", str(std_dir), "--target", "aarch64-unknown-linux-gnu"],
+                check=True, capture_output=True, cwd=str(ROOT),
+            )
+            self.assertNotRegex(bf_ll.read_text(encoding="utf-8"), r"fpext [^\n]*bfloat")
 
     def test_v11_lanec_stage2_compiles_simd_union_atomics_gather_bf16_and_threadpool(self) -> None:
         """Stage 2 self-hosted lanec2 compiles & executes full v0.9.1 feature set + std/thread."""
