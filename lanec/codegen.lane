@@ -727,14 +727,25 @@ fn has_hw_bf16(g: *CodeGen) -> bool {
 
 // ==================== Memory & Constant Helpers ====================
 
+fn is_amd_gpu(g: *const CodeGen) -> bool { return sv_starts_with(g.target, "amdgcn"); }
+
+// Reserves stack memory in the entry block and returns an ordinary pointer to it.
 fn emit_alloca(g: *CodeGen, name_prefix: *const u8, ty: *const Type) -> StrView {
     let slot: StrView = fresh_reg(g, name_prefix);
+    let is_amd: bool = is_amd_gpu(g); // the stack is a separate address space there
     bytebuf_append_cstr(&g.fn_allocas, "  ");
     bb_sv(&g.fn_allocas, slot);
-    bytebuf_append_cstr(&g.fn_allocas, " = alloca ");
+    bytebuf_append_cstr(&g.fn_allocas, select(is_amd, ".stack = alloca ", " = alloca "));
     bb_llvm_type(&g.fn_allocas, ty, true);
     bytebuf_append_cstr(&g.fn_allocas, ", align ");
     bytebuf_append_u64(&g.fn_allocas, type_align(ty));
+    if is_amd {
+        bytebuf_append_cstr(&g.fn_allocas, ", addrspace(5)\n  ");
+        bb_sv(&g.fn_allocas, slot);
+        bytebuf_append_cstr(&g.fn_allocas, " = addrspacecast ptr addrspace(5) ");
+        bb_sv(&g.fn_allocas, slot);
+        bytebuf_append_cstr(&g.fn_allocas, ".stack to ptr");
+    }
     bytebuf_push(&g.fn_allocas, '\n');
     return slot;
 }
@@ -1324,10 +1335,41 @@ fn emit_float_unary_intr(g: *CodeGen, base_name: *const u8, va: StrView, ty: *Ty
     return res;
 }
 
-// Reads an NVPTX special register such as tid.x.
+// Loads entry `index` of the table that the AMD driver passes behind the kernel's own arguments: three u32 group counts,
+// then three u16 group sizes.
+fn emit_amd_hidden_arg(g: *CodeGen, is_count: bool, dim: i64) -> StrView {
+    add_intrinsic(g, "@llvm.amdgcn.implicitarg.ptr", "declare ptr addrspace(4) @llvm.amdgcn.implicitarg.ptr()");
+    let base: StrView = fresh_reg(g, "hidden");
+    bytebuf_append_cstr(&g.fn_body, "  "); bb_sv(&g.fn_body, base);
+    bytebuf_append_cstr(&g.fn_body, " = call ptr addrspace(4) @llvm.amdgcn.implicitarg.ptr()\n");
+    let ptr: StrView = fresh_reg(g, "hidden");
+    bytebuf_append_cstr(&g.fn_body, "  "); bb_sv(&g.fn_body, ptr);
+    bytebuf_append_cstr(&g.fn_body, " = getelementptr i8, ptr addrspace(4) "); bb_sv(&g.fn_body, base);
+    bytebuf_append_cstr(&g.fn_body, ", i64 "); bytebuf_append_i64(&g.fn_body, select(is_count, dim * 4, 12 + dim * 2));
+    bytebuf_push(&g.fn_body, '\n');
+    let val: StrView = fresh_reg(g, "sreg");
+    bytebuf_append_cstr(&g.fn_body, "  "); bb_sv(&g.fn_body, val);
+    bytebuf_append_cstr(&g.fn_body, select(is_count, " = load i32, ptr addrspace(4) ", " = load i16, ptr addrspace(4) "));
+    bb_sv(&g.fn_body, ptr);
+    bytebuf_append_cstr(&g.fn_body, select(is_count, ", align 4\n", ", align 2\n"));
+    if is_count { return val; }
+    let res: StrView = fresh_reg(g, "sreg");
+    bytebuf_append_cstr(&g.fn_body, "  "); bb_sv(&g.fn_body, res); bytebuf_append_cstr(&g.fn_body, " = zext i16 ");
+    bb_sv(&g.fn_body, val); bytebuf_append_cstr(&g.fn_body, " to i32\n");
+    return res;
+}
+
+// Reads an NVPTX special register such as tid.x, or what matches it on AMD.
 fn emit_sreg(g: *CodeGen, sreg: *const u8, dim: i64) -> StrView {
+    var prefix: *const u8 = "@llvm.nvvm.read.ptx.sreg.";
+    var name: *const u8 = sreg;
+    if is_amd_gpu(g) {
+        if cstr_eq(sreg, "ntid") || cstr_eq(sreg, "nctaid") { return emit_amd_hidden_arg(g, cstr_eq(sreg, "nctaid"), dim); }
+        prefix = "@llvm.amdgcn.";
+        name = select(cstr_eq(sreg, "tid"), "workitem.id", "workgroup.id");
+    }
     var nb: ByteBuf = bytebuf_create(64);
-    bytebuf_append_cstr(&nb, "@llvm.nvvm.read.ptx.sreg."); bytebuf_append_cstr(&nb, sreg);
+    bytebuf_append_cstr(&nb, prefix); bytebuf_append_cstr(&nb, name);
     bytebuf_push(&nb, '.'); bytebuf_push(&nb, 'x' + cast(dim, u8));
     let iname: StrView = sv_copy_bb(g.arena, &nb); bytebuf_destroy(&nb);
     var decl: ByteBuf = bytebuf_create(80);
@@ -1341,7 +1383,7 @@ fn emit_sreg(g: *CodeGen, sreg: *const u8, dim: i64) -> StrView {
 
 // GPU work-item index builtins: each takes a literal dimension (0..2) and returns u32.
 fn gen_gpu_index(g: *CodeGen, nm: StrView, args: *ExprList) -> Val {
-    if !sv_starts_with(g.target, "nvptx") { cg_err_sv("GPU target (--target nvptx64-nvidia-cuda) required by", nm); }
+    if !target_is_gpu(g.target) { cg_err_sv("GPU target (--target nvptx64-nvidia-cuda or amdgcn-amd-amdhsa) required by", nm); }
     if args == null || args.next != null || args.expr.kind != ExprKind.IntLit || args.expr.int_val < 0 || args.expr.int_val > 2 {
         cg_err_sv("literal dimension 0, 1 or 2 required by", nm);
     }
@@ -1364,7 +1406,7 @@ fn gen_gpu_index(g: *CodeGen, nm: StrView, args: *ExprList) -> Val {
 
 // gpu_shared([T; N]): one block of group-shared memory per place in the source, returned as *T.
 fn gen_gpu_shared(g: *CodeGen, nm: StrView, args: *ExprList) -> Val {
-    if !sv_starts_with(g.target, "nvptx") { cg_err_sv("GPU target (--target nvptx64-nvidia-cuda) required by", nm); }
+    if !target_is_gpu(g.target) { cg_err_sv("GPU target (--target nvptx64-nvidia-cuda or amdgcn-amd-amdhsa) required by", nm); }
     if args == null || args.next != null { cg_err_sv("one array type required by", nm); }
     let aty: *Type = args.expr.ty_arg;
     resolve_type(g.prog, aty, true);
@@ -2153,10 +2195,17 @@ fn gen_call(g: *alias CodeGen, e: *alias Expr, expected: *alias Type) -> Val {
 
     if sv_eq_cstr(nm, "gpu_shared") { return gen_gpu_shared(g, nm, e.args); }
     if sv_eq_cstr(nm, "gpu_barrier") {
-        if !sv_starts_with(g.target, "nvptx") { cg_err_sv("GPU target (--target nvptx64-nvidia-cuda) required by", nm); }
+        if !target_is_gpu(g.target) { cg_err_sv("GPU target (--target nvptx64-nvidia-cuda or amdgcn-amd-amdhsa) required by", nm); }
         if e.args != null { cg_err_sv("no arguments are allowed for", nm); }
-        add_intrinsic(g, "@llvm.nvvm.barrier0", "declare void @llvm.nvvm.barrier0()");
-        bytebuf_append_cstr(&g.fn_body, "  call void @llvm.nvvm.barrier0()\n");
+        if is_amd_gpu(g) {
+            // This barrier only waits; the fences make the writes before it visible after it
+            add_intrinsic(g, "@llvm.amdgcn.s.barrier", "declare void @llvm.amdgcn.s.barrier()");
+            bytebuf_append_cstr(&g.fn_body, "  fence syncscope(\"workgroup\") seq_cst\n  call void @llvm.amdgcn.s.barrier()\n");
+            bytebuf_append_cstr(&g.fn_body, "  fence syncscope(\"workgroup\") seq_cst\n");
+        } else {
+            add_intrinsic(g, "@llvm.nvvm.barrier0", "declare void @llvm.nvvm.barrier0()");
+            bytebuf_append_cstr(&g.fn_body, "  call void @llvm.nvvm.barrier0()\n");
+        }
         return Val { reg: sv_make(null, 0), ty: g.ty_void };
     }
 
@@ -2901,8 +2950,8 @@ fn gen_fn(g: *alias CodeGen, fd: *alias FnDef) -> void {
         if sv_contains(g.target, "windows") { bytebuf_append_cstr(&g.out_fns, "dllexport "); }
         else { bytebuf_append_cstr(&g.out_fns, "dso_local "); }
     } else if fd.is_kernel {
-        bytebuf_append_cstr(&g.out_fns, "ptx_kernel ");
-    } else if sv_starts_with(g.target, "nvptx") {
+        bytebuf_append_cstr(&g.out_fns, select(is_amd_gpu(g), "protected amdgpu_kernel ", "ptx_kernel "));
+    } else if target_is_gpu(g.target) {
         // Lets LLVM drop helpers no kernel uses, together with the C functions they call
         bytebuf_append_cstr(&g.out_fns, "internal ");
     }
@@ -2919,7 +2968,7 @@ fn gen_fn(g: *alias CodeGen, fd: *alias FnDef) -> void {
     if fd.is_inline_never { bytebuf_append_cstr(&g.out_fns, " noinline"); }
     if fd.is_hot { bytebuf_append_cstr(&g.out_fns, " hot"); }
     if fd.is_cold { bytebuf_append_cstr(&g.out_fns, " cold"); }
-    if sv_starts_with(g.target, "nvptx") {
+    if target_is_gpu(g.target) {
         // Keeps LLVM from moving calls that may reach a gpu_barrier; it drops the mark where there is none
         bytebuf_append_cstr(&g.out_fns, " convergent");
     }
@@ -3118,6 +3167,10 @@ fn generate_llvm_ir(prog: *Program, arena: *Arena, target: StrView, march: StrVi
     bytebuf_append_cstr(&out, "!1 = distinct !{!1, !2, !3}\n");
     bytebuf_append_cstr(&out, "!2 = !{!\"llvm.loop.vectorize.enable\", i1 false}\n");
     bytebuf_append_cstr(&out, "!3 = !{!\"llvm.loop.unroll.disable\"}\n");
+    if is_amd_gpu(&g) {
+        // Version 5 puts the group sizes where emit_amd_hidden_arg reads them
+        bytebuf_append_cstr(&out, "!llvm.module.flags = !{!4}\n!4 = !{i32 1, !\"amdhsa_code_object_version\", i32 500}\n");
+    }
 
     bytebuf_destroy(&g.out_fns);
     bytebuf_destroy(&g.fn_allocas);

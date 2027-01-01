@@ -1,6 +1,9 @@
-// Exact O(N^2) gravity on an NVIDIA GPU, checked against the same Lane function on the CPU.
+// Exact O(N^2) gravity on a GPU, checked against the same Lane function on the CPU.
 //   lane build examples/gpu_nbody/kernel.lane --target nvptx64-nvidia-cuda
 //   lane run   examples/gpu_nbody/main.lane
+// On an AMD GPU:
+//   lane build examples/gpu_nbody/kernel.lane --target amdgcn-amd-amdhsa
+//   lane run   examples/gpu_nbody/main.lane examples/gpu_nbody/kernel.ll amd
 import "std/gpu.lane";
 import "std/mem.lane";
 import "std/rand.lane";
@@ -77,14 +80,17 @@ fn simulate(g: *Gpu, kernel: *u8, n: u64) -> i32 {
 }
 
 fn main(argc: i32, argv: **u8) -> i32 {
-    var ptx_path: *const u8 = "examples/gpu_nbody/kernel.ptx";
-    if argc > 1 { ptx_path = argv[1]; }
+    var kernel_path: *const u8 = "examples/gpu_nbody/kernel.ptx";
+    if argc > 1 { kernel_path = argv[1]; }
+    let use_amd: bool = argc > 2 && mem_eq(argv[2], "amd", 4);
 
     var g: Gpu;
-    if !gpu_open(&g, 0) { return fail(&g, "gpu_open"); }
+    var opened: bool = false;
+    if use_amd { opened = gpu_open_amd(&g, 0); } else { opened = gpu_open(&g, 0); }
+    if !opened { return fail(&g, "gpu_open"); }
     printf("%s\n", &g.name[0]);
-    let module: *u8 = gpu_load_ptx_file(&g, ptx_path);
-    if module == null { return fail(&g, "gpu_load_ptx_file"); }
+    let module: *u8 = gpu_load_file(&g, kernel_path);
+    if module == null { return fail(&g, "gpu_load_file"); }
     let kernel: *u8 = gpu_kernel(&g, module, "nbody");
     if kernel == null { return fail(&g, "gpu_kernel"); }
 

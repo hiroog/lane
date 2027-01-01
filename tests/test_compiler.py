@@ -2809,6 +2809,77 @@ fn reverse_groups(dst: *f32, src: *const f32) -> void {
                 compile_source(f"fn f() -> void {{ {bad}; }}")
             self.assertIn("requires a GPU target", str(ctx.exception))
 
+    AMD_TARGET = "amdgcn-amd-amdhsa"
+
+    def test_amd_gpu_ir_and_cfg(self) -> None:
+        src = """
+@cfg(nvptx)
+fn only_nvidia() -> void { }
+@cfg(amdgpu)
+fn only_amd() -> void { }
+@kernel
+fn k(dst: *u32) -> void {
+    let t: *u32 = gpu_shared([u32; 64]);
+    t[gpu_local_id(0)] = gpu_group_id(1);
+    gpu_barrier();
+    dst[gpu_global_id(0)] = t[0] + gpu_group_count(2) + gpu_local_size(1);
+}
+"""
+        _, ir, _ = compile_source(src, target_triple=self.AMD_TARGET)
+        self.assertIn("define protected amdgpu_kernel void @k(ptr noalias %arg.dst) convergent", ir)
+        self.assertIn("@only_amd", ir)
+        self.assertNotIn("@only_nvidia", ir)
+        self.assertNotIn("nvvm", ir)
+        # Every stack slot is in the private address space
+        self.assertEqual(ir.count(" = alloca "), ir.count(", addrspace(5)\n"))
+        self.assertRegex(ir, r"addrspace\(4\) %hidden\d+, i64 8\n.*load i32")  # gpu_group_count(2)
+        self.assertRegex(ir, r"addrspace\(4\) %hidden\d+, i64 14\n.*load i16")  # gpu_local_size(1)
+        fence = r'  fence syncscope\("workgroup"\) seq_cst\n'
+        self.assertRegex(ir, fence + r"  call void @llvm\.amdgcn\.s\.barrier\(\)\n" + fence)
+        self.assertIn('!"amdhsa_code_object_version", i32 500', ir)
+
+    def test_amd_gpu_both_compilers_and_examples_match_cpu(self) -> None:
+        exe_ext = ".exe" if os.name == "nt" else ""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            lanec = td_path / f"lanec{exe_ext}"
+            p0 = self._run_lane("build", str(ROOT / "lanec" / "main.lane"), "-o", str(lanec))
+            self.assertEqual(p0.returncode, 0, msg=p0.stdout + p0.stderr)
+
+            def run_lanec(*args: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run([str(lanec), *args], capture_output=True, text=True, cwd=str(ROOT))
+
+            src = td_path / "double.lane"
+            src.write_text(self.GPU_KERNEL, encoding="utf-8")
+            for name, run in (("python", self._run_lane), ("lanec", run_lanec)):
+                with self.subTest(compiler=name):
+                    # The default output is <input>.ll: the driver makes the machine code
+                    p = run("build", str(src), "--target", self.AMD_TARGET)
+                    self.assertEqual(p.returncode, 0, msg=p.stdout + p.stderr)
+                    ll_path = src.with_suffix(".ll")
+                    ir = ll_path.read_text(encoding="utf-8")
+                    ll_path.unlink()
+                    self.assertIn("define protected amdgpu_kernel void @double_all(", ir)
+                    self.assertIn("@llvm.amdgcn.workgroup.id.z()", ir)
+                    self.assertEqual(ir.count(" = alloca "), ir.count(", addrspace(5)\n"))
+                    for args in (("run", str(src)), ("build", str(src), "--emit-obj"), ("build", str(src), "--emit-asm")):
+                        p = run(*args, "--target", self.AMD_TARGET)
+                        self.assertEqual(p.returncode, 1, msg=p.stdout + p.stderr)
+
+                    for example, checks in (("gpu_nbody", 2), ("gpu_gemm", 3)):
+                        ex_dir = ROOT / "examples" / example
+                        kernel_ll = td_path / f"{example}_{name}.ll"
+                        p = run("build", str(ex_dir / "kernel.lane"), "--target", self.AMD_TARGET, "-o", str(kernel_ll))
+                        self.assertEqual(p.returncode, 0, msg=p.stdout + p.stderr)
+                        host = td_path / f"{example}_{name}{exe_ext}"
+                        p = run("build", str(ex_dir / "main.lane"), "-o", str(host))
+                        self.assertEqual(p.returncode, 0, msg=p.stdout + p.stderr)
+                        p = subprocess.run([str(host), str(kernel_ll), "amd"], capture_output=True, text=True)
+                        if "gpu_open failed" in p.stdout:
+                            continue  # no AMD GPU on this machine
+                        self.assertEqual(p.returncode, 0, msg=p.stdout + p.stderr)
+                        self.assertEqual(p.stdout.count(" OK"), checks, msg=p.stdout)
+
     def test_gpu_both_compilers_build_ptx_and_examples_match_cpu(self) -> None:
         exe_ext = ".exe" if os.name == "nt" else ""
         with tempfile.TemporaryDirectory() as td:

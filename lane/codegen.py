@@ -47,6 +47,7 @@ from .types import (
     ArrayType,
     BOOL,
     BoolType,
+    GPU_TARGETS,
     EnumType,
     FloatType,
     FnPtrType,
@@ -180,6 +181,8 @@ class CodeGen:
         self.faithful_loops = faithful_loops
         self.check_alias = check_alias
         self.target_triple = target_triple or host_target_triple()
+        self.is_gpu = self.target_triple.lower().startswith(GPU_TARGETS)
+        self.is_amd_gpu = self.target_triple.lower().startswith("amdgcn")
         self.march = march
         self.lines: list[str] = []
         self.intrinsics: dict[str, str] = {}
@@ -271,6 +274,9 @@ class CodeGen:
             '!2 = !{!"llvm.loop.vectorize.enable", i1 false}',
             '!3 = !{!"llvm.loop.unroll.disable"}',
         ]
+        if self.is_amd_gpu:
+            # Version 5 puts the group sizes where _gen_gpu_index reads them
+            meta += ["!llvm.module.flags = !{!4}", '!4 = !{i32 1, !"amdhsa_code_object_version", i32 500}']
 
         return "\n".join(header + type_defs + const_defs + str_defs + extern_defs + fn_blocks + intr_defs + attr_groups + meta) + "\n"
 
@@ -323,6 +329,42 @@ class CodeGen:
     def _declare_intrinsic(self, key: str, decl: str) -> None:
         if key not in self.intrinsics:
             self.intrinsics[key] = decl
+
+    def _emit_alloca(self, reg: str, llvm_ty: str, align: int) -> None:
+        """Reserve stack memory in the entry block; `reg` becomes an ordinary pointer to it."""
+        if self.is_amd_gpu:  # the stack is a separate address space there
+            self.entry_allocas.append(f"  {reg}.stack = alloca {llvm_ty}, align {align}, addrspace(5)")
+            self.entry_allocas.append(f"  {reg} = addrspacecast ptr addrspace(5) {reg}.stack to ptr")
+        else:
+            self.entry_allocas.append(f"  {reg} = alloca {llvm_ty}, align {align}")
+
+    def _gen_gpu_index(self, name: str, dim: int) -> str:
+        """Read one of the GPU_SREGS values for dimension 0, 1 or 2."""
+        axis = "xyz"[dim]
+        if not self.is_amd_gpu:
+            return self._gen_sreg(GPU_SREGS[name], axis)
+        if name in ("gpu_local_id", "gpu_group_id"):
+            iname = f"@llvm.amdgcn.{'workitem' if name == 'gpu_local_id' else 'workgroup'}.id.{axis}"
+            self._declare_intrinsic(iname, f"declare i32 {iname}()")
+            res = self._fresh_reg("sreg")
+            self._emit(f"{res} = call i32 {iname}()")
+            return res
+        # The driver passes the sizes behind the kernel's own arguments: three u32 group counts, then three u16 group sizes
+        iname = "@llvm.amdgcn.implicitarg.ptr"
+        self._declare_intrinsic(iname, f"declare ptr addrspace(4) {iname}()")
+        is_count = name == "gpu_group_count"
+        base = self._fresh_reg("hidden")
+        self._emit(f"{base} = call ptr addrspace(4) {iname}()")
+        ptr = self._fresh_reg("hidden")
+        self._emit(f"{ptr} = getelementptr i8, ptr addrspace(4) {base}, i64 {dim * 4 if is_count else 12 + dim * 2}")
+        res = self._fresh_reg("sreg")
+        if is_count:
+            self._emit(f"{res} = load i32, ptr addrspace(4) {ptr}, align 4")
+            return res
+        size = self._fresh_reg("hidden")
+        self._emit(f"{size} = load i16, ptr addrspace(4) {ptr}, align 2")
+        self._emit(f"{res} = zext i16 {size} to i32")
+        return res
 
     def _gen_sreg(self, sreg: str, axis: str) -> str:
         """Read an NVPTX special register such as tid.x."""
@@ -651,7 +693,7 @@ class CodeGen:
         if self._arm_dot_features():
             fn_attrs.append("#3")
 
-        if self.target_triple.lower().startswith("nvptx"):
+        if self.is_gpu:
             # Keeps LLVM from moving calls that may reach a gpu_barrier; it drops the mark where there is none
             fn_attrs.append("convergent")
 
@@ -660,7 +702,7 @@ class CodeGen:
             param_strs.append(f"{self._llvm_param_type(pty)} %arg.{pname}")
             slot_reg = self._fresh_reg(f"slot.{pname}.")
             st_ty = self._llvm_storage_type(pty)
-            self.entry_allocas.append(f"  {slot_reg} = alloca {st_ty}, align {pty.align()}")
+            self._emit_alloca(slot_reg, st_ty, pty.align())
             if isinstance(pty, BoolType):
                 ext = self._fresh_reg("bext")
                 self._emit(f"{ext} = zext i1 %arg.{pname} to i8")
@@ -685,8 +727,8 @@ class CodeGen:
         if sig.exported:
             export_prefix = "dllexport " if "windows" in self.target_triple.lower() else "dso_local "
         elif sig.is_kernel:
-            export_prefix = "ptx_kernel "
-        elif self.target_triple.lower().startswith("nvptx"):
+            export_prefix = "protected amdgpu_kernel " if self.is_amd_gpu else "ptx_kernel "
+        elif self.is_gpu:
             # Lets LLVM drop helpers no kernel uses, together with the C functions they call
             export_prefix = "internal "
         header = f"define {export_prefix}{cc_str}{self._llvm_val_type(sig.ret)} @{fn.name}({', '.join(param_strs)}){attr_suffix} {{"
@@ -715,7 +757,7 @@ class CodeGen:
             vty = self.checked.type_node_types[id(stmt.type_node)]
             slot_reg = self._fresh_reg(f"slot.{stmt.name}.")
             st_ty = self._llvm_storage_type(vty)
-            self.entry_allocas.append(f"  {slot_reg} = alloca {st_ty}, align {vty.align()}")
+            self._emit_alloca(slot_reg, st_ty, vty.align())
             if stmt.init is not None:
                 val = self._gen_expr(stmt.init)
                 self._store_to_ptr(slot_reg, val, vty)
@@ -1124,7 +1166,7 @@ class CodeGen:
                 fl = base_ty.get_field(expr.field)
                 assert fl is not None
                 tmp = self._fresh_reg("utmp")
-                self.entry_allocas.append(f"  {tmp} = alloca {base_ty.llvm_ir()}, align {base_ty.align()}")
+                self._emit_alloca(tmp, base_ty.llvm_ir(), base_ty.align())
                 self._emit(f"store {base_ty.llvm_ir()} {bval}, ptr {tmp}, align {base_ty.align()}")
                 return self._load_from_ptr(tmp, fl.ty)
             assert isinstance(base_ty, StructType)
@@ -1149,7 +1191,7 @@ class CodeGen:
                 assert fl is not None
                 fval = self._gen_expr(fexpr)
                 tmp = self._fresh_reg("ulit")
-                self.entry_allocas.append(f"  {tmp} = alloca {ty.llvm_ir()}, align {ty.align()}")
+                self._emit_alloca(tmp, ty.llvm_ir(), ty.align())
                 self._emit(f"store {ty.llvm_ir()} zeroinitializer, ptr {tmp}, align {ty.align()}")
                 self._store_to_ptr(tmp, fval, fl.ty)
                 return self._load_from_ptr(tmp, ty)
@@ -1772,19 +1814,23 @@ class CodeGen:
             return res
 
         if name == "gpu_barrier":
-            iname = "@llvm.nvvm.barrier0"
+            iname = "@llvm.amdgcn.s.barrier" if self.is_amd_gpu else "@llvm.nvvm.barrier0"
             self._declare_intrinsic(iname, f"declare void {iname}()")
+            if self.is_amd_gpu:  # its barrier only waits; the fences make the writes before it visible after it
+                self._emit('fence syncscope("workgroup") seq_cst')
             self._emit(f"call void {iname}()")
+            if self.is_amd_gpu:
+                self._emit('fence syncscope("workgroup") seq_cst')
             return ""
 
         if name in GPU_INDEX_BUILTINS:
             assert isinstance(expr.args[0], IntLitExpr)
-            axis = "xyz"[expr.args[0].value]
+            dim = expr.args[0].value
             if name != "gpu_global_id":
-                return self._gen_sreg(GPU_SREGS[name], axis)
-            group = self._gen_sreg("ctaid", axis)
-            size = self._gen_sreg("ntid", axis)
-            local = self._gen_sreg("tid", axis)
+                return self._gen_gpu_index(name, dim)
+            group = self._gen_gpu_index("gpu_group_id", dim)
+            size = self._gen_gpu_index("gpu_local_size", dim)
+            local = self._gen_gpu_index("gpu_local_id", dim)
             base = self._fresh_reg("gbase")
             self._emit(f"{base} = mul i32 {group}, {size}")
             res = self._fresh_reg("gid")

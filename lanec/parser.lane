@@ -63,6 +63,11 @@ fn sv_contains(hay: StrView, needle: *const u8) -> bool {
     return false;
 }
 
+// True for the targets that can have @kernel functions.
+fn target_is_gpu(target: StrView) -> bool {
+    return sv_starts_with(target, "nvptx") || sv_starts_with(target, "amdgcn");
+}
+
 fn cfg_matches(pred: StrView, target: StrView) -> bool {
     if sv_eq_cstr(pred, "windows") { return sv_contains(target, "windows"); }
     if sv_eq_cstr(pred, "linux") { return sv_contains(target, "linux"); }
@@ -72,7 +77,9 @@ fn cfg_matches(pred: StrView, target: StrView) -> bool {
     if sv_eq_cstr(pred, "posix") {
         return sv_contains(target, "linux") || sv_contains(target, "darwin") || sv_contains(target, "apple") || sv_contains(target, "freebsd");
     }
-    if sv_eq_cstr(pred, "gpu") || sv_eq_cstr(pred, "nvptx") { return sv_starts_with(target, "nvptx"); }
+    if sv_eq_cstr(pred, "gpu") { return target_is_gpu(target); }
+    if sv_eq_cstr(pred, "nvptx") { return sv_starts_with(target, "nvptx"); }
+    if sv_eq_cstr(pred, "amdgpu") { return sv_starts_with(target, "amdgcn"); }
     if sv_eq_cstr(pred, "wasm") { return sv_starts_with(target, "wasm"); }
     if sv_eq_cstr(pred, "x86_64") { return sv_starts_with(target, "x86_64") || sv_starts_with(target, "amd64"); }
     if sv_eq_cstr(pred, "aarch64") || sv_eq_cstr(pred, "arm64") {
@@ -838,7 +845,7 @@ fn parse_module(p: *Parser, prog: *Program) -> void {
             let body: *Stmt = parse_block(p);
             if attrs.cfg_ok {
                 if attrs.is_kernel {
-                    if !sv_starts_with(p.target, "nvptx") { p_err(p, "@kernel requires a GPU target (--target nvptx64-nvidia-cuda)"); }
+                    if !target_is_gpu(p.target) { p_err(p, "@kernel requires a GPU target (--target nvptx64-nvidia-cuda or amdgcn-amd-amdhsa)"); }
                     if rty.kind != TypeKind.Void { p_err(p, "@kernel function must return void"); }
                     if attrs.is_fastcc || attrs.is_inline_always { p_err(p, "@kernel function cannot use @cc(fast) or @inline(always)"); }
                 }

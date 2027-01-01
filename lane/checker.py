@@ -49,6 +49,7 @@ from .types import (
     ArrayType,
     BOOL,
     BoolType,
+    GPU_TARGETS,
     EnumType,
     F32,
     F64,
@@ -133,7 +134,7 @@ class CheckedProgram:
 class Checker:
     def __init__(self, program: Program, target_triple: str = "") -> None:
         self.program = program
-        self.is_gpu_target = target_triple.lower().startswith("nvptx")
+        self.is_gpu_target = target_triple.lower().startswith(GPU_TARGETS)
         self.structs: dict[str, StructType] = {}
         self.unions: dict[str, UnionType] = {}
         self.enums: dict[str, EnumType] = {}
@@ -509,7 +510,7 @@ class Checker:
                     if attr.arg is not None:
                         raise TypeError_("@kernel takes no arguments", attr.span)
                     if not self.is_gpu_target:
-                        raise TypeError_("@kernel requires a GPU target (--target nvptx64-nvidia-cuda)", attr.span)
+                        raise TypeError_("@kernel requires a GPU target (--target nvptx64-nvidia-cuda or amdgcn-amd-amdhsa)", attr.span)
                     is_kernel = True
                 elif attr.name == "cfg":
                     pass
@@ -1535,14 +1536,14 @@ class Checker:
 
         if name in GPU_INDEX_BUILTINS:
             if not self.is_gpu_target:
-                raise TypeError_(f"{name} requires a GPU target (--target nvptx64-nvidia-cuda)", expr.span)
+                raise TypeError_(f"{name} requires a GPU target (--target nvptx64-nvidia-cuda or amdgcn-amd-amdhsa)", expr.span)
             if len(expr.args) != 1 or not isinstance(expr.args[0], IntLitExpr) or not 0 <= expr.args[0].value <= 2:
                 raise TypeError_(f"{name} expects (dimension: literal 0, 1 or 2)", expr.span)
             return U32
 
         if name == "gpu_shared":
             if not self.is_gpu_target:
-                raise TypeError_(f"{name} requires a GPU target (--target nvptx64-nvidia-cuda)", expr.span)
+                raise TypeError_(f"{name} requires a GPU target (--target nvptx64-nvidia-cuda or amdgcn-amd-amdhsa)", expr.span)
             if len(expr.args) != 1 or not isinstance(expr.args[0], TypeNode):
                 raise TypeError_("gpu_shared expects (array type)", expr.span)
             aty = self._resolve_type(expr.args[0])
@@ -1552,7 +1553,7 @@ class Checker:
 
         if name == "gpu_barrier":
             if not self.is_gpu_target:
-                raise TypeError_(f"{name} requires a GPU target (--target nvptx64-nvidia-cuda)", expr.span)
+                raise TypeError_(f"{name} requires a GPU target (--target nvptx64-nvidia-cuda or amdgcn-amd-amdhsa)", expr.span)
             if expr.args:
                 raise TypeError_("gpu_barrier takes no arguments", expr.span)
             return VOID

@@ -360,17 +360,23 @@ fn main(argc: i32, argv: **u8) -> i32 {
         return 1;
     }
 
-    let is_gpu: bool = sv_starts_with(sv_from_cstr(target_str), "nvptx");
+    let is_gpu: bool = target_is_gpu(sv_from_cstr(target_str));
+    let is_amd_gpu: bool = sv_starts_with(sv_from_cstr(target_str), "amdgcn");
     if is_gpu {
         if cmd == CmdKind.Run {
-            printf("lanec error: GPU code cannot be run directly; build a .ptx file and load it from a host program (std/gpu.lane)\n");
+            printf("lanec error: GPU code cannot be run directly; build it and load the output from a host program (std/gpu.lane)\n");
             return 1;
         }
         if emit_mode == EmitMode.Obj || emit_mode == EmitMode.Shared {
-            printf("lanec error: GPU targets support only PTX (the default) and --emit-ir\n");
+            printf("lanec error: GPU targets support only their default output and --emit-ir\n");
             return 1;
         }
-        if emit_mode == EmitMode.Exe { emit_mode = EmitMode.Asm; }
+        if is_amd_gpu && emit_mode == EmitMode.Asm {
+            printf("lanec error: AMD GPU code stays LLVM IR (.ll); the driver compiles it when the host program loads it\n");
+            return 1;
+        }
+        // The machine code differs between AMD GPUs, so the driver makes it from the IR when the program runs
+        if emit_mode == EmitMode.Exe { emit_mode = select(is_amd_gpu, EmitMode.Ir, EmitMode.Asm); }
     }
 
     let t0: f64 = time_now_ms();

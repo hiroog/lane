@@ -1,6 +1,9 @@
-// Lane Standard Library: std/gpu.lane — Run @kernel Functions on NVIDIA GPUs (Windows / Linux)
-// Loads the CUDA driver at run time: no CUDA SDK is needed, and gpu_open just fails on a PC without an NVIDIA GPU.
-// Build the kernels first: lane build kernels.lane --target nvptx64-nvidia-cuda   (-> kernels.ptx)
+// Lane Standard Library: std/gpu.lane — Run @kernel Functions on NVIDIA and AMD GPUs (Windows / Linux)
+// Loads the driver at run time: no SDK is needed (AMD on Linux: the ROCm runtime), and opening just fails on a PC
+// without such a GPU. Build the kernels first:
+//   NVIDIA: lane build kernels.lane --target nvptx64-nvidia-cuda   (-> kernels.ptx), then gpu_open
+//   AMD:    lane build kernels.lane --target amdgcn-amd-amdhsa     (-> kernels.ll),  then gpu_open_amd
+// Everything after that is the same for both.
 //
 // Functions return false / 0 / null on failure; gpu_error_name(g) then tells why.
 // Use a Gpu only from the thread that opened it.
@@ -9,13 +12,17 @@ import "std/io.lane";
 
 const GPU_ERR_NO_DRIVER: i32 = -1;
 const GPU_ERR_FILE: i32 = -2;
+const GPU_ERR_COMPILER: i32 = -3; // the AMD driver's compiler is missing or has an unknown version
+const GPU_ERR_COMPILE: i32 = -4;  // the AMD driver's compiler rejected the kernels; see log
 
 struct Gpu {
     lib: *u8,
     ctx: *u8,
-    err: i32,            // last CUDA error code, or GPU_ERR_*
+    err: i32,            // last CUDA / HIP error code, or GPU_ERR_*
+    is_amd: bool,
     name: [u8; 128],     // device name
-    log: [u8; 4096],     // compiler messages from the last failed gpu_load_ptx
+    isa: [u8; 320],      // AMD only: what to compile for, such as amdgcn-amd-amdhsa--gfx1201
+    log: [u8; 4096],     // compiler messages from the last failed gpu_load
     mem_alloc: fn(*u64, u64) -> i32,
     mem_free: fn(u64) -> i32,
     copy_to_gpu: fn(u64, *const u8, u64) -> i32,
@@ -25,8 +32,10 @@ struct Gpu {
     module_get_fn: fn(**u8, *u8, *const u8) -> i32,
     launch: fn(*u8, u32, u32, u32, u32, u32, u32, u32, *u8, **u8, **u8) -> i32,
     synchronize: fn() -> i32,
-    ctx_destroy: fn(*u8) -> i32,
-    error_name: fn(i32, **u8) -> i32,
+    ctx_destroy: fn(*u8) -> i32,          // NVIDIA only
+    error_name: fn(i32, **u8) -> i32,     // NVIDIA only
+    amd_reset: fn() -> i32,
+    amd_error_name: fn(i32) -> *const u8,
 }
 
 @cfg(windows)
@@ -36,6 +45,19 @@ extern "C" fn GetProcAddress(lib: *u8, name: *const u8) -> *u8;
 
 @cfg(windows)
 fn std_gpu_open_driver() -> *u8 { return LoadLibraryA("nvcuda.dll"); }
+// HIP 7 and 6, and the compiler library that belongs to each
+@cfg(windows)
+fn std_gpu_open_amd_driver() -> *u8 {
+    let lib: *u8 = LoadLibraryA("amdhip64_7.dll");
+    if lib != null { return lib; }
+    return LoadLibraryA("amdhip64_6.dll");
+}
+@cfg(windows)
+fn std_gpu_open_amd_compiler() -> *u8 {
+    let lib: *u8 = LoadLibraryA("amd_comgr_3.dll");
+    if lib != null { return lib; }
+    return LoadLibraryA("amd_comgr_2.dll");
+}
 @cfg(windows)
 fn std_gpu_symbol(lib: *u8, name: *const u8) -> *u8 { return GetProcAddress(lib, name); }
 
@@ -47,6 +69,24 @@ extern "C" fn dlsym(lib: *u8, name: *const u8) -> *u8;
 @cfg(posix)
 fn std_gpu_open_driver() -> *u8 { return dlopen("libcuda.so.1", 2); } // RTLD_NOW
 @cfg(posix)
+fn std_gpu_open_amd_lib(name: *const u8, rocm_path: *const u8) -> *u8 {
+    let lib: *u8 = dlopen(name, 2);
+    if lib != null { return lib; }
+    return dlopen(rocm_path, 2); // ROCm is often not in the library search path
+}
+@cfg(posix)
+fn std_gpu_open_amd_driver() -> *u8 {
+    let lib: *u8 = std_gpu_open_amd_lib("libamdhip64.so.7", "/opt/rocm/lib/libamdhip64.so.7");
+    if lib != null { return lib; }
+    return std_gpu_open_amd_lib("libamdhip64.so.6", "/opt/rocm/lib/libamdhip64.so.6");
+}
+@cfg(posix)
+fn std_gpu_open_amd_compiler() -> *u8 {
+    let lib: *u8 = std_gpu_open_amd_lib("libamd_comgr.so.3", "/opt/rocm/lib/libamd_comgr.so.3");
+    if lib != null { return lib; }
+    return std_gpu_open_amd_lib("libamd_comgr.so.2", "/opt/rocm/lib/libamd_comgr.so.2");
+}
+@cfg(posix)
 fn std_gpu_symbol(lib: *u8, name: *const u8) -> *u8 { return dlsym(lib, name); }
 
 fn std_gpu_ok(g: *Gpu, code: i32) -> bool {
@@ -54,6 +94,31 @@ fn std_gpu_ok(g: *Gpu, code: i32) -> bool {
     return code == 0;
 }
 
+// Finds every symbol before the first call, so an old driver fails here and not in the middle of the work.
+fn std_gpu_symbols(lib: *u8, names: *const *const u8, syms: **u8, count: u64) -> bool {
+    var i: u64 = 0;
+    while i < count {
+        syms[i] = std_gpu_symbol(lib, names[i]);
+        if syms[i] == null { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+// Both drivers have these nine functions with the same parameters; `syms` holds them in this order.
+fn std_gpu_bind(g: *Gpu, syms: **u8) -> void {
+    g.mem_alloc = bitcast(syms[0], fn(*u64, u64) -> i32);
+    g.mem_free = bitcast(syms[1], fn(u64) -> i32);
+    g.copy_to_gpu = bitcast(syms[2], fn(u64, *const u8, u64) -> i32);
+    g.copy_to_host = bitcast(syms[3], fn(*u8, u64, u64) -> i32);
+    g.module_load = bitcast(syms[4], fn(**u8, *const u8, u32, *i32, **u8) -> i32);
+    g.module_unload = bitcast(syms[5], fn(*u8) -> i32);
+    g.module_get_fn = bitcast(syms[6], fn(**u8, *u8, *const u8) -> i32);
+    g.launch = bitcast(syms[7], fn(*u8, u32, u32, u32, u32, u32, u32, u32, *u8, **u8, **u8) -> i32);
+    g.synchronize = bitcast(syms[8], fn() -> i32);
+}
+
+// Opens an NVIDIA GPU.
 fn gpu_open(g: *Gpu, device_index: i32) -> bool {
     mem_zero(cast(g, *u8), sizeof(Gpu));
     g.err = GPU_ERR_NO_DRIVER;
@@ -61,36 +126,21 @@ fn gpu_open(g: *Gpu, device_index: i32) -> bool {
     if lib == null { return false; }
     g.lib = lib;
 
-    // Load every symbol before the first call, so an old driver fails here and not in the middle of the work
     let names: [*const u8; 15] = [
-        "cuInit", "cuDeviceGet", "cuDeviceGetName", "cuCtxCreate_v2",
         "cuMemAlloc_v2", "cuMemFree_v2", "cuMemcpyHtoD_v2", "cuMemcpyDtoH_v2",
-        "cuModuleLoadDataEx", "cuModuleUnload", "cuModuleGetFunction", "cuLaunchKernel",
-        "cuCtxSynchronize", "cuCtxDestroy_v2", "cuGetErrorName",
+        "cuModuleLoadDataEx", "cuModuleUnload", "cuModuleGetFunction", "cuLaunchKernel", "cuCtxSynchronize",
+        "cuInit", "cuDeviceGet", "cuDeviceGetName", "cuCtxCreate_v2", "cuCtxDestroy_v2", "cuGetErrorName",
     ];
     var syms: [*u8; 15];
-    var i: u64 = 0;
-    while i < 15 {
-        syms[i] = std_gpu_symbol(lib, names[i]);
-        if syms[i] == null { return false; }
-        i += 1;
-    }
-    g.mem_alloc = bitcast(syms[4], fn(*u64, u64) -> i32);
-    g.mem_free = bitcast(syms[5], fn(u64) -> i32);
-    g.copy_to_gpu = bitcast(syms[6], fn(u64, *const u8, u64) -> i32);
-    g.copy_to_host = bitcast(syms[7], fn(*u8, u64, u64) -> i32);
-    g.module_load = bitcast(syms[8], fn(**u8, *const u8, u32, *i32, **u8) -> i32);
-    g.module_unload = bitcast(syms[9], fn(*u8) -> i32);
-    g.module_get_fn = bitcast(syms[10], fn(**u8, *u8, *const u8) -> i32);
-    g.launch = bitcast(syms[11], fn(*u8, u32, u32, u32, u32, u32, u32, u32, *u8, **u8, **u8) -> i32);
-    g.synchronize = bitcast(syms[12], fn() -> i32);
+    if !std_gpu_symbols(lib, &names[0], &syms[0], 15) { return false; }
+    std_gpu_bind(g, &syms[0]);
     g.ctx_destroy = bitcast(syms[13], fn(*u8) -> i32);
     g.error_name = bitcast(syms[14], fn(i32, **u8) -> i32);
 
-    let cu_init: fn(u32) -> i32 = bitcast(syms[0], fn(u32) -> i32);
-    let cu_device_get: fn(*i32, i32) -> i32 = bitcast(syms[1], fn(*i32, i32) -> i32);
-    let cu_device_name: fn(*u8, i32, i32) -> i32 = bitcast(syms[2], fn(*u8, i32, i32) -> i32);
-    let cu_ctx_create: fn(**u8, u32, i32) -> i32 = bitcast(syms[3], fn(**u8, u32, i32) -> i32);
+    let cu_init: fn(u32) -> i32 = bitcast(syms[9], fn(u32) -> i32);
+    let cu_device_get: fn(*i32, i32) -> i32 = bitcast(syms[10], fn(*i32, i32) -> i32);
+    let cu_device_name: fn(*u8, i32, i32) -> i32 = bitcast(syms[11], fn(*u8, i32, i32) -> i32);
+    let cu_ctx_create: fn(**u8, u32, i32) -> i32 = bitcast(syms[12], fn(**u8, u32, i32) -> i32);
     var dev: i32 = 0;
     var ctx: *u8 = null;
     if !std_gpu_ok(g, cu_init(0)) { return false; }
@@ -101,17 +151,67 @@ fn gpu_open(g: *Gpu, device_index: i32) -> bool {
     return true;
 }
 
-// Frees everything that still belongs to this Gpu: memory, modules and kernels.
+// Opens an AMD GPU. A CPU with built-in graphics counts as one more device, so look at g.name.
+fn gpu_open_amd(g: *Gpu, device_index: i32) -> bool {
+    mem_zero(cast(g, *u8), sizeof(Gpu));
+    g.is_amd = true;
+    g.err = GPU_ERR_NO_DRIVER;
+    let lib: *u8 = std_gpu_open_amd_driver();
+    if lib == null { return false; }
+    g.lib = lib;
+
+    let names: [*const u8; 15] = [
+        "hipMalloc", "hipFree", "hipMemcpyHtoD", "hipMemcpyDtoH",
+        "hipModuleLoadDataEx", "hipModuleUnload", "hipModuleGetFunction", "hipModuleLaunchKernel", "hipDeviceSynchronize",
+        "hipInit", "hipSetDevice", "hipDeviceGetName", "hipGetDevicePropertiesR0600", "hipDeviceReset", "hipGetErrorName",
+    ];
+    var syms: [*u8; 15];
+    if !std_gpu_symbols(lib, &names[0], &syms[0], 15) { return false; }
+    std_gpu_bind(g, &syms[0]);
+    g.amd_reset = bitcast(syms[13], fn() -> i32);
+    g.amd_error_name = bitcast(syms[14], fn(i32) -> *const u8);
+
+    let hip_init: fn(u32) -> i32 = bitcast(syms[9], fn(u32) -> i32);
+    let hip_set_device: fn(i32) -> i32 = bitcast(syms[10], fn(i32) -> i32);
+    let hip_device_name: fn(*u8, i32, i32) -> i32 = bitcast(syms[11], fn(*u8, i32, i32) -> i32);
+    let hip_properties: fn(*u8, i32) -> i32 = bitcast(syms[12], fn(*u8, i32) -> i32);
+    var props: [u8; 4096]; // hipDeviceProp_tR0600, 1472 bytes; the name of the GPU type is at byte 1160
+    mem_zero(&props[0], 4096);
+    if !std_gpu_ok(g, hip_init(0)) { return false; }
+    if !std_gpu_ok(g, hip_set_device(device_index)) { return false; }
+    if !std_gpu_ok(g, hip_device_name(&g.name[0], 128, device_index)) { return false; }
+    if !std_gpu_ok(g, hip_properties(&props[0], device_index)) { return false; }
+    let prefix: *const u8 = "amdgcn-amd-amdhsa--";
+    let prefix_len: u64 = cstr_len(prefix);
+    mem_copy(&g.isa[0], prefix, prefix_len);
+    mem_copy(&g.isa[prefix_len], &props[1160], 256);
+    g.ctx = lib;
+    return true;
+}
+
+// Frees everything that still belongs to this Gpu: memory, modules and kernels. AMD has no separate contexts, so there
+// this covers everything that the program has on the device.
 fn gpu_close(g: *Gpu) -> void {
     if g.ctx == null { return; }
-    let f: fn(*u8) -> i32 = g.ctx_destroy;
-    f(g.ctx);
+    if g.is_amd {
+        let reset: fn() -> i32 = g.amd_reset;
+        reset();
+    } else {
+        let f: fn(*u8) -> i32 = g.ctx_destroy;
+        f(g.ctx);
+    }
     g.ctx = null;
 }
 
 fn gpu_error_name(g: *Gpu) -> *const u8 {
-    if g.err == GPU_ERR_NO_DRIVER { return "no usable NVIDIA driver"; }
+    if g.err == GPU_ERR_NO_DRIVER { return select(g.is_amd, "no usable AMD driver", "no usable NVIDIA driver"); }
     if g.err == GPU_ERR_FILE { return "cannot read file"; }
+    if g.err == GPU_ERR_COMPILER { return "no usable compiler in the AMD driver"; }
+    if g.err == GPU_ERR_COMPILE { return "the AMD driver cannot compile the kernels"; }
+    if g.is_amd {
+        let amd: fn(i32) -> *const u8 = g.amd_error_name;
+        return amd(g.err);
+    }
     let f: fn(i32, **u8) -> i32 = g.error_name;
     var s: *u8 = null;
     if f(g.err, &s) != 0 || s == null { return "unknown error"; }
@@ -155,17 +255,177 @@ fn gpu_load_ptx(g: *Gpu, ptx: *const u8) -> *u8 {
     return m;
 }
 
-fn gpu_load_ptx_file(g: *Gpu, path: *const u8) -> *u8 {
+// The functions of AMD's compiler library (comgr). Its objects are u64 handles.
+struct StdGpuComgr {
+    create_data: fn(i32, *u64) -> i32,
+    set_data: fn(u64, u64, *const u8) -> i32,
+    set_data_name: fn(u64, *const u8) -> i32,
+    get_data: fn(u64, *u64, *u8) -> i32,
+    release_data: fn(u64) -> i32,
+    create_set: fn(*u64) -> i32,
+    set_add: fn(u64, u64) -> i32,
+    destroy_set: fn(u64) -> i32,
+    create_action: fn(*u64) -> i32,
+    destroy_action: fn(u64) -> i32,
+    action_isa: fn(u64, *const u8) -> i32,
+    action_options: fn(u64, **const u8, u64) -> i32,
+    action_logging: fn(u64, i32) -> i32,
+    do_action: fn(i32, u64, u64, u64) -> i32,
+    result: fn(u64, i32, u64, *u64) -> i32,
+}
+
+const STD_GPU_COMGR_LOG: i32 = 5;
+const STD_GPU_COMGR_BITCODE: i32 = 6; // IR text is fine too
+const STD_GPU_COMGR_EXECUTABLE: i32 = 8;
+const STD_GPU_COMGR_CODEGEN: i32 = 4; // the two steps
+const STD_GPU_COMGR_LINK: i32 = 7;
+
+fn std_gpu_comgr_open(c: *StdGpuComgr) -> bool {
+    let lib: *u8 = std_gpu_open_amd_compiler();
+    if lib == null { return false; }
+    let names: [*const u8; 16] = [
+        "amd_comgr_create_data", "amd_comgr_set_data", "amd_comgr_set_data_name", "amd_comgr_get_data",
+        "amd_comgr_release_data", "amd_comgr_create_data_set", "amd_comgr_data_set_add", "amd_comgr_destroy_data_set",
+        "amd_comgr_create_action_info", "amd_comgr_destroy_action_info", "amd_comgr_action_info_set_isa_name",
+        "amd_comgr_action_info_set_option_list", "amd_comgr_action_info_set_logging", "amd_comgr_do_action",
+        "amd_comgr_action_data_get_data", "amd_comgr_get_version",
+    ];
+    var s: [*u8; 16];
+    if !std_gpu_symbols(lib, &names[0], &s[0], 16) { return false; }
+    c.create_data = bitcast(s[0], fn(i32, *u64) -> i32);
+    c.set_data = bitcast(s[1], fn(u64, u64, *const u8) -> i32);
+    c.set_data_name = bitcast(s[2], fn(u64, *const u8) -> i32);
+    c.get_data = bitcast(s[3], fn(u64, *u64, *u8) -> i32);
+    c.release_data = bitcast(s[4], fn(u64) -> i32);
+    c.create_set = bitcast(s[5], fn(*u64) -> i32);
+    c.set_add = bitcast(s[6], fn(u64, u64) -> i32);
+    c.destroy_set = bitcast(s[7], fn(u64) -> i32);
+    c.create_action = bitcast(s[8], fn(*u64) -> i32);
+    c.destroy_action = bitcast(s[9], fn(u64) -> i32);
+    c.action_isa = bitcast(s[10], fn(u64, *const u8) -> i32);
+    c.action_options = bitcast(s[11], fn(u64, **const u8, u64) -> i32);
+    c.action_logging = bitcast(s[12], fn(u64, i32) -> i32);
+    c.do_action = bitcast(s[13], fn(i32, u64, u64, u64) -> i32);
+    c.result = bitcast(s[14], fn(u64, i32, u64, *u64) -> i32);
+
+    let get_version: fn(*u64, *u64) -> void = bitcast(s[15], fn(*u64, *u64) -> void);
+    var major: u64 = 0;
+    var minor: u64 = 0;
+    get_version(&major, &minor);
+    return major == 3 || (major == 2 && minor >= 9); // older ones are untested
+}
+
+// Returns a copy of the first result of that kind, or null. Free it with free_bytes.
+fn std_gpu_comgr_result(c: *StdGpuComgr, results: u64, kind: i32, len: *u64) -> *u8 {
+    let result: fn(u64, i32, u64, *u64) -> i32 = c.result;
+    let get_data: fn(u64, *u64, *u8) -> i32 = c.get_data;
+    let release_data: fn(u64) -> i32 = c.release_data;
+    var data: u64 = 0;
+    var bytes: *u8 = null;
+    if result(results, kind, 0, &data) != 0 { return null; }
+    if get_data(data, len, null) == 0 {
+        bytes = alloc_bytes(*len + 1);
+        if get_data(data, len, bytes) != 0 {
+            free_bytes(bytes);
+            bytes = null;
+        }
+    }
+    release_data(data);
+    return bytes;
+}
+
+// Runs one compiler step from the set `input` into the set `output`. On failure g.log gets the messages.
+fn std_gpu_comgr_step(g: *Gpu, c: *StdGpuComgr, action: i32, input: u64, output: u64) -> bool {
+    let create_action: fn(*u64) -> i32 = c.create_action;
+    let destroy_action: fn(u64) -> i32 = c.destroy_action;
+    let action_isa: fn(u64, *const u8) -> i32 = c.action_isa;
+    let action_options: fn(u64, **const u8, u64) -> i32 = c.action_options;
+    let action_logging: fn(u64, i32) -> i32 = c.action_logging;
+    let do_action: fn(i32, u64, u64, u64) -> i32 = c.do_action;
+    var info: u64 = 0;
+    if create_action(&info) != 0 { return false; }
+    var options: [*const u8; 1] = ["-O3"];
+    let option_count: u64 = select(action == STD_GPU_COMGR_CODEGEN, cast(1, u64), cast(0, u64));
+    let ok: bool = action_isa(info, &g.isa[0]) == 0
+        && action_options(info, &options[0], option_count) == 0
+        && action_logging(info, 1) == 0
+        && do_action(action, info, input, output) == 0;
+    destroy_action(info);
+    if !ok {
+        var len: u64 = 0;
+        let text: *u8 = std_gpu_comgr_result(c, output, STD_GPU_COMGR_LOG, &len);
+        if text != null {
+            len = min(len, 4095);
+            mem_copy(&g.log[0], text, len);
+            g.log[len] = '\0';
+            free_bytes(text);
+        }
+    }
+    return ok;
+}
+
+// Compiles LLVM IR text to machine code for this AMD GPU. Free the result with free_bytes.
+fn std_gpu_compile_amd(g: *Gpu, ir: *const u8) -> *u8 {
+    g.log[0] = '\0';
+    var c: StdGpuComgr;
+    g.err = GPU_ERR_COMPILER;
+    if !std_gpu_comgr_open(&c) { return null; }
+    g.err = GPU_ERR_COMPILE;
+
+    let create_data: fn(i32, *u64) -> i32 = c.create_data;
+    let set_data: fn(u64, u64, *const u8) -> i32 = c.set_data;
+    let set_data_name: fn(u64, *const u8) -> i32 = c.set_data_name;
+    let release_data: fn(u64) -> i32 = c.release_data;
+    let create_set: fn(*u64) -> i32 = c.create_set;
+    let set_add: fn(u64, u64) -> i32 = c.set_add;
+    let destroy_set: fn(u64) -> i32 = c.destroy_set;
+    var source: u64 = 0;
+    var input: u64 = 0;
+    var object: u64 = 0;
+    var linked: u64 = 0;
+    var code: *u8 = null;
+    if create_data(STD_GPU_COMGR_BITCODE, &source) != 0 { return null; }
+    if create_set(&input) == 0 && create_set(&object) == 0 && create_set(&linked) == 0
+        && set_data(source, cstr_len(ir), ir) == 0 && set_data_name(source, "kernels.bc") == 0 && set_add(input, source) == 0
+        && std_gpu_comgr_step(g, &c, STD_GPU_COMGR_CODEGEN, input, object) && std_gpu_comgr_step(g, &c, STD_GPU_COMGR_LINK, object, linked)
+    {
+        var len: u64 = 0;
+        code = std_gpu_comgr_result(&c, linked, STD_GPU_COMGR_EXECUTABLE, &len);
+    }
+    if linked != 0 { destroy_set(linked); }
+    if object != 0 { destroy_set(object); }
+    if input != 0 { destroy_set(input); }
+    release_data(source);
+    return code;
+}
+
+// Compiles null-terminated kernels for this GPU and returns a module: PTX on NVIDIA, LLVM IR on AMD.
+// On failure g.log has the messages.
+fn gpu_load(g: *Gpu, text: *const u8) -> *u8 {
+    if !g.is_amd { return gpu_load_ptx(g, text); }
+    let code: *u8 = std_gpu_compile_amd(g, text);
+    if code == null { return null; }
+    let f: fn(**u8, *const u8, u32, *i32, **u8) -> i32 = g.module_load;
+    var m: *u8 = null;
+    let ok: bool = std_gpu_ok(g, f(&m, code, 0, null, null));
+    free_bytes(code);
+    return select(ok, m, cast(null, *u8));
+}
+
+// Like gpu_load, from the file that `lane build` wrote.
+fn gpu_load_file(g: *Gpu, path: *const u8) -> *u8 {
     var len: u64 = 0;
     let text: *u8 = io_read_file(path, &len);
     if text == null {
         g.err = GPU_ERR_FILE;
         return null;
     }
-    let m: *u8 = gpu_load_ptx(g, text);
+    let m: *u8 = gpu_load(g, text);
     free_bytes(text);
     return m;
 }
+
+fn gpu_load_ptx_file(g: *Gpu, path: *const u8) -> *u8 { return gpu_load_file(g, path); }
 
 fn gpu_unload(g: *Gpu, module: *u8) -> bool {
     let f: fn(*u8) -> i32 = g.module_unload;

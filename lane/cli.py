@@ -22,6 +22,7 @@ from .lexer import LexError
 from .loader import ImportError_, filter_program_cfg, load_program_from_file
 from .parser import ParseError, parse_source
 from .report import build_report
+from .types import GPU_TARGETS
 
 
 class CompileError(Exception):
@@ -95,7 +96,11 @@ def compile_file(
 
 
 def is_gpu_target(target_triple: str | None) -> bool:
-    return target_triple is not None and target_triple.lower().startswith("nvptx")
+    return target_triple is not None and target_triple.lower().startswith(GPU_TARGETS)
+
+
+def is_amd_gpu_target(target_triple: str | None) -> bool:
+    return target_triple is not None and target_triple.lower().startswith("amdgcn")
 
 
 def reject_unsupported_gpu_options(args: argparse.Namespace) -> None:
@@ -104,9 +109,11 @@ def reject_unsupported_gpu_options(args: argparse.Namespace) -> None:
     if args.check_alias:
         raise CompileError("--check-alias is not supported for GPU targets")
     if args.command == "run":
-        raise CompileError("GPU code cannot be run directly; build a .ptx file and load it from a host program (std/gpu.lane)")
+        raise CompileError("GPU code cannot be run directly; build it and load the output from a host program (std/gpu.lane)")
     if args.command == "build" and (args.emit_obj or args.emit_shared):
-        raise CompileError("GPU targets support only PTX (the default) and --emit-ir")
+        raise CompileError("GPU targets support only their default output and --emit-ir")
+    if args.command == "build" and args.emit_asm and is_amd_gpu_target(args.target):
+        raise CompileError("AMD GPU code stays LLVM IR (.ll); the driver compiles it when the host program loads it")
 
 
 @lru_cache(maxsize=1)
@@ -265,7 +272,8 @@ def cmd_build(args: argparse.Namespace, sources: dict[str, str]) -> int:
         march=march,
     )
 
-    if args.emit_ir:
+    # The machine code differs between AMD GPUs, so the driver makes it from the IR when the program runs
+    if args.emit_ir or is_amd_gpu_target(args.target):
         out_path = Path(args.output) if args.output else src_path.with_suffix(".ll")
         out_path.write_text(ir, encoding="utf-8")
         if args.report == "json":
