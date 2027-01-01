@@ -180,4 +180,4 @@ fn integrate_x(
 - [x] **v0.9 / v0.9.1**: `f16`/`f16x32` (AVX-512 FP16)・`bf16`/`bf16x32`/`dot_bf16` (Zen 5 `vdpbf16ps` / ARM64 `bfdot`)・`gather`/`scatter` (`vgatherdps`/`vscatterdps`)・ビット操作 5 種・`@export` & `--emit-shared` (DLL/SO)
 - [x] **v1.0（セルフホスト達成！）**: `lanec/`（100% Pure-Lane 製ネイティブコンパイラ）が自分自身全 8 ファイルを **4.72 ms**（Python 版比 **18.8倍**）でコンパイルし、Stage 1 → Stage 2 → Stage 3 の **SHA-256 ビット完全一致不動点ブートストラップ** を Windows / Linux 両方で達成！
 - [x] **NVIDIA GPU 対応（最小版）**: `@kernel`・`gpu_global_id` などの組み込み・PTX 出力（Python 版 / `lanec` 両方）・`std/gpu.lane`（CUDA ドライバを実行時に読み込み）・グループ内の共有メモリ `gpu_shared` とバリア `gpu_barrier`
-- [x] **AMD GPU 対応（最小版）**: 同じ `@kernel` を `--target amdgcn-amd-amdhsa` で LLVM IR として出力し、`std/gpu.lane` の `gpu_open_amd` がドライバ内蔵のコンパイラ（comgr）で実行時に機械語へ変換。SDK も機種別ビルドも不要（Windows の R9700 で確認）
+- [x] **AMD GPU 対応（最小版）**: 同じ `@kernel` を `--target amdgcn-amd-amdhsa` で LLVM IR として出力し、`std/gpu.lane` の `gpu_open_amd` がドライバ内蔵のコンパイラ（comgr）で実行時に機械語へ変換。SDK も機種別ビルドも不要（Windows の R9700 と Linux の Radeon 8060S で確認）
