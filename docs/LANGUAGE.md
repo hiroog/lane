@@ -39,7 +39,7 @@ fn step(p: *Particle, dt: f32) -> void { ... }
 
 ### 2.2 ポータブル SIMD ベクトル型 & マスク型
 - 浮動小数ベクトル: `f16x4`, `f16x8`, `f16x16`, `f16x32`（AVX-512 FP16 対応）, `bf16x4`, `bf16x8`, `bf16x16`, `bf16x32`（AVX-512 BF16 / ARM64 BF16 対応・v0.9.1）, `f32x4`, `f32x8`, `f32x16`, `f64x2`, `f64x4`, `f64x8`
-- 整数ベクトル: `i32x4`, `i32x8`, `i32x16`, `i64x2`, `i64x4`, `i64x8`, `u32x4`, `u32x8`, `u32x16`, `u64x2`, `u64x4`, `u64x8`, `u8x16`, `u8x32`, `u8x64`
+- 整数ベクトル: `i32x4`, `i32x8`, `i32x16`, `i64x2`, `i64x4`, `i64x8`, `u32x4`, `u32x8`, `u32x16`, `u64x2`, `u64x4`, `u64x8`, `i8x16`, `i8x32`, `i8x64`, `u8x16`, `u8x32`, `u8x64`
 - マスク型: `mask2`, `mask4`, `mask8`, `mask16`, `mask32`, `mask64`
   - ベクトル同士の比較（`<`, `<=`, `>`, `>=`, `==`, `!=`）は対応レーン長の `maskN` を返します。
   - マスク同士は `&`, `|`, `^`, `!`（または `~`）で論理演算できます。
@@ -151,6 +151,9 @@ musttail return table[next_op](ip, table, acc);
 - `splat(VecType, scalar) -> VecType` — スカラーを全レーンにブロードキャスト
 - `fma(a, b, c)` — ハードウェア積和演算 `a * b + c`（`f16`, `bf16`, `f32`, `f64` および各浮動小数ベクトル）
 - `dot_bf16(acc_f32xN, a_bf16x2N, b_bf16x2N) -> f32xN`（v0.9.1） — BF16 ペア積和の FP32 累積（`N = 4, 8, 16`）。Zen 4/5 AVX-512 BF16 では 1 命令 `vdpbf16ps`、ARM64 NEON では `bfdot`、非対応 CPU ではポータブル展開へ自動低下
+- `dot_i8(acc: i32x4, a: i8x16, b: i8x16) -> i32x4` — 隣り合う 4 組の `i8` の積の和を、各レーンの `acc` に足す。ARM64 では 1 命令 `sdot`、ほかのターゲットでは整数の積和に展開
+- `matmul_i8(acc: i32x4, a: i8x16, b: i8x16) -> i32x4` — `a` と `b` をそれぞれ 8 要素 2 行の行列とみなし、`acc + a * b^T` を行優先の 2x2 で返す。ARM64 では 1 命令 `smmla`（ARMv8.6 の I8MM が必要）、ほかのターゲットでは整数の積和に展開
+  - ARM64 では、プログラムが `dot_i8`（DotProd）・`matmul_i8`（I8MM）・`dot_bf16`（BF16）を 1 つでも使うと、その命令の使用を全関数に許可する（関数ごとに違うと LLVM がインライン化しないため）。その命令を持たない CPU では実行できない
 - `sqrt(x)` / `abs(x)` / `min(a, b)` / `max(a, b)` — スカラー・SIMD 両対応
 - `rsqrt_approx(x)` / `rcp_approx(x)`（v0.6） — 1 命令の高速ハードウェア近似逆平方根・逆数（AVX-512 `vrsqrt14ps`/`vrcp14ps`、AVX2 `vrsqrtps`/`vrcpps`、ARM64 `frsqrte`/`frecpe`、Wasm フォールバックへポータブル低下）
 - `hsum(vec)` / `hmin(vec)` / `hmax(vec)`（v0.6） — SIMD ベクトルの水平リダクション（`@llvm.vector.reduce.*`）

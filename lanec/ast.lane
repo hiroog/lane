@@ -228,7 +228,6 @@ struct FnDef {
     is_fastmath: bool,
     is_fastmath_approx: bool,
     uses_approx: bool,
-    uses_bfdot: bool,
     is_inline_always: bool,
     is_inline_never: bool,
     is_hot: bool,
@@ -413,7 +412,7 @@ fn make_builtin_type(a: *Arena, name: StrView) -> *Type {
         return t;
     }
 
-    // Int SIMD vectors: i32x4/8/16, i64x2/4/8, u32x4/8/16, u64x2/4/8, u8x16/32/64
+    // Int SIMD vectors: i32x4/8/16, i64x2/4/8, u32x4/8/16, u64x2/4/8, i8x16/32/64, u8x16/32/64
     if sv_eq_cstr(name, "i32x4") || sv_eq_cstr(name, "i32x8") || sv_eq_cstr(name, "i32x16") {
         let t: *Type = alloc_type(a, TypeKind.Vec);
         t.elem = alloc_type(a, TypeKind.Int); t.elem.bits = 32; t.elem.is_signed = true;
@@ -442,6 +441,12 @@ fn make_builtin_type(a: *Arena, name: StrView) -> *Type {
         let t: *Type = alloc_type(a, TypeKind.Vec);
         t.elem = alloc_type(a, TypeKind.Int); t.elem.bits = 8; t.elem.is_signed = false;
         t.bits = select(sv_eq_cstr(name, "u8x16"), cast(16, u32), select(sv_eq_cstr(name, "u8x32"), cast(32, u32), cast(64, u32)));
+        return t;
+    }
+    if sv_eq_cstr(name, "i8x16") || sv_eq_cstr(name, "i8x32") || sv_eq_cstr(name, "i8x64") {
+        let t: *Type = alloc_type(a, TypeKind.Vec);
+        t.elem = alloc_type(a, TypeKind.Int); t.elem.bits = 8; t.elem.is_signed = true;
+        t.bits = select(sv_eq_cstr(name, "i8x16"), cast(16, u32), select(sv_eq_cstr(name, "i8x32"), cast(32, u32), cast(64, u32)));
         return t;
     }
 

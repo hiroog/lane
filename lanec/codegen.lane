@@ -36,6 +36,7 @@ struct CodeGen {
     arena: *Arena,
     target: StrView,
     march: StrView,
+    uses_bfdot: bool, uses_i8dot: bool, uses_i8mm: bool, // dot product builtins in the program
     clang_override: *const u8,
     host_bf16: u8, // `--march native`: 0 = clang not asked yet, 1 = no AVX512-BF16, 2 = has it
     // Output buffers
@@ -696,6 +697,17 @@ fn pop_scope(g: *CodeGen) -> void {
     g.scope_depth -= 1;
 }
 
+// Lanes k, k + d1, k + d2, k + d1 + d2 of a <16 x i32>
+fn emit_i8dot_operand(g: *CodeGen, wide: StrView, k: u64, d1: u64, d2: u64) -> StrView {
+    let res: StrView = fresh_reg(g, "i8p");
+    bytebuf_append_cstr(&g.fn_body, "  "); bb_sv(&g.fn_body, res); bytebuf_append_cstr(&g.fn_body, " = shufflevector <16 x i32> "); bb_sv(&g.fn_body, wide);
+    bytebuf_append_cstr(&g.fn_body, ", <16 x i32> poison, <4 x i32> <i32 "); bytebuf_append_u64(&g.fn_body, k);
+    bytebuf_append_cstr(&g.fn_body, ", i32 "); bytebuf_append_u64(&g.fn_body, k + d1);
+    bytebuf_append_cstr(&g.fn_body, ", i32 "); bytebuf_append_u64(&g.fn_body, k + d2);
+    bytebuf_append_cstr(&g.fn_body, ", i32 "); bytebuf_append_u64(&g.fn_body, k + d1 + d2); bytebuf_append_cstr(&g.fn_body, ">\n");
+    return res;
+}
+
 fn has_hw_bf16(g: *CodeGen) -> bool {
     if !(sv_starts_with(g.target, "x86_64") || sv_starts_with(g.target, "amd64")) { return false; }
     if sv_eq_cstr(g.march, "znver4") || sv_eq_cstr(g.march, "znver5")
@@ -881,6 +893,22 @@ fn emit_f32_to_bf16_soft(g: *CodeGen, val: StrView, lanes: u32) -> StrView {
     return res;
 }
 
+// `elem`, or `<lanes x elem>` if lanes > 0
+fn bb_lanes(b: *ByteBuf, elem: *const u8, lanes: u32) -> void {
+    if lanes == 0 { bytebuf_append_cstr(b, elem); return; }
+    bytebuf_push(b, '<'); bytebuf_append_u64(b, cast(lanes, u64)); bytebuf_append_cstr(b, " x ");
+    bytebuf_append_cstr(b, elem); bytebuf_push(b, '>');
+}
+
+fn emit_cast_op(g: *CodeGen, op: *const u8, val: StrView, from: *const u8, to: *const u8, lanes: u32) -> StrView {
+    let r: StrView = fresh_reg(g, "cast");
+    bytebuf_append_cstr(&g.fn_body, "  "); bb_sv(&g.fn_body, r); bytebuf_append_cstr(&g.fn_body, " = ");
+    bytebuf_append_cstr(&g.fn_body, op); bytebuf_push(&g.fn_body, ' '); bb_lanes(&g.fn_body, from, lanes);
+    bytebuf_push(&g.fn_body, ' '); bb_sv(&g.fn_body, val); bytebuf_append_cstr(&g.fn_body, " to ");
+    bb_lanes(&g.fn_body, to, lanes); bytebuf_push(&g.fn_body, '\n');
+    return r;
+}
+
 fn emit_cast(g: *CodeGen, val: StrView, src_in: *Type, dst_in: *Type) -> StrView {
     var src: *Type = src_in;
     var dst: *Type = dst_in;
@@ -893,6 +921,31 @@ fn emit_cast(g: *CodeGen, val: StrView, src_in: *Type, dst_in: *Type) -> StrView
         && src.elem.kind == TypeKind.Int && dst.elem.kind == TypeKind.Int && src.elem.bits == dst.elem.bits
     {
         return val;
+    }
+
+    // ARM64: widen bf16 as the upper half of an f32. The backend of LLVM 18 fails on many uses of fpext from bfloat
+    let src_vec: bool = src.kind == TypeKind.Vec;
+    let src_elem: *Type = select(src_vec, src.elem, src);
+    if src_elem.kind == TypeKind.Float && src_elem.is_bfloat && (sv_starts_with(g.target, "aarch64") || sv_starts_with(g.target, "arm64")) {
+        let lanes: u32 = select(src_vec, src.bits, 0);
+        let bits: StrView = emit_cast_op(g, "bitcast", val, "bfloat", "i16", lanes);
+        let wide: StrView = emit_cast_op(g, "zext", bits, "i16", "i32", lanes);
+        let high: StrView = fresh_reg(g, "bfhigh");
+        bytebuf_append_cstr(&g.fn_body, "  "); bb_sv(&g.fn_body, high); bytebuf_append_cstr(&g.fn_body, " = shl ");
+        bb_lanes(&g.fn_body, "i32", lanes); bytebuf_push(&g.fn_body, ' '); bb_sv(&g.fn_body, wide); bytebuf_append_cstr(&g.fn_body, ", ");
+        if src_vec {
+            bytebuf_push(&g.fn_body, '<');
+            var k: u32 = 0;
+            while k < lanes { bytebuf_append_cstr(&g.fn_body, select(k > 0, ", i32 16", "i32 16")); k += 1; }
+            bytebuf_append_cstr(&g.fn_body, ">\n");
+        } else { bytebuf_append_cstr(&g.fn_body, "16\n"); }
+        let f32v: StrView = emit_cast_op(g, "bitcast", high, "i32", "float", lanes);
+        let f32t: *Type = alloc_type(g.arena, TypeKind.Float);
+        f32t.bits = 32;
+        if !src_vec { return emit_cast(g, f32v, f32t, dst); }
+        let vt: *Type = alloc_type(g.arena, TypeKind.Vec);
+        vt.bits = lanes; vt.elem = f32t;
+        return emit_cast(g, f32v, vt, dst);
     }
 
     // Handle float -> bf16 & f16 <-> bf16 cleanly (scalar & vector)
@@ -1532,8 +1585,51 @@ fn gen_call(g: *alias CodeGen, e: *alias Expr, expected: *alias Type) -> Val {
         bytebuf_append_cstr(&g.fn_body, ", "); bb_sv(&g.fn_body, denom); bytebuf_push(&g.fn_body, '\n');
         return Val { reg: res, ty: va.ty };
     }
+    if sv_eq_cstr(nm, "dot_i8") || sv_eq_cstr(nm, "matmul_i8") {
+        if e.arg_count != 3 { cg_err("dot_i8 and matmul_i8 expect (acc_i32x4, a_i8x16, b_i8x16)"); }
+        let is_dot: bool = sv_eq_cstr(nm, "dot_i8");
+        if is_dot { g.uses_i8dot = true; } else { g.uses_i8mm = true; }
+        let acc_ty: *Type = alloc_type(g.arena, TypeKind.Vec);
+        acc_ty.bits = 4; acc_ty.elem = g.ty_i32;
+        let in_ty: *Type = alloc_type(g.arena, TypeKind.Vec);
+        in_ty.bits = 16; in_ty.elem = alloc_type(g.arena, TypeKind.Int); in_ty.elem.bits = 8; in_ty.elem.is_signed = true;
+        let vacc: Val = gen_expr(g, e.args.expr, acc_ty);
+        let va: Val = gen_expr(g, e.args.next.expr, in_ty);
+        let vb: Val = gen_expr(g, e.args.next.next.expr, in_ty);
+        if !type_eq(vacc.ty, acc_ty) || !type_eq(va.ty, in_ty) || !type_eq(vb.ty, in_ty) {
+            cg_err("dot_i8 and matmul_i8 expect (acc_i32x4, a_i8x16, b_i8x16)");
+        }
+        if sv_starts_with(g.target, "aarch64") || sv_starts_with(g.target, "arm64") {
+            let iname: StrView = sv_from_cstr(select(is_dot, "@llvm.aarch64.neon.sdot.v4i32.v16i8", "@llvm.aarch64.neon.smmla.v4i32.v16i8"));
+            add_intrinsic_sv(g, iname, sv_from_cstr(select(is_dot,
+                "declare <4 x i32> @llvm.aarch64.neon.sdot.v4i32.v16i8(<4 x i32>, <16 x i8>, <16 x i8>)",
+                "declare <4 x i32> @llvm.aarch64.neon.smmla.v4i32.v16i8(<4 x i32>, <16 x i8>, <16 x i8>)")));
+            let res: StrView = fresh_reg(g, "i8dot");
+            bytebuf_append_cstr(&g.fn_body, "  "); bb_sv(&g.fn_body, res); bytebuf_append_cstr(&g.fn_body, " = call <4 x i32> "); bb_sv(&g.fn_body, iname);
+            bytebuf_append_cstr(&g.fn_body, "(<4 x i32> "); bb_sv(&g.fn_body, vacc.reg);
+            bytebuf_append_cstr(&g.fn_body, ", <16 x i8> "); bb_sv(&g.fn_body, va.reg);
+            bytebuf_append_cstr(&g.fn_body, ", <16 x i8> "); bb_sv(&g.fn_body, vb.reg); bytebuf_append_cstr(&g.fn_body, ")\n");
+            return Val { reg: res, ty: acc_ty };
+        }
+        // Elsewhere: one product per result lane and step k
+        let wide: *Type = alloc_type(g.arena, TypeKind.Vec);
+        wide.bits = 16; wide.elem = g.ty_i32;
+        let wa: StrView = emit_cast(g, va.reg, in_ty, wide);
+        let wb: StrView = emit_cast(g, vb.reg, in_ty, wide);
+        let steps: u64 = select(is_dot, 4, 8);
+        var acc: StrView = vacc.reg;
+        var k: u64 = 0;
+        while k < steps {
+            let pa: StrView = emit_i8dot_operand(g, wa, k, select(is_dot, 4, 0), 8);
+            let pb: StrView = emit_i8dot_operand(g, wb, k, select(is_dot, 4, 8), select(is_dot, 8, 0));
+            let prod: Val = emit_binop(g, TokKind.Star, pa, pb, acc_ty);
+            acc = emit_binop(g, TokKind.Plus, acc, prod.reg, acc_ty).reg;
+            k += 1;
+        }
+        return Val { reg: acc, ty: acc_ty };
+    }
     if sv_eq_cstr(nm, "dot_bf16") {
-        g.cur_fn.uses_bfdot = true;
+        g.uses_bfdot = true;
         let vacc: Val = gen_expr(g, e.args.expr, expected);
         let n: u32 = vacc.ty.bits;
         let n2: u32 = n * 2;
@@ -2757,7 +2853,7 @@ fn gen_fn(g: *alias CodeGen, fd: *alias FnDef) -> void {
         pm = pm.next;
     }
 
-    // Generate body BEFORE header so uses_approx / uses_bfdot flags are finalized!
+    // Generate body BEFORE header so uses_approx is finalized!
     gen_block(g, fd.body);
     if !g.terminated {
         if fd.ret_ty.kind == TypeKind.Void { bytebuf_append_cstr(&g.fn_body, "  ret void\n"); }
@@ -2795,9 +2891,9 @@ fn gen_fn(g: *alias CodeGen, fd: *alias FnDef) -> void {
     if fd.is_fastmath && uses_ap { bytebuf_append_cstr(&g.out_fns, " #1"); }
     else if fd.is_fastmath { bytebuf_append_cstr(&g.out_fns, " #0"); }
     else if uses_ap { bytebuf_append_cstr(&g.out_fns, " #2"); }
-    if fd.uses_bfdot && (sv_starts_with(g.target, "aarch64") || sv_starts_with(g.target, "arm64")) {
-        bytebuf_append_cstr(&g.out_fns, " #3");
-    }
+    // Every function gets the CPU features of the dot product builtins, as far as the program uses these: LLVM does not
+    // inline a function into one that lacks some of its features
+    if sv_starts_with(g.target, "aarch64") || sv_starts_with(g.target, "arm64") { bytebuf_append_cstr(&g.out_fns, " #3"); }
     bytebuf_append_cstr(&g.out_fns, " {\nentry:\n");
     bytebuf_append(&g.out_fns, g.fn_allocas.data, g.fn_allocas.len);
     bytebuf_append(&g.out_fns, g.fn_body.data, g.fn_body.len);
@@ -2971,7 +3067,17 @@ fn generate_llvm_ir(prog: *Program, arena: *Arena, target: StrView, march: StrVi
     bytebuf_append_cstr(&out, "attributes #0 = { \"approx-func-fp-math\"=\"true\" \"no-infs-fp-math\"=\"true\" \"no-nans-fp-math\"=\"true\" \"no-signed-zeros-fp-math\"=\"true\" \"reciprocal-estimates\"=\"all:1\" }\n");
     bytebuf_append_cstr(&out, "attributes #1 = { \"approx-func-fp-math\"=\"true\" \"no-infs-fp-math\"=\"true\" \"no-nans-fp-math\"=\"true\" \"no-signed-zeros-fp-math\"=\"true\" \"reciprocal-estimates\"=\"all:0\" }\n");
     bytebuf_append_cstr(&out, "attributes #2 = { \"reciprocal-estimates\"=\"all:0\" }\n");
-    bytebuf_append_cstr(&out, "attributes #3 = { \"target-features\"=\"+bf16\" }\n");
+    bytebuf_append_cstr(&out, "attributes #3 = { ");
+    if g.uses_bfdot || g.uses_i8dot || g.uses_i8mm {
+        bytebuf_append_cstr(&out, "\"target-features\"=\"+neon");
+        if g.uses_bfdot { bytebuf_append_cstr(&out, ",+bf16"); }
+        if g.uses_i8dot || g.uses_i8mm { bytebuf_append_cstr(&out, ",+v8.2a"); }
+        if g.uses_i8dot { bytebuf_append_cstr(&out, ",+dotprod"); }
+        if g.uses_i8mm { bytebuf_append_cstr(&out, ",+i8mm"); }
+        bytebuf_append_cstr(&out, "\" }\n");
+    } else {
+        bytebuf_append_cstr(&out, "\"lane-no-dot-products\" }\n"); // LLVM rejects an empty group
+    }
     bytebuf_append_cstr(&out, "!0 = !{i32 1}\n");
     bytebuf_append_cstr(&out, "!1 = distinct !{!1, !2, !3}\n");
     bytebuf_append_cstr(&out, "!2 = !{!\"llvm.loop.vectorize.enable\", i1 false}\n");
