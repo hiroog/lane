@@ -137,6 +137,8 @@ bin\lane.cmd build examples\gpu_nbody\kernel.lane --target nvptx64-nvidia-cuda  
 bin\lane.cmd run examples\gpu_nbody\main.lane                                 # NVIDIA GPU で N 体計算（65,536 体・175 Gpairs/s）
 bin\lane.cmd build examples\gpu_gemm\kernel.lane --target nvptx64-nvidia-cuda   # GPU 行列積も同じ手順
 bin\lane.cmd run examples\gpu_gemm\main.lane                                  # f32 の行列積（4096×4096・12.9 TFLOP/s）
+bin\lane.cmd build examples\gpu_gemm\kernel.lane --target amdgcn-amd-amdhsa     # AMD GPU 用の kernel.ll を作成（ソースは同じ）
+bin\lane.cmd run examples\gpu_gemm\main.lane examples\gpu_gemm\kernel.ll amd    # Radeon AI PRO R9700 で 4096×4096・14.4 TFLOP/s
 python tools\lane_eval.py examples\bvh_raytracer\realtime_win.lane -l user32 -l gdi32 --top 8 --max-spills bvh16_trace_shadow=0 -- --bench
 python -m unittest discover -s tests -v                                         # 全 46 テスト PASS（v1.2 スタンドアロン lanec・v1.1 フル機能 lanec2・v1.0 Stage1->2->3 不動点・v0.9 f16/bf16/gather/DLL・v0.8 std/enum・v0.7 診断/alias v2 含む）
 ```

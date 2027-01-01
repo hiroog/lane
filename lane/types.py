@@ -5,6 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 
+GPU_TARGETS = ("nvptx", "amdgcn")  # prefixes of the target triples that can have @kernel functions
+
+
 class LaneType:
     def llvm_ir(self) -> str:
         raise NotImplementedError

@@ -6,6 +6,7 @@ from pathlib import Path
 
 from .ast_nodes import Attr, ConstDecl, EnumDecl, ExternFnDecl, FnDecl, Program, Span, StructDecl, UnionDecl
 from .parser import ParseError, parse_source
+from .types import GPU_TARGETS
 
 
 STD_ROOT = Path(__file__).resolve().parent.parent / "std"
@@ -24,6 +25,7 @@ KNOWN_CFG_PREDICATES = {
     "wasm64",
     "gpu",
     "nvptx",
+    "amdgpu",
 }
 
 
@@ -54,8 +56,12 @@ def matches_cfg_predicate(pred: str, target_triple: str, span: Span | None = Non
         return tl.startswith(("x86_64", "amd64"))
     if pred in ("aarch64", "arm64"):
         return tl.startswith(("aarch64", "arm64"))
-    if pred in ("gpu", "nvptx"):
+    if pred == "gpu":
+        return tl.startswith(GPU_TARGETS)
+    if pred == "nvptx":
         return tl.startswith("nvptx")
+    if pred == "amdgpu":
+        return tl.startswith("amdgcn")
     if pred == "wasm32":
         return tl.startswith("wasm32")
     if pred == "wasm64":

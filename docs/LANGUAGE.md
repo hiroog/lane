@@ -6,7 +6,7 @@
 
 ## 1. モジュールとトップレベル宣言
 
-トップレベルには以下の7種類のみを記述します（ヘッダファイル・プリプロセッサなし）。全トップレベル宣言は `@cfg(windows|posix|linux|macos|wasm|x86_64|aarch64|gpu)` によるターゲット条件コンパイルに対応しています（v0.8）。
+トップレベルには以下の7種類のみを記述します（ヘッダファイル・プリプロセッサなし）。全トップレベル宣言は `@cfg(windows|posix|linux|macos|wasm|x86_64|aarch64|gpu|nvptx|amdgpu)` によるターゲット条件コンパイルに対応しています（v0.8）。
 
 ```text
 import "math.lane";                                 // 相対パスで読み込み（重複排除・循環検出あり）
@@ -141,7 +141,7 @@ musttail return table[next_op](ip, table, acc);
 | `@cc(c)` / `@cc(fast)` | 呼び出し規約の指定（デフォルトは `c`） |
 | `@fastmath` / `@fastmath(approx)` | 関数単位で高速浮動小数点最適化を明示許可（`@fastmath` は NR 1回精度の `vrsqrt14ps`/`vrcp14ps`、`@fastmath(approx)` は 1 命令ハードウェア近似）。デフォルトは厳密 IEEE-754 |
 | `@export`（v0.9） | 共有ライブラリ（`--emit-shared`）向けにシンボルをエクスポート（Windows では `dllexport`、POSIX では `dso_local`）。Python `ctypes` や C/Rust から直接呼び出し可能 |
-| `@kernel` | GPU で実行する関数の入口。戻り値は `void`。GPU ターゲット専用で、ホストからだけ起動できる（[8 章](#8-gpunvidia)） |
+| `@kernel` | GPU で実行する関数の入口。戻り値は `void`。GPU ターゲット専用で、ホストからだけ起動できる（[8 章](#8-gpunvidia--amd)） |
 
 ---
 
@@ -200,7 +200,7 @@ musttail return table[next_op](ip, table, acc);
 ```bash
 lane check <file.lane> [--report=json] [--check-alias] [--target=TRIPLE] [--error-format=text|json]
 lane build <file.lane> [-o OUT] [--emit-ir | --emit-asm | --emit-obj | --emit-shared]
-                       [--opt=O0|O1|O2|O3] [--march=native] [--target=TRIPLE]   # --target nvptx64-nvidia-cuda で GPU 用 .ptx を出力
+                       [--opt=O0|O1|O2|O3] [--march=native] [--target=TRIPLE]   # GPU は 8 章
                        [--allow-backend-loop-opt] [--check-alias]
                        [--error-format=text|json]
                        [--report=json | --report-file=PATH]
@@ -234,13 +234,13 @@ lane run   <file.lane> [--check-alias] [--error-format=text|json] [args...]
 - `std/time.lane`: 単調高精度クロック `time_now_sec()` / `time_now_ms()`（`@cfg(windows)` QPC / `@cfg(posix)` `clock_gettime`）
 - `std/rand.lane`: 高速決定論的 PRNG `xorshift32` / `rand_f32` / `xorshift64` / `rand_f64`
 - `std/thread.lane`: `thread_cpu_count()` + 永続マルチコア `ThreadPool`（`thread_pool_create` / `thread_pool_run` / `thread_pool_destroy`、`@cfg(windows)` Win32 / `@cfg(posix)` pthreads）
-- `std/gpu.lane`: NVIDIA GPU の操作（8 章）。Windows / Linux 用
+- `std/gpu.lane`: NVIDIA / AMD GPU の操作（8 章）。Windows / Linux 用
 
 ---
 
-## 8. GPU（NVIDIA）
+## 8. GPU（NVIDIA / AMD）
 
-GPU で動かす関数（カーネル）と、それを呼び出す CPU 側のプログラム（ホスト）を別のファイルに書き、別々にビルドします。CUDA SDK は不要で、ビルドには `clang`、実行には NVIDIA のドライバだけを使います。
+GPU で動かす関数（カーネル）と、それを呼び出す CPU 側のプログラム（ホスト）を別のファイルに書き、別々にビルドします。CUDA SDK は不要で、ビルドには `clang`、実行には GPU のドライバだけを使います。まず NVIDIA の場合を説明します。AMD での違いは[この章の最後](#amd-の-gpu)にあります。
 
 ```text
 // kernel.lane
@@ -261,7 +261,7 @@ import "std/gpu.lane";
 
 var g: Gpu;
 gpu_open(&g, 0);
-let k: *u8 = gpu_kernel(&g, gpu_load_ptx_file(&g, "kernel.ptx"), "add");
+let k: *u8 = gpu_kernel(&g, gpu_load_file(&g, "kernel.ptx"), "add");
 var dst: u64 = gpu_alloc(&g, bytes);                  // GPU メモリのアドレスは u64
 var src: u64 = gpu_alloc(&g, bytes);
 gpu_upload(&g, dst, cast(a, *u8), bytes);
@@ -280,11 +280,31 @@ gpu_close(&g);
 - **グループ内の共有メモリ**: `gpu_shared([T; N])` は、同じグループの全員が読み書きできる高速なメモリを `*T` で返します。中身は初期化されません。書いた場所ごとに 1 つ確保され、1 グループで合計 48 KB ほどまでです。
 - **バリア**: `gpu_barrier()` は、グループの全員がここに来るまで待ちます。共有メモリに書いてから他の要素が読むまでの間に入れます。グループの全員が必ず通る場所に置いてください（一部だけが通ると止まります）。
 - **個数の端数**: `gpu_dispatch` はグループ単位に切り上げて実行するので、カーネル側で `i < n` を確認します。2 次元・3 次元で実行するときは `gpu_dispatch3` を使います。
-- **エラー**: `std/gpu.lane` の関数は失敗すると `false` / `0` / `null` を返します。理由は `gpu_error_name(&g)`、PTX の読み込みエラーの詳細は `g.log` で分かります。
+- **エラー**: `std/gpu.lane` の関数は失敗すると `false` / `0` / `null` を返します。理由は `gpu_error_name(&g)`、カーネルの読み込みエラーの詳細は `g.log` で分かります。
 - **`noalias`**: カーネルのポインタ引数も標準で `noalias` です。同じ GPU メモリを 2 つの引数に渡すときは `*alias T` にします。
-- **対象の GPU**: 標準では RTX 20 シリーズ（`sm_75`）以降で動く PTX を出力します。`--march sm_89` のように変更できます。
+- **対象の GPU**: NVIDIA では、標準で RTX 20 シリーズ（`sm_75`）以降で動く PTX を出力します。`--march sm_89` のように変更できます。
 - **SIMD 型**: GPU では `f32x8` は「8 個のレジスタ」になります。1 命令で 8 個計算できるわけではありませんが、読み込みをまとめたり、値のブロックをレジスタに置いたりするのに使えます（`examples/gpu_gemm/`）。
 - **使えないもの**: `printf` などの C の関数はカーネルから呼べません。`--check-alias` と `--report=json` の命令数の集計も GPU には対応していません。
 - `--opt O0` では、使っていない関数が PTX に残り、読み込みに失敗することがあります。
+
+### AMD の GPU
+
+カーネルのソースは同じです。違うのは、ビルドのターゲットと、GPU を開く関数だけです。
+
+```bash
+lane build kernel.lane --target amdgcn-amd-amdhsa   # -> kernel.ll
+```
+
+```text
+gpu_open_amd(&g, 0);                                  // gpu_open の代わり
+let k: *u8 = gpu_kernel(&g, gpu_load_file(&g, "kernel.ll"), "add");
+```
+
+- **機種ごとのビルドは不要**: 出力は LLVM IR のままです。読み込むときに、ドライバに入っているコンパイラがその PC の GPU に合わせて機械語にします。そのため `--opt` と `--march` は効かず、`--emit-asm` は使えません。大きなカーネルでは読み込みに数秒かかることがあります。
+- **必要なもの**: Windows では AMD のドライバだけです。Linux では ROCm の実行用ライブラリ（`libamdhip64` と `libamd_comgr`）が必要です。
+- **動作確認**: Windows の Radeon AI PRO R9700 で確認しています。Linux とほかの機種は未確認です。
+- **`device_index`**: CPU の内蔵 GPU も 1 台と数えます。どれが開いたかは `g.name` で分かります。
+- **`gpu_close`**: そのプログラムが同じ GPU で使っているものを、ほかの `Gpu` の分も含めてすべて解放します。
+- **片方だけのコード**: `@cfg(nvptx)` / `@cfg(amdgpu)` で分けられます。`@cfg(gpu)` は両方に当てはまります。
 
 動く例は `examples/gpu_nbody/`（基本）と `examples/gpu_gemm/`（共有メモリとバリア）にあります。
