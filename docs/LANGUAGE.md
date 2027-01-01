@@ -151,6 +151,7 @@ musttail return table[next_op](ip, table, acc);
 - `splat(VecType, scalar) -> VecType` — スカラーを全レーンにブロードキャスト
 - `fma(a, b, c)` — ハードウェア積和演算 `a * b + c`（`f16`, `bf16`, `f32`, `f64` および各浮動小数ベクトル）
 - `dot_bf16(acc_f32xN, a_bf16x2N, b_bf16x2N) -> f32xN`（v0.9.1） — BF16 ペア積和の FP32 累積（`N = 4, 8, 16`）。Zen 4/5 AVX-512 BF16 では 1 命令 `vdpbf16ps`、ARM64 NEON では `bfdot`、非対応 CPU ではポータブル展開へ自動低下
+- `lookup16(table: i8x16, index: u8x16) -> i8x16` — 16 要素の表を引く。各レーンは `table[index & 15]`。ARM64 では 1 命令 `tbl`、ほかのターゲットでは要素ごとの読み出しに展開
 - `dot_i8(acc: i32x4, a: i8x16, b: i8x16) -> i32x4` — 隣り合う 4 組の `i8` の積の和を、各レーンの `acc` に足す。ARM64 では 1 命令 `sdot`、ほかのターゲットでは整数の積和に展開
 - `matmul_i8(acc: i32x4, a: i8x16, b: i8x16) -> i32x4` — `a` と `b` をそれぞれ 8 要素 2 行の行列とみなし、`acc + a * b^T` を行優先の 2x2 で返す。ARM64 では 1 命令 `smmla`（ARMv8.6 の I8MM が必要）、ほかのターゲットでは整数の積和に展開
   - ARM64 では、プログラムが `dot_i8`（DotProd）・`matmul_i8`（I8MM）・`dot_bf16`（BF16）を 1 つでも使うと、その命令の使用を全関数に許可する（関数ごとに違うと LLVM がインライン化しないため）。その命令を持たない CPU では実行できない
