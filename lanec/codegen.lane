@@ -2972,6 +2972,13 @@ fn gen_fn(g: *alias CodeGen, fd: *alias FnDef) -> void {
         // Keeps LLVM from moving calls that may reach a gpu_barrier; it drops the mark where there is none
         bytebuf_append_cstr(&g.out_fns, " convergent");
     }
+    if fd.max_group_size != 0 && is_amd_gpu(g) {
+        // With smaller groups, LLVM gives each work-item more registers. NVIDIA gets nothing: the matching .maxntid
+        // made the kernels of lane-llm 10% slower on an RTX 5060 Ti
+        bytebuf_append_cstr(&g.out_fns, " \"amdgpu-flat-work-group-size\"=\"1,");
+        bytebuf_append_u64(&g.out_fns, fd.max_group_size);
+        bytebuf_push(&g.out_fns, '"');
+    }
     let uses_ap: bool = fd.is_fastmath_approx || fd.uses_approx;
     if fd.is_fastmath && uses_ap { bytebuf_append_cstr(&g.out_fns, " #1"); }
     else if fd.is_fastmath { bytebuf_append_cstr(&g.out_fns, " #0"); }

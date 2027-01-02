@@ -234,6 +234,7 @@ struct FnDef {
     is_cold: bool,
     is_exported: bool,
     is_kernel: bool,
+    max_group_size: u64, // of a @kernel; 0 = not declared
     next: *FnDef,
 }
 

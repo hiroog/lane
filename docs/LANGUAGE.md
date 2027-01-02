@@ -141,7 +141,7 @@ musttail return table[next_op](ip, table, acc);
 | `@cc(c)` / `@cc(fast)` | 呼び出し規約の指定（デフォルトは `c`） |
 | `@fastmath` / `@fastmath(approx)` | 関数単位で高速浮動小数点最適化を明示許可（`@fastmath` は NR 1回精度の `vrsqrt14ps`/`vrcp14ps`、`@fastmath(approx)` は 1 命令ハードウェア近似）。デフォルトは厳密 IEEE-754 |
 | `@export`（v0.9） | 共有ライブラリ（`--emit-shared`）向けにシンボルをエクスポート（Windows では `dllexport`、POSIX では `dso_local`）。Python `ctypes` や C/Rust から直接呼び出し可能 |
-| `@kernel` | GPU で実行する関数の入口。戻り値は `void`。GPU ターゲット専用で、ホストからだけ起動できる（[8 章](#8-gpunvidia--amd)） |
+| `@kernel` / `@kernel(N)` | GPU で実行する関数の入口。`N` は 1 グループの大きさの上限。戻り値は `void`。GPU ターゲット専用で、ホストからだけ起動できる（[8 章](#8-gpunvidia--amd)） |
 
 ---
 
@@ -279,6 +279,7 @@ gpu_close(&g);
 - **番号の取得**: `gpu_global_id(d)`（全体での番号）、`gpu_local_id(d)`（グループ内の番号）、`gpu_local_size(d)`、`gpu_group_id(d)`、`gpu_group_count(d)`。`d` は `0`〜`2` のリテラル、戻り値は `u32` です。
 - **グループ内の共有メモリ**: `gpu_shared([T; N])` は、同じグループの全員が読み書きできる高速なメモリを `*T` で返します。中身は初期化されません。書いた場所ごとに 1 つ確保され、1 グループで合計 48 KB ほどまでです。
 - **バリア**: `gpu_barrier()` は、グループの全員がここに来るまで待ちます。共有メモリに書いてから他の要素が読むまでの間に入れます。グループの全員が必ず通る場所に置いてください（一部だけが通ると止まります）。
+- **グループの大きさの上限**: `@kernel(256)` のように書くと、そのカーネルの 1 グループは最大 256 個（`gpu_local_size(0)` × `(1)` × `(2)`、1〜1024 のリテラル）と宣言できます。AMD では、コンパイラが 1 個あたりに使えるレジスタが増え、レジスタを多く使うカーネルが速くなることがあります。超える大きさで起動すると `gpu_dispatch` が `false` を返します。NVIDIA では何も変わらず、超えてもエラーになりません。
 - **個数の端数**: `gpu_dispatch` はグループ単位に切り上げて実行するので、カーネル側で `i < n` を確認します。2 次元・3 次元で実行するときは `gpu_dispatch3` を使います。
 - **エラー**: `std/gpu.lane` の関数は失敗すると `false` / `0` / `null` を返します。理由は `gpu_error_name(&g)`、カーネルの読み込みエラーの詳細は `g.log` で分かります。
 - **`noalias`**: カーネルのポインタ引数も標準で `noalias` です。同じ GPU メモリを 2 つの引数に渡すときは `*alias T` にします。
