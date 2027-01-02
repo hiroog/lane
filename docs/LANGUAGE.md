@@ -303,8 +303,8 @@ let k: *u8 = gpu_kernel(&g, gpu_load_file(&g, "kernel.ll"), "add");
 
 - **機種ごとのビルドは不要**: 出力は LLVM IR のままです。読み込むときに、ドライバに入っているコンパイラがその PC の GPU に合わせて機械語にします。そのため `--opt` と `--march` は効かず、`--emit-asm` は使えません。大きなカーネルでは読み込みに数秒かかることがあります。
 - **必要なもの**: Windows では AMD のドライバだけです。Linux では ROCm の実行用ライブラリ（AMD の apt リポジトリの `hip-runtime-amd`）が必要で、ユーザーを `render` グループに入れます。
-- **動作確認**: Radeon AI PRO R9700（RDNA 4、Windows）と、Ryzen AI Max+ 395 の内蔵 GPU Radeon 8060S（RDNA 3.5、Ubuntu 24.04 + ROCm 7.2.4）で確認しています。
-- **`device_index`**: CPU の内蔵 GPU も 1 台と数えます。どれが開いたかは `g.name` で分かります。
+- **動作確認**: Radeon AI PRO R9700（RDNA 4、Windows）、Ryzen AI Max+ 395 の内蔵 GPU Radeon 8060S（RDNA 3.5、Ubuntu 24.04 + ROCm 7.2.4）、Ryzen 7 9700X の内蔵 GPU（RDNA 2、Windows）で確認しています。
+- **`device_index`**: CPU の内蔵 GPU も 1 台と数えます。どれが開いたかは `g.name` で分かります。環境変数 `HIP_VISIBLE_DEVICES=1` のように指定すると、その番号の GPU だけが見えるようになります。
 - **`gpu_close`**: そのプログラムが同じ GPU で使っているものを、ほかの `Gpu` の分も含めてすべて解放します。
 - **片方だけのコード**: `@cfg(nvptx)` / `@cfg(amdgpu)` で分けられます。`@cfg(gpu)` は両方に当てはまります。
 
