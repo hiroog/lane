@@ -131,30 +131,36 @@ def find_clang() -> str:
     return "clang"
 
 
-@lru_cache(maxsize=1)
-def find_windows_msvc_lib_dirs() -> tuple[str, ...]:
-    """Auto-discover MSVC + Windows Kits x64 lib directories so plain PowerShell works without vcvarsall."""
+def windows_lib_arch(target_triple: str) -> str:
+    """Name of the library directories of Visual Studio and the Windows Kits for this target."""
+    return "arm64" if target_triple.lower().startswith(("aarch64", "arm64")) else "x64"
+
+
+@lru_cache(maxsize=None)
+def find_windows_msvc_lib_dirs(arch: str = "x64") -> tuple[str, ...]:
+    """Auto-discover MSVC + Windows Kits lib directories so plain PowerShell works without vcvarsall."""
     if platform.system() != "Windows":
         return ()
     dirs: list[str] = []
 
-    # 1. Visual Studio MSVC lib\x64 (supports VS 2019 / 2022 / 18+ across Community/Pro/Enterprise/BuildTools)
+    # 1. Visual Studio MSVC lib\<arch> (supports VS 2019 / 2022 / 18+ across Community/Pro/Enterprise/BuildTools)
     msvc_candidates: list[Path] = []
     for base in (Path(r"C:\Program Files\Microsoft Visual Studio"), Path(r"C:\Program Files (x86)\Microsoft Visual Studio")):
         if base.is_dir():
-            msvc_candidates.extend(base.glob("*/*/VC/Tools/MSVC/*/lib/x64"))
+            # Without the ARM64 build tools, lib\arm64 exists but holds only the sanitizers
+            msvc_candidates.extend(p.parent for p in base.glob(f"*/*/VC/Tools/MSVC/*/lib/{arch}/libcmt.lib"))
     if msvc_candidates:
         msvc_candidates.sort(key=lambda p: p.parts)
         dirs.append(str(msvc_candidates[-1]))
 
-    # 2. Windows 10/11 SDK UCRT + UM lib\x64
+    # 2. Windows 10/11 SDK UCRT + UM lib\<arch>
     kits_base = Path(r"C:\Program Files (x86)\Windows Kits\10\Lib")
     if kits_base.is_dir():
         versions = sorted([p for p in kits_base.iterdir() if p.is_dir()], key=lambda p: p.name)
         if versions:
             latest = versions[-1]
             for sub in ("ucrt", "um"):
-                p = latest / sub / "x64"
+                p = latest / sub / arch
                 if p.is_dir():
                     dirs.append(str(p))
 
@@ -201,6 +207,7 @@ def invoke_clang(
     t0 = time.perf_counter()
     effective_target = target_triple or host_target_triple()
     target_lower = effective_target.lower()
+    hint = ""
     is_wasm = target_lower.startswith("wasm")
     cmd = [find_clang(), "-x", "ir", "-", f"-{opt}", "-Wno-override-module"]
     if target_triple:
@@ -223,8 +230,15 @@ def invoke_clang(
                 cmd.append("-fPIC")
         cmd += ["-o", str(output_path)]
         if is_windows_msvc:
-            for lib_dir in find_windows_msvc_lib_dirs():
+            arch = windows_lib_arch(target_lower)
+            lib_dirs = find_windows_msvc_lib_dirs(arch)
+            for lib_dir in lib_dirs:
                 cmd.append(f"-Wl,/libpath:{lib_dir}")
+            if not any("MSVC" in Path(d).parts for d in lib_dirs):
+                hint = (
+                    f"\nhint: the C++ libraries for {arch} Windows were not found; "
+                    f"add the MSVC {arch} build tools in the Visual Studio Installer"
+                )
             cmd += ["-llegacy_stdio_definitions"]
         elif not is_wasm:
             cmd += ["-lm", "-pthread"]
@@ -236,7 +250,7 @@ def invoke_clang(
     proc = subprocess.run(cmd, input=ir_text.encode("utf-8"), capture_output=True)
     t1 = time.perf_counter()
     if proc.returncode != 0:
-        raise CompileError(f"clang backend failed:\n{proc.stderr.decode('utf-8', errors='replace')}")
+        raise CompileError(f"clang backend failed:\n{proc.stderr.decode('utf-8', errors='replace')}{hint}")
     return round((t1 - t0) * 1000, 3)
 
 

@@ -207,6 +207,7 @@ lane build <file.lane> [-o OUT] [--emit-ir | --emit-asm | --emit-obj | --emit-sh
 lane run   <file.lane> [--check-alias] [--error-format=text|json] [args...]
 ```
 
+- **ARM64 版 Windows の exe**: x64 の Windows から `--target aarch64-pc-windows-msvc` で作れます。Visual Studio Installer の「個別のコンポーネント」で、MSVC の ARM64 用ビルドツールを追加しておいてください。
 - **マルチファイル・キャレット診断 & `--error-format=json`（v0.7）**：
   - `import` 先を含む全ファイルで、ファイルパス・行/列・該当ソース行・`^` キャレット・Lane 固有の修正ヒント（暗黙変換 → `cast`、C 型名 → Lane 型名など）を表示します。
   - `--error-format=json` で AI ツール向けの構造化エラー JSON を出力します。
