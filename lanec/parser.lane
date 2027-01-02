@@ -99,6 +99,7 @@ struct ParsedAttrs {
     is_cold: bool,
     is_exported: bool,
     is_kernel: bool,
+    max_group_size: u64,
 }
 
 fn parse_attrs(p: *Parser) -> ParsedAttrs {
@@ -113,6 +114,7 @@ fn parse_attrs(p: *Parser) -> ParsedAttrs {
         is_cold: false,
         is_exported: false,
         is_kernel: false,
+        max_group_size: 0,
     };
     while p_cur(p).kind == TokKind.At {
         p_adv(p);
@@ -120,9 +122,16 @@ fn parse_attrs(p: *Parser) -> ParsedAttrs {
         var has_arg: bool = false;
         var arg_sv: StrView = sv_make(null, 0);
         if p_match(p, TokKind.LParen) {
-            let arg_tok: Token = p_expect(p, TokKind.Ident, "attribute argument");
-            arg_sv = arg_tok.text;
-            has_arg = true;
+            if sv_eq_cstr(name.text, "kernel") {
+                let size: i64 = p_cur(p).int_val;
+                if p_cur(p).kind != TokKind.IntLit || size < 1 || size > 1024 { p_err(p, "@kernel takes the largest group size (1 to 1024) or no argument"); }
+                a.max_group_size = cast(size, u64);
+                p_adv(p);
+            } else {
+                let arg_tok: Token = p_expect(p, TokKind.Ident, "attribute argument");
+                arg_sv = arg_tok.text;
+                has_arg = true;
+            }
             p_expect(p, TokKind.RParen, "')'");
         }
         if sv_eq_cstr(name.text, "cfg") {
@@ -143,7 +152,6 @@ fn parse_attrs(p: *Parser) -> ParsedAttrs {
         } else if sv_eq_cstr(name.text, "export") {
             a.is_exported = true;
         } else if sv_eq_cstr(name.text, "kernel") {
-            if has_arg { p_err(p, "@kernel takes no arguments"); }
             a.is_kernel = true;
         }
     }
@@ -862,6 +870,7 @@ fn parse_module(p: *Parser, prog: *Program) -> void {
                 fd.is_cold = attrs.is_cold;
                 fd.is_exported = attrs.is_exported;
                 fd.is_kernel = attrs.is_kernel;
+                fd.max_group_size = attrs.max_group_size;
                 if prog.fns == null { prog.fns = fd; }
                 else {
                     var cur: *FnDef = prog.fns;

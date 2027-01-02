@@ -696,6 +696,10 @@ class CodeGen:
         if self.is_gpu:
             # Keeps LLVM from moving calls that may reach a gpu_barrier; it drops the mark where there is none
             fn_attrs.append("convergent")
+        if sig.max_group_size is not None and self.is_amd_gpu:
+            # With smaller groups, LLVM gives each work-item more registers. NVIDIA gets nothing: the matching .maxntid
+            # made the kernels of lane-llm 10% slower on an RTX 5060 Ti
+            fn_attrs.append(f'"amdgpu-flat-work-group-size"="1,{sig.max_group_size}"')
 
         param_strs: list[str] = []
         for pname, pty in sig.params:

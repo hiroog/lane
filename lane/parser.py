@@ -190,8 +190,10 @@ class Parser:
             name_tok = self.expect("IDENT", "attribute name")
             arg: Optional[str] = None
             if self.match("LPAREN"):
-                arg_tok = self.expect("IDENT", "attribute argument")
-                arg = arg_tok.value
+                if name_tok.value == "kernel" and self.cur().kind == "INT":
+                    arg = str(self.advance().value)
+                else:
+                    arg = self.expect("IDENT", "attribute argument").value
                 self.expect("RPAREN", "')'")
             if name_tok.value == "cfg" and not arg:
                 raise ParseError("@cfg requires a target predicate, e.g. @cfg(windows) or @cfg(posix)", at_tok.span)

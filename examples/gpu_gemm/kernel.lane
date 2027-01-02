@@ -21,7 +21,7 @@ const DEPTH: u64 = 32;   // columns of A / rows of B copied to shared memory at 
 
 // 256 work-items form a 16 x 16 grid. Each keeps an 8 x 8 block of C in registers, so one step along k
 // reads 16 floats from shared memory for 64 multiply-adds. On a GPU, f32x8 is simply 8 registers.
-@kernel
+@kernel(256)
 fn gemm_shared(a: *const f32, b: *const f32, c: *f32, n: u32) -> void {
     let sa: *f32 = gpu_shared([f32; 4096]);   // [DEPTH][TILE], A transposed
     let sb: *f32 = gpu_shared([f32; 4096]);   // [DEPTH][TILE]

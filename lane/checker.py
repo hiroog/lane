@@ -100,6 +100,7 @@ class FnSig:
     fastmath_approx: bool = False
     exported: bool = False
     is_kernel: bool = False
+    max_group_size: Optional[int] = None  # of a @kernel; None = not declared
 
 
 @dataclass(frozen=True)
@@ -481,6 +482,7 @@ class Checker:
             fastmath_approx = False
             exported = False
             is_kernel = False
+            max_group_size = None
             for attr in fn.attrs:
                 if attr.name == "inline":
                     if attr.arg not in ("always", "never"):
@@ -508,7 +510,9 @@ class Checker:
                     exported = True
                 elif attr.name == "kernel":
                     if attr.arg is not None:
-                        raise TypeError_("@kernel takes no arguments", attr.span)
+                        max_group_size = int(attr.arg) if attr.arg.isdecimal() else 0
+                        if not 1 <= max_group_size <= 1024:
+                            raise TypeError_("@kernel takes the largest group size (1 to 1024) or no argument", attr.span)
                     if not self.is_gpu_target:
                         raise TypeError_("@kernel requires a GPU target (--target nvptx64-nvidia-cuda or amdgcn-amd-amdhsa)", attr.span)
                     is_kernel = True
@@ -535,6 +539,7 @@ class Checker:
                 fastmath_approx=fastmath_approx,
                 exported=exported,
                 is_kernel=is_kernel,
+                max_group_size=max_group_size,
             )
 
     def _push_scope(self) -> None:

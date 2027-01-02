@@ -2838,6 +2838,36 @@ fn k(dst: *u32) -> void {
         self.assertRegex(ir, fence + r"  call void @llvm\.amdgcn\.s\.barrier\(\)\n" + fence)
         self.assertIn('!"amdhsa_code_object_version", i32 500', ir)
 
+    def test_kernel_max_group_size(self) -> None:
+        exe_ext = ".exe" if os.name == "nt" else ""
+        marks = {self.GPU_TARGET: "", self.AMD_TARGET: '"amdgpu-flat-work-group-size"="1,256" '}
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            lanec = td_path / f"lanec{exe_ext}"
+            p = self._run_lane("build", str(ROOT / "lanec" / "main.lane"), "-o", str(lanec))
+            self.assertEqual(p.returncode, 0, msg=p.stdout + p.stderr)
+            src = td_path / "k.lane"
+            out = td_path / "k.ll"
+
+            def run_lanec(*args: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run([str(lanec), *args], capture_output=True, text=True, cwd=str(ROOT))
+
+            for name, run in (("python", self._run_lane), ("lanec", run_lanec)):
+                for target, mark in marks.items():
+                    with self.subTest(compiler=name, target=target):
+                        src.write_text("@kernel(256) fn a() -> void { } @kernel fn b() -> void { }", encoding="utf-8")
+                        p = run("build", str(src), "--target", target, "--emit-ir", "-o", str(out))
+                        self.assertEqual(p.returncode, 0, msg=p.stdout + p.stderr)
+                        ir = out.read_text(encoding="utf-8")
+                        self.assertIn(f"@a() convergent {mark}{{", ir)
+                        self.assertIn("@b() convergent {", ir)
+                for bad in ("@kernel(0)", "@kernel(1025)", "@kernel(big)", "@kernel()", "@inline(4)"):
+                    with self.subTest(compiler=name, attr=bad):
+                        src.write_text(f"{bad} fn k() -> void {{ }}", encoding="utf-8")
+                        p = run("build", str(src), "--target", self.AMD_TARGET, "-o", str(out))
+                        self.assertEqual(p.returncode, 1, msg=p.stdout + p.stderr)
+                        self.assertIn("argument", p.stdout + p.stderr)
+
     def test_amd_gpu_both_compilers_and_examples_match_cpu(self) -> None:
         exe_ext = ".exe" if os.name == "nt" else ""
         with tempfile.TemporaryDirectory() as td:
