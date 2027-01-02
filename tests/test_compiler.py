@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 
 from lane.checker import TypeError_
-from lane.cli import compile_source, invoke_clang
+from lane.cli import compile_source, find_windows_msvc_lib_dirs, invoke_clang
 from lane.codegen import host_supports_avx512bf16, host_target_triple
 from lane.parser import ParseError
 from lane.report import build_report
@@ -2837,6 +2837,38 @@ fn k(dst: *u32) -> void {
         fence = r'  fence syncscope\("workgroup"\) seq_cst\n'
         self.assertRegex(ir, fence + r"  call void @llvm\.amdgcn\.s\.barrier\(\)\n" + fence)
         self.assertIn('!"amdhsa_code_object_version", i32 500', ir)
+
+    @unittest.skipUnless(os.name == "nt", "links with the libraries of Visual Studio")
+    def test_windows_arm64_link(self) -> None:
+        target = "aarch64-pc-windows-msvc"
+        has_libs = any("MSVC" in Path(d).parts for d in find_windows_msvc_lib_dirs("arm64"))
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            lanec = td_path / "lanec.exe"
+            p = self._run_lane("build", str(ROOT / "lanec" / "main.lane"), "-o", str(lanec))
+            self.assertEqual(p.returncode, 0, msg=p.stdout + p.stderr)
+            src = td_path / "hello.lane"
+            src.write_text(
+                'extern "C" fn printf(f: *const u8, ...) -> i32;\nfn main() -> i32 { printf("hello\\n"); return 0; }\n',
+                encoding="utf-8",
+            )
+
+            def run_lanec(*args: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run([str(lanec), *args], capture_output=True, text=True, cwd=str(ROOT))
+
+            for name, run in (("python", self._run_lane), ("lanec", run_lanec)):
+                with self.subTest(compiler=name):
+                    exe = td_path / f"hello_{name}.exe"
+                    p = run("build", str(src), "--target", target, "-o", str(exe))
+                    if not has_libs:
+                        self.assertNotEqual(p.returncode, 0)
+                        self.assertIn("add the MSVC arm64 build tools", p.stdout + p.stderr)
+                        self.assertNotIn("machine type x64 conflicts", p.stdout + p.stderr)
+                        continue
+                    self.assertEqual(p.returncode, 0, msg=p.stdout + p.stderr)
+                    data = exe.read_bytes()
+                    pe = int.from_bytes(data[60:64], "little")
+                    self.assertEqual(data[pe + 4 : pe + 6], b"\x64\xaa")  # IMAGE_FILE_MACHINE_ARM64
 
     def test_kernel_max_group_size(self) -> None:
         exe_ext = ".exe" if os.name == "nt" else ""

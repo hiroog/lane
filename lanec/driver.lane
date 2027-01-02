@@ -2,6 +2,7 @@
 // Enables `lanec build` / `lanec run` / `lanec check` with ZERO Python dependency!
 import "std/mem.lane";
 import "std/io.lane";
+import "tokens.lane";
 
 // ==================== Windows Implementation ====================
 
@@ -122,8 +123,9 @@ fn drv_cstr_cmp(a: *const u8, b: *const u8) -> i32 {
     return 0;
 }
 
+// The latest directory in `parent` that has the file `needed`, a path with a leading backslash ("" = any directory)
 @cfg(windows)
-fn drv_find_latest_subdir(parent: *const u8, best_out: *ByteBuf) -> bool {
+fn drv_find_latest_subdir(parent: *const u8, needed: *const u8, best_out: *ByteBuf) -> bool {
     var pat: ByteBuf = bytebuf_create(256);
     bytebuf_append_cstr(&pat, parent);
     bytebuf_append_cstr(&pat, "\\*");
@@ -144,7 +146,15 @@ fn drv_find_latest_subdir(parent: *const u8, best_out: *ByteBuf) -> bool {
         if (fd.attrs & 0x10) != 0 {
             let is_dot: bool = (fd.name[0] == '.' && fd.name[1] == '\0');
             let is_dotdot: bool = (fd.name[0] == '.' && fd.name[1] == '.' && fd.name[2] == '\0');
-            if !is_dot && !is_dotdot {
+            var probe: ByteBuf = bytebuf_create(320);
+            bytebuf_append_cstr(&probe, parent);
+            bytebuf_push(&probe, '\\');
+            bytebuf_append_cstr(&probe, &fd.name[0]);
+            bytebuf_append_cstr(&probe, needed);
+            bytebuf_push(&probe, '\0');
+            let is_usable: bool = drv_path_exists(probe.data);
+            bytebuf_destroy(&probe);
+            if !is_dot && !is_dotdot && is_usable {
                 if !has_best || drv_cstr_cmp(&fd.name[0], &best_name[0]) > 0 {
                     let nlen: u64 = cstr_len(&fd.name[0]);
                     if nlen < 260 {
@@ -214,8 +224,13 @@ fn drv_find_clang(out: *ByteBuf) -> void {
     bytebuf_push(out, '\0');
 }
 
+// Name of the library directories of Visual Studio and the Windows Kits for this target
+fn drv_win_lib_arch(target: StrView) -> *const u8 {
+    return select(sv_starts_with(target, "aarch64") || sv_starts_with(target, "arm64"), "arm64", "x64");
+}
+
 @cfg(windows)
-fn drv_try_vs_root(cmd: *ByteBuf, vs_root: *const u8) -> bool {
+fn drv_try_vs_root(cmd: *ByteBuf, vs_root: *const u8, arch: *const u8) -> bool {
     if !drv_is_dir(vs_root) { return false; }
     var year_dir: ByteBuf = bytebuf_create(256);
     var found_msvc: bool = false;
@@ -233,6 +248,12 @@ fn drv_try_vs_root(cmd: *ByteBuf, vs_root: *const u8) -> bool {
     if h == inv_h { bytebuf_destroy(&year_dir); return false; }
 
     var best_lib: ByteBuf = bytebuf_create(256);
+    // Without the ARM64 build tools, lib\arm64 exists but holds only the sanitizers, so look for the C library
+    var crt: ByteBuf = bytebuf_create(64);
+    bytebuf_append_cstr(&crt, "\\lib\\");
+    bytebuf_append_cstr(&crt, arch);
+    bytebuf_append_cstr(&crt, "\\libcmt.lib");
+    bytebuf_push(&crt, '\0');
     loop {
         if (fd.attrs & 0x10) != 0 && fd.name[0] != '.' {
             bytebuf_clear(&year_dir);
@@ -260,17 +281,16 @@ fn drv_try_vs_root(cmd: *ByteBuf, vs_root: *const u8) -> bool {
                         bytebuf_append_cstr(&msvc_base, "\\VC\\Tools\\MSVC");
                         bytebuf_push(&msvc_base, '\0');
                         var mver: ByteBuf = bytebuf_create(256);
-                        if drv_find_latest_subdir(msvc_base.data, &mver) {
+                        if drv_find_latest_subdir(msvc_base.data, crt.data, &mver) {
                             var lib_p: ByteBuf = bytebuf_create(256);
                             bytebuf_append_cstr(&lib_p, mver.data);
-                            bytebuf_append_cstr(&lib_p, "\\lib\\x64");
+                            bytebuf_append_cstr(&lib_p, "\\lib\\");
+                            bytebuf_append_cstr(&lib_p, arch);
                             bytebuf_push(&lib_p, '\0');
-                            if drv_is_dir(lib_p.data) {
-                                if !found_msvc || drv_cstr_cmp(lib_p.data, best_lib.data) > 0 {
-                                    bytebuf_clear(&best_lib);
-                                    bytebuf_append(&best_lib, lib_p.data, lib_p.len);
-                                    found_msvc = true;
-                                }
+                            if !found_msvc || drv_cstr_cmp(lib_p.data, best_lib.data) > 0 {
+                                bytebuf_clear(&best_lib);
+                                bytebuf_append(&best_lib, lib_p.data, lib_p.len);
+                                found_msvc = true;
                             }
                             bytebuf_destroy(&lib_p);
                         }
@@ -285,6 +305,7 @@ fn drv_try_vs_root(cmd: *ByteBuf, vs_root: *const u8) -> bool {
         if FindNextFileA(h, &fd) == 0 { break; }
     }
     FindClose(h);
+    bytebuf_destroy(&crt);
     bytebuf_destroy(&year_dir);
 
     if found_msvc {
@@ -300,17 +321,18 @@ fn drv_try_vs_root(cmd: *ByteBuf, vs_root: *const u8) -> bool {
     return found_msvc;
 }
 
+// Returns false when Visual Studio has no C++ libraries for `arch`.
 @cfg(windows)
-fn drv_append_win_msvc_libpaths(cmd: *ByteBuf) -> void {
-    if !drv_try_vs_root(cmd, "C:\\Program Files\\Microsoft Visual Studio") {
-        drv_try_vs_root(cmd, "C:\\Program Files (x86)\\Microsoft Visual Studio");
-    }
-    // Windows 10/11 Kits UCRT + UM lib\x64
+fn drv_append_win_msvc_libpaths(cmd: *ByteBuf, arch: *const u8) -> bool {
+    var found: bool = drv_try_vs_root(cmd, "C:\\Program Files\\Microsoft Visual Studio", arch);
+    if !found { found = drv_try_vs_root(cmd, "C:\\Program Files (x86)\\Microsoft Visual Studio", arch); }
+    // Windows 10/11 Kits UCRT + UM lib\<arch>
     var kit_ver: ByteBuf = bytebuf_create(256);
-    if drv_find_latest_subdir("C:\\Program Files (x86)\\Windows Kits\\10\\Lib", &kit_ver) {
+    if drv_find_latest_subdir("C:\\Program Files (x86)\\Windows Kits\\10\\Lib", "", &kit_ver) {
         var ucrt: ByteBuf = bytebuf_create(280);
         bytebuf_append_cstr(&ucrt, kit_ver.data);
-        bytebuf_append_cstr(&ucrt, "\\ucrt\\x64");
+        bytebuf_append_cstr(&ucrt, "\\ucrt\\");
+        bytebuf_append_cstr(&ucrt, arch);
         bytebuf_push(&ucrt, '\0');
         if drv_is_dir(ucrt.data) {
             var fl: ByteBuf = bytebuf_create(300);
@@ -325,7 +347,8 @@ fn drv_append_win_msvc_libpaths(cmd: *ByteBuf) -> void {
 
         var um: ByteBuf = bytebuf_create(280);
         bytebuf_append_cstr(&um, kit_ver.data);
-        bytebuf_append_cstr(&um, "\\um\\x64");
+        bytebuf_append_cstr(&um, "\\um\\");
+        bytebuf_append_cstr(&um, arch);
         bytebuf_push(&um, '\0');
         if drv_is_dir(um.data) {
             var fl: ByteBuf = bytebuf_create(300);
@@ -339,6 +362,7 @@ fn drv_append_win_msvc_libpaths(cmd: *ByteBuf) -> void {
         bytebuf_destroy(&um);
     }
     bytebuf_destroy(&kit_ver);
+    return found;
 }
 
 @cfg(windows)
@@ -453,8 +477,7 @@ fn drv_find_clang(out: *ByteBuf) -> void {
 }
 
 @cfg(posix)
-fn drv_append_win_msvc_libpaths(cmd: *ByteBuf) -> void {
-}
+fn drv_append_win_msvc_libpaths(cmd: *ByteBuf, arch: *const u8) -> bool { return true; }
 
 @cfg(posix)
 fn drv_exec_cmdline(cmdline: *u8) -> i32 {
@@ -556,6 +579,8 @@ fn drv_invoke_clang(
     libs: **u8,
     lib_count: u64,
 ) -> i32 {
+    let win_arch: *const u8 = drv_win_lib_arch(sv_from_cstr(target_str));
+    var has_win_libs: bool = true;
     var cmd: ByteBuf = bytebuf_create(512);
     var clang_bin: ByteBuf = bytebuf_create(256);
     if clang_override != null {
@@ -616,7 +641,7 @@ fn drv_invoke_clang(
         drv_append_quoted(&cmd, out_path);
 
         if is_win_target {
-            drv_append_win_msvc_libpaths(&cmd);
+            has_win_libs = drv_append_win_msvc_libpaths(&cmd, win_arch);
             bytebuf_append_cstr(&cmd, " -llegacy_stdio_definitions");
         } else if !is_wasm_target {
             bytebuf_append_cstr(&cmd, " -lm -pthread");
@@ -638,5 +663,9 @@ fn drv_invoke_clang(
     bytebuf_push(&cmd, '\0');
     let rc: i32 = drv_exec_cmdline(cmd.data);
     bytebuf_destroy(&cmd);
+    if rc != 0 && !has_win_libs {
+        printf("hint: the C++ libraries for %s Windows were not found; add the MSVC %s build tools in the Visual Studio Installer\n",
+            win_arch, win_arch);
+    }
     return rc;
 }
